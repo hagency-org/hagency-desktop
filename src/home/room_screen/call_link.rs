@@ -1,5 +1,5 @@
 //! Native meeting discovery. A focus token service is not a meeting origin.
-//! Plain HTTP on private networks must be selected explicitly via environment.
+//! Plain HTTP must be selected explicitly via environment (guest-only; OpenID tokens require HTTPS).
 
 use std::{
     collections::HashMap,
@@ -50,22 +50,21 @@ pub(crate) fn override_base() -> Option<String> {
         .into_iter()
         .find_map(|key| {
             let raw = std::env::var(key).ok()?;
-            call_base_from(Some(&raw)).or_else(|| {
-                let url = url::Url::parse(raw.trim()).ok()?;
-                let private = match url.host()? {
-                    url::Host::Ipv4(ip) => ip.is_private(),
-                    url::Host::Ipv6(ip) => ip.is_unique_local(),
-                    _ => false,
-                };
-                (private
-                    && url.scheme() == "http"
-                    && url.username().is_empty()
-                    && url.password().is_none()
-                    && url.query().is_none()
-                    && url.fragment().is_none())
-                .then(|| url.as_str().trim_end_matches('/').to_owned())
-            })
+            explicit_env_base(&raw)
         })
+}
+
+fn explicit_env_base(raw: &str) -> Option<String> {
+    call_base_from(Some(raw)).or_else(|| {
+        let url = url::Url::parse(raw.trim()).ok()?;
+        (url.scheme() == "http"
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none())
+        .then(|| url.as_str().trim_end_matches('/').to_owned())
+    })
 }
 
 pub fn configured_call_base() -> Option<String> {
@@ -310,6 +309,13 @@ mod tests {
     fn plain_http_is_refused_off_loopback() {
         assert_eq!(call_base_from(Some("http://call.example.org")), None);
         assert_eq!(call_base_from(Some("http://10.0.0.5:8093")), None);
+        assert_eq!(call_base_from(Some("http://8.137.186.63")), None);
+        assert_eq!(
+            explicit_env_base(" http://8.137.186.63/ ").as_deref(),
+            Some("http://8.137.186.63")
+        );
+        assert_eq!(explicit_env_base("http://user:pw@8.137.186.63"), None);
+        assert_eq!(explicit_env_base("http://8.137.186.63/?ticket=1"), None);
         assert_eq!(
             call_base_from(Some("http://localhost:8093/")).as_deref(),
             Some("http://localhost:8093")

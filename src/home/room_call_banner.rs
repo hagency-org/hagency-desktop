@@ -25,7 +25,7 @@ use crate::{
     utils::RoomNameId,
 };
 
-pub const DEFAULT_FALLBACK_CALL_BASE: &str = "https://meet.hagency.org";
+pub const DEFAULT_FALLBACK_CALL_BASE: &str = "https://meeting.hagency.org";
 
 /// Parsed summary of active MSC3401 / MatrixRTC call memberships in a room.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

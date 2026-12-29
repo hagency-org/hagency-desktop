@@ -31,7 +31,8 @@ use hagency_meet_ui::{
     PreJoinLobbyView, JoinMeetingDialogView, ScheduleMeetingDialogView,
 };
 use hagency_rtc::{
-    DecodedVideoFrame, MeetApiClient, PlatformMediaBackend, RtcClientEvent, RtcSessionController,
+    DecodedVideoFrame, MeetApiClient, PlatformMediaBackend, ResolvedMeetRegion, RtcClientEvent,
+    RtcSessionController,
     media::{MediaBridge, VideoAccessUnit},
     rtp_h264::{parse_idr_pps_id, parse_pps_ids, parse_sps_id},
 };
@@ -916,6 +917,46 @@ async fn server(client: Option<&Client>) -> String {
     DEFAULT_FALLBACK_CALL_BASE.to_owned()
 }
 
+const REGION_CACHE_TTL: Duration = Duration::from_secs(300);
+
+static REGION_CACHE: LazyLock<Mutex<HashMap<(u64, String), (Instant, ResolvedMeetRegion)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+async fn regional_api(entry: &str) -> Result<(MeetApiClient, String), String> {
+    if !entry.starts_with("https://") {
+        return Ok((MeetApiClient::new(entry)?, entry.to_owned()));
+    }
+    let key = (account_session::epoch(), entry.to_owned());
+    let cached = REGION_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .filter(|(at, _)| at.elapsed() < REGION_CACHE_TTL)
+        .map(|(_, region)| region.clone());
+    let region = match cached {
+        Some(region) => region,
+        None => {
+            let resolved = MeetApiClient::resolve_region(entry).await?;
+            let mut cache = REGION_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            cache.retain(|(ep, _), (at, _)| {
+                *ep == key.0 && at.elapsed() < REGION_CACHE_TTL
+            });
+            cache.insert(key, (Instant::now(), resolved.clone()));
+            resolved
+        }
+    };
+    let badge = match region
+        .node_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("default"))
+    {
+        Some(label) => format!("{} · {label}", region.canonical_base_url),
+        None => region.canonical_base_url.clone(),
+    };
+    Ok((MeetApiClient::from_resolved(&region)?, badge))
+}
+
 async fn openid(client: Option<&Client>, base: &str) -> Option<(String, String)> {
     // LAN testing is guest-only. Never transmit a real OpenID token over HTTP.
     if !base.starts_with("https://") {
@@ -979,7 +1020,7 @@ async fn join(intent: Intent, name: String) -> Result<JoinMeetingOutcome, String
 }
 
 async fn submit_join(intent: Intent, name: String) -> Result<JoinMeetingOutcome, String> {
-    let api = MeetApiClient::new(&intent.base)?;
+    let (api, _) = regional_api(&intent.base).await?;
     // Only /join consumes the disposable creator credential. Never use
     // a token from a pasted invite to claim ownership of an anonymous room.
     if intent.created.as_ref().is_some_and(|m| {
@@ -1172,7 +1213,8 @@ async fn preview(mut intent: Intent) -> Result<Reply, String> {
     if intent.base.is_empty() {
         intent.base = server(get_client().as_ref()).await;
     }
-    let preview = MeetApiClient::new(&intent.base)?
+    let (api, _) = regional_api(&intent.base).await?;
+    let preview = api
         .preview_meeting(&intent.code)
         .await?;
     intent.requires_passcode = preview.has_passcode;
@@ -1220,7 +1262,7 @@ impl Create {
     }
 
     async fn create_at(self, client: Option<&Client>, base: String) -> Result<Reply, String> {
-        let api = MeetApiClient::new(&base)?;
+        let (api, _) = regional_api(&base).await?;
         let (start, end) = self
             .when
             .map(|(s, m)| (Some(s), s.checked_add(i64::from(m) * 60_000)))
@@ -1806,8 +1848,9 @@ impl Coordinator {
                 Some(base) => base,
                 None => server(get_client().as_ref()).await,
             };
-            let items = MeetApiClient::new(&base)?.list_meetings().await?;
-            Ok(Reply::List(base, items))
+            let (api, badge) = regional_api(&base).await?;
+            let items = api.list_meetings().await?;
+            Ok(Reply::List(badge, items))
         }));
     }
     fn apply_agenda(
