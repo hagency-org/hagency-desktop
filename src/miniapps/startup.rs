@@ -41,25 +41,41 @@ impl MiniAppsPanel {
         cx: &mut Cx,
         source: &str,
     ) -> Result<(), String> {
+        self.install_card_source(cx, source, false)
+    }
+
+    pub(super) fn install_card_source(&mut self, cx: &mut Cx, source: &str, reapply: bool) -> Result<(), String> {
         let card = self.view.splash(cx, ids!(card));
-        card.set_text(cx, source);
-        if self.package.as_ref().and_then(Package::builtin_id)
-            == Some(octosense_app_contract::hagency::APP_ID)
-            && !hagency_root_installed(&card)
+        if source.trim().is_empty() { return Err(self.fail_startup(cx)); }
+        if reapply {
+            card.reapply_text(cx, source);
+        } else {
+            card.set_text(cx, source);
+        }
+        let hagency = self.package.as_ref().and_then(Package::builtin_id)
+            == Some(octosense_app_contract::hagency::APP_ID);
+        if card.isolate_heap_key(cx).is_none() || !card.last_errors().is_empty()
+            || (hagency && !hagency_root_installed(&card))
         {
-            // Splash::set_text has no result. A parser/VM budget failure can
-            // leave the source retained but install no tree. Revoke its lease,
-            // stop timers and discard pending replies before showing controls.
-            log!("[HAGENCY] miniapp_startup_failed: required root was not installed");
-            self.stop(cx);
-            self.view.view(cx, ids!(app_content)).set_visible(cx, false);
-            let message = crate::i18n::tr(STARTUP_FAILED).to_owned();
-            self.notice(cx, &message);
-            self.present_review_controls(cx);
-            self.request_confirmation_redraw(cx);
-            return Err(message);
+            return Err(self.fail_startup(cx));
         }
         Ok(())
+    }
+
+    pub(super) fn fail_startup(&mut self, cx: &mut Cx) -> String {
+        self.stop(cx);
+        self.startup_failed = true;
+        self.showing_hub = false;
+        self.showing_catalog = false;
+        self.view.widget(cx, ids!(library)).set_visible(cx, false);
+        self.view.view(cx, ids!(catalog)).set_visible(cx, false);
+        let message = crate::i18n::tr(if self.is_builtin_panel() { STARTUP_FAILED } else {
+            "The app script could not start. Retry or go back to choose another app."
+        }).to_owned();
+        self.notice(cx, &message);
+        self.present_review_controls(cx);
+        self.request_confirmation_redraw(cx);
+        message
     }
 }
 
@@ -127,6 +143,66 @@ mod tests {
         )
     }
 
+
+    #[test]
+    fn pending_replies_cannot_borrow_a_new_lease() {
+        let original = lease();
+        let user = "@owner:example.org";
+        assert!(PendingQueue::current(&original, Some(&original), user));
+        let mut id = original.identity().clone();
+        id.generation += 1;
+        let replacement = Lease::new(id, Default::default(), Default::default(),
+            Instant::now() + Duration::from_secs(60));
+        assert!(!PendingQueue::current(&original, Some(&replacement), user));
+        assert!(!PendingQueue::current(&original, Some(&original), "@other:example.org"));
+        original.revoke();
+        assert!(!PendingQueue::current(&original, Some(&lease()), user));
+    }
+
+    #[test]
+    fn about_and_back_keep_the_original_isolate_and_grant() {
+        let (mut cx, mut panel, _directory) = fixture();
+        let original = lease();
+        panel.lease = Some(original.clone());
+        panel.install_script_source(&mut cx, ROOT).unwrap();
+        panel.about = Some(AboutInfo {
+            id: original.identity().app.clone(), name: "Demo".into(), version: "1".into(),
+            publisher: "Publisher".into(), repository: "test/repo".into(),
+            capabilities: vec!["net".into()], hosts: vec!["example.org".into()],
+            room: Some("!room:example.org".into()), verified: true, installed: true,
+        });
+        let card = panel.view.splash(&cx, ids!(card));
+        let key = card.isolate_heap_key(&mut cx).unwrap();
+        panel.open_about(&mut cx);
+        assert!(panel.view.view(&cx, ids!(about_view)).visible());
+        assert!(!panel.view.view(&cx, ids!(app_content)).visible());
+        let details = panel.view.label(&cx, ids!(about_details)).text();
+        assert!(details.contains("!room:example.org") && details.contains("test/repo"));
+        assert!(panel.can_step_back(&cx));
+        assert!(!panel.navigate_back(&mut cx));
+        assert!(!panel.about_open && panel.view.view(&cx, ids!(app_content)).visible());
+        assert_eq!(card.isolate_heap_key(&mut cx), Some(key));
+        assert!(original.check("@owner:example.org").is_ok());
+        panel.stop(&mut cx);
+    }
+
+    #[test]
+    fn library_actions_only_reach_the_originating_panel() {
+        let (mut cx, mut panel, _directory) = fixture();
+        panel.show_hub(&mut cx);
+        let uid = panel.view.widget(&cx, ids!(library)).widget_uid();
+        let foreign = panel.view.widget(&cx, ids!(catalog)).widget_uid();
+        assert_ne!(uid, foreign);
+        for action in [LibraryAction::Back(foreign), LibraryAction::Developer(foreign),
+            LibraryAction::Article(foreign), LibraryAction::SpacePulse(foreign)] {
+            let actions = cx.capture_actions(|cx| cx.action(action));
+            panel.handle_event(&mut cx, &Event::Actions(actions), &mut Scope::empty());
+            assert!(panel.showing_hub);
+        }
+        let actions = cx.capture_actions(|cx| cx.action(LibraryAction::Developer(uid)));
+        panel.handle_event(&mut cx, &Event::Actions(actions), &mut Scope::empty());
+        assert!(!panel.showing_hub && panel.return_to_hub);
+    }
 
     #[test]
     fn system_apps_pack_includes_verified_space_pulse_v2_and_blocks_external_import() {
@@ -287,8 +363,7 @@ mod tests {
         assert!(refreshed.permits_room("!ops:example.org"));
         assert!(!refreshed.permits_room("!dm:example.org"));
 
-        // 4. H3: External (non-builtin) package declaring `clipboard` is refused
-        // both host dispatch (`Built-in app required`) and isolate capability grant.
+        // External clipboard grants also require a foreground user gesture.
         let ext_dir = dir.path().join("ext-clipboard-app");
         std::fs::create_dir_all(&ext_dir).unwrap();
         std::fs::write(ext_dir.join("main.splash"), "View{}").unwrap();
@@ -340,8 +415,37 @@ mod tests {
             panel
                 .handle_clipboard_copy(&mut cx, serde_json::json!({"text": "secret"}))
                 .unwrap_err(),
-            "Built-in app required"
+            "Clipboard requires a recent interaction with this app"
         );
+        let account = "@user:example.org";
+        panel.lease = Some(Lease::new(InstanceId {
+            app: "third-party-clipboard-test".into(), account: account.into(), room: None, generation: 1,
+        }, BTreeSet::from(["clipboard".to_string()]), Default::default(), Instant::now() + Duration::from_secs(30)));
+        let click = Event::MouseDown(MouseDownEvent {
+            abs: dvec2(50., 60.), window_id: WindowId(0, 0), button: MouseButton::PRIMARY,
+            modifiers: KeyModifiers::default(), time: 1., handled: Default::default(),
+        });
+        panel.track_interaction(&cx, &click, Rect { pos: dvec2(0., 39.), size: dvec2(420., 600.) });
+        let args = json!({"text": "secret"});
+        assert_eq!(panel.clipboard_text(Some(account), &args).unwrap(), "secret");
+        assert!(panel.clipboard_text(Some("@other:example.org"), &args).is_err());
+        assert!(panel.clipboard_text(Some(account), &json!({"text": "x".repeat(65537)})).is_err());
+        panel.notify_script_visibility(&mut cx, false);
+        assert!(panel.clipboard_text(Some(account), &args).is_err());
+        panel.notify_script_visibility(&mut cx, true);
+        assert!(!panel.clipboard_gesture(), "returning to the foreground is not a gesture");
+        panel.last_user_interaction = Some(Instant::now() - Duration::from_secs(4));
+        assert!(!panel.clipboard_gesture());
+        for source in [" ", "let broken = }", "missing_function()"] {
+            let old = lease();
+            panel.lease = Some(old.clone());
+            panel.showing_catalog = true;
+            assert!(panel.install_script_source(&mut cx, source).is_err(), "{source}");
+            assert!(panel.lease.is_none() && old.check("@owner:example.org").is_err());
+            assert!(!panel.showing_catalog && panel.startup_failed);
+            assert!(panel.view.widget(&cx, ids!(hagency_review)).visible());
+            assert!(!panel.view.widget(&cx, ids!(import_form)).visible());
+        }
     }
 
     #[test]

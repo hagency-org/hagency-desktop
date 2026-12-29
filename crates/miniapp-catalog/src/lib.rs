@@ -7,13 +7,26 @@ pub mod hub;
 use hub::{Entry, Store};
 use octosense_app_contract::{AppManifest, HostLimits};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
+    collections::HashSet,
     fs,
     io::Write,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     path::{Component, Path, PathBuf},
+    time::{Duration, Instant},
 };
 
-pub const HUB_URL: &str = "https://raw.githubusercontent.com/OctoSense-org/OctoSense-App-Hub/main/";
+pub const HUB_URL: &str = "https://apphub.hagency.org/";
+/// Production mirrors, in request order (including the primary).
+pub const HUB_FALLBACK_URLS: &[&str] = &[
+    HUB_URL,
+    "https://hagency-org.github.io/hagency-app-hub/",
+    "https://raw.githubusercontent.com/hagency-org/hagency-app-hub/main/",
+];
 pub const HUB_ANCHOR: &str = "6000284a069ba7cada2925094074e8e0baae07e25d1b7fc31f396c993f363e11";
 pub const ARTICLE_ID: &str = "rinx.article-editor";
 pub const SPACE_PULSE_ID: &str = "space-pulse-dashboard";
@@ -34,45 +47,190 @@ impl Channel {
     }
 }
 
+// Preserve the reason at the point of failure instead of matching error text.
+enum MirrorError {
+    Unavailable(String),
+    Rejected(String),
+}
+
+impl From<String> for MirrorError {
+    fn from(error: String) -> Self {
+        Self::Unavailable(error)
+    }
+}
+
+impl MirrorError {
+    fn message(self) -> String {
+        match self {
+            Self::Unavailable(message) | Self::Rejected(message) => message,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum Source {
+    /// Explicitly single-origin, even when set to the production URL.
     Remote(String),
+    Mirrors(Vec<String>),
     Directory(PathBuf),
 }
 impl Source {
-    fn catalog(&self, channel: Channel) -> Result<String, String> {
-        match (self, channel) {
-            (Self::Remote(base), Channel::LegacyEd25519) => hub::Remote::new(base).catalog(),
-            (Self::Remote(base), Channel::GithubV2) => hub::Remote::new(base).github_catalog(),
-            (Self::Directory(root), _) => {
-                fs::read_to_string(root.join(channel.cache_file())).map_err(err)
-            }
+    pub fn default_remote() -> Self {
+        Self::Mirrors(HUB_FALLBACK_URLS.iter().map(|url| (*url).into()).collect())
+    }
+
+    fn connect(self) -> SourceSession {
+        let bases = match &self {
+            Self::Remote(base) => std::slice::from_ref(base),
+            Self::Mirrors(bases) => bases.as_slice(),
+            Self::Directory(_) => &[],
+        };
+        SourceSession {
+            remotes: bases.iter().map(|base| hub::Remote::new(base)).collect(),
+            config: self,
+            preferred: Mutex::new(None),
         }
     }
-    fn pack(&self, artifact: &str) -> Result<hub::Pack, String> {
+}
+
+/// Each client owns its validators and mirror choice. Never share catalog
+/// bodies across accounts, or hold the preference lock over network I/O.
+struct SourceSession {
+    config: Source,
+    remotes: Vec<hub::Remote>,
+    preferred: Mutex<Option<(usize, Instant)>>,
+}
+
+impl SourceSession {
+    fn try_remote<T>(
+        &self,
+        mut fetch: impl FnMut(&hub::Remote) -> Result<T, MirrorError>,
+    ) -> Result<T, String> {
+        let preferred = self
+            .preferred
+            .lock()
+            .ok()
+            .and_then(|entry| *entry)
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(300))
+            .map(|(index, _)| index);
+        let others = (0..self.remotes.len()).filter(|index| Some(*index) != preferred);
+        let mut primary_error = None;
+        let mut rejection = None;
+        for index in preferred.into_iter().chain(others) {
+            match fetch(&self.remotes[index]) {
+                Ok(value) => {
+                    if let Ok(mut entry) = self.preferred.lock() {
+                        *entry = Some((index, Instant::now()));
+                    }
+                    return Ok(value);
+                }
+                Err(MirrorError::Unavailable(error)) => {
+                    if index == 0 {
+                        primary_error = Some(error);
+                    }
+                }
+                Err(MirrorError::Rejected(error)) => {
+                    rejection.get_or_insert(error);
+                }
+            }
+        }
+        Err(rejection
+            .or(primary_error)
+            .unwrap_or_else(|| "No App Hub sources configured".into()))
+    }
+
+    fn catalog(
+        &self,
+        channel: Channel,
+        mut accept: impl FnMut(&str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if let Source::Directory(root) = &self.config {
+            return accept(&fs::read_to_string(root.join(channel.cache_file())).map_err(err)?);
+        }
+        // A mirror may be stale or serve HTML with HTTP 200. Apply the same
+        // authentication and history checks before accepting any candidate.
+        self.try_remote(|remote| {
+            let json = match channel {
+                Channel::LegacyEd25519 => remote.catalog()?,
+                Channel::GithubV2 => remote.github_catalog()?,
+            };
+            accept(&json).map_err(|error| {
+                // Only inspect failed documents. HTML and generic JSON error
+                // responses from a mirror should not outrank a real refusal.
+                #[derive(Deserialize)]
+                struct CatalogHeader {
+                    schema: u32,
+                }
+                if serde_json::from_str::<CatalogHeader>(&json)
+                    .is_ok_and(|header| matches!(header.schema, 1 | 2))
+                {
+                    MirrorError::Rejected(error)
+                } else {
+                    MirrorError::Unavailable("App Hub did not return a JSON catalog".into())
+                }
+            })
+        })
+    }
+
+    fn stage(&self, root: &Path, entry: &Entry) -> Result<Scratch, String> {
+        let artifact = &entry.artifact;
         relative(artifact)?;
-        match self {
-            Self::Remote(base) => hub::Remote::new(base).pack(artifact),
-            Self::Directory(root) => {
+        // A mirror can serve syntactically valid JSON with damaged files.
+        // Give every candidate a fresh directory and verify against the same
+        // approved entry before letting it end the search.
+        let stage = |pack: hub::Pack| -> Result<Scratch, MirrorError> {
+            validate_pack(&pack)?;
+            let work = Scratch::new(root)?;
+            let staged = work.0.join("download");
+            hub::unpack(&pack, &staged)?;
+            let verified = VerifiedBundle {
+                root: staged.clone(),
+                manifest: entry.manifest.clone(),
+                publisher: entry.publisher.clone(),
+                publisher_key: entry.publisher_key.clone(),
+            };
+            verified.verify(&staged).map_err(MirrorError::Rejected)?;
+            Ok(work)
+        };
+        match &self.config {
+            Source::Remote(_) | Source::Mirrors(_) => {
+                self.try_remote(|remote| stage(remote.pack(artifact)?))
+            }
+            Source::Directory(root) => {
                 let path = root.join(format!("{artifact}.pack.json"));
                 if fs::metadata(&path).map_err(err)?.len() > (MAX_BYTES * 2) as u64 {
                     return Err("Bundle download is too large".into());
                 }
-                serde_json::from_slice(&fs::read(path).map_err(err)?).map_err(err)
+                let pack = serde_json::from_slice(&fs::read(path).map_err(err)?).map_err(err)?;
+                stage(pack).map_err(MirrorError::message)
             }
         }
     }
-    fn asset(&self, artifact: &str, asset: &str) -> Option<String> {
-        relative(artifact).ok()?;
+
+    fn icon_target(&self, root: &Path, entry: &Entry, asset: &str) -> Option<(PathBuf, String)> {
+        relative(&entry.artifact).ok()?;
         relative(asset).ok()?;
-        Some(match self {
-            Self::Remote(base) => format!("{}/{artifact}/{asset}", base.trim_end_matches('/')),
-            Self::Directory(root) => root
-                .join(artifact)
-                .join(asset)
-                .to_string_lossy()
-                .into_owned(),
-        })
+        let path = format!("{}/{asset}", entry.artifact);
+        let base = match &self.config {
+            Source::Directory(dir) => return Some((dir.join(&path), path)),
+            Source::Remote(base) => base,
+            Source::Mirrors(bases) => bases.first()?,
+        };
+        let digest = &entry.manifest.integrity.bundle_blake3;
+        let key = hex::encode(Sha256::digest(format!("{base}\0{digest}\0{path}")));
+        Some((root.join(".icons").join(key), path))
+    }
+
+    fn cache_icon(&self, file: &Path, path: &str, deadline: Instant) -> bool {
+        if file.is_file() || Instant::now() >= deadline {
+            return false;
+        }
+        let bytes = self.try_remote(|remote| {
+            remote
+                .icon(path, deadline)
+                .map_err(MirrorError::Unavailable)
+        });
+        bytes.is_ok_and(|bytes| Instant::now() < deadline && atomic_write(file, &bytes).is_ok())
     }
 }
 
@@ -93,6 +251,8 @@ pub struct App {
     pub publisher: String,
     pub repository: String,
     pub permissions: Vec<String>,
+    /// The verified manifest requests at least one Matrix conversation service.
+    pub needs_conversation_grant: bool,
     pub icon: Option<String>,
     pub status: Status,
     pub installed: bool,
@@ -225,7 +385,8 @@ struct History {
 }
 pub struct Client {
     root: PathBuf,
-    source: Source,
+    source: Arc<SourceSession>,
+    last_refresh: Option<Instant>,
     channel: Channel,
     platform: String,
     store: Store,
@@ -236,7 +397,7 @@ pub struct Client {
 }
 impl Client {
     pub fn production(root: PathBuf, platform: &str) -> Result<Self, String> {
-        Self::new_github(root, Source::Remote(HUB_URL.into()), platform)
+        Self::new_github(root, Source::default_remote(), platform)
     }
     /// Legacy Ed25519 catalog channel (`catalog.json`), retained for tests.
     pub fn new(
@@ -279,7 +440,8 @@ impl Client {
         let mut client = Self {
             store,
             root,
-            source,
+            source: Arc::new(source.connect()),
+            last_refresh: None,
             channel,
             platform: platform.into(),
             history,
@@ -290,7 +452,7 @@ impl Client {
         match fs::read_to_string(client.cache_path()) {
             Ok(json) => {
                 // Loading from the local cache must not rewrite/fsync the identical file on read.
-                if let Err(error) = client.accept_inner(&json, false) {
+                if let Err(error) = client.accept(&json) {
                     client.warning = Some(error);
                 }
             }
@@ -335,12 +497,10 @@ impl Client {
     fn cache_path(&self) -> PathBuf {
         self.root.join(self.channel.cache_file())
     }
-    fn accept(&mut self, json: &str) -> Result<(), String> {
-        self.accept_inner(json, true)
-    }
-    fn accept_inner(&mut self, json: &str, persist: bool) -> Result<(), String> {
-        if self.store.catalog_json() == Some(json) && (!persist || self.durable) {
-            return Ok(());
+    /// Returns whether the verified catalog changed.
+    fn accept(&mut self, json: &str) -> Result<bool, String> {
+        if self.store.catalog_json() == Some(json) {
+            return Ok(false);
         }
         let mut next = self.store.clone();
         next.accept_catalog(json)?;
@@ -349,24 +509,118 @@ impl Client {
             valid_id(entry.app_id())?;
             relative(&entry.artifact)?;
         }
-        // Keep a verified withdrawal in memory even if disk persistence fails.
         self.store = next;
-        if persist {
-            self.durable = false;
-            atomic_write(&self.cache_path(), json.as_bytes())?;
-            self.durable = true;
-        }
-        Ok(())
+        Ok(true)
     }
-    pub fn refresh(&mut self) -> Snapshot {
+    fn refresh_catalog(&mut self) {
         self.warning = self.refresh_required().err().map(|e| {
             format!("Could not refresh App Hub. Using verified local information if available. {e}")
         });
+    }
+
+    /// Refresh the verified catalog without waiting for any remote artwork.
+    pub fn refresh_catalog_only(&mut self) -> Snapshot {
+        self.refresh_catalog();
         self.snapshot()
     }
+
+    pub fn refresh(&mut self) -> Snapshot {
+        self.refresh_catalog();
+        if self.warning.is_none() {
+            self.warm_icons(Instant::now() + Duration::from_secs(5));
+        }
+        self.snapshot()
+    }
+
+    /// Cache missing artwork for the latest offered releases. All workers
+    /// share the caller's deadline and finish before returning.
+    pub fn warm_icons(&self, deadline: Instant) -> bool {
+        self.icon_warmer().is_some_and(|warm| warm(deadline))
+    }
+
+    /// Prepare a detached concurrent icon-warming job that shares this client's
+    /// mirror session and writes only into `<root>/.icons/`. Returns `None` when
+    /// the source is local or all offered icons are already cached.
+    pub fn icon_warmer(&self) -> Option<impl FnOnce(Instant) -> bool + Send + 'static> {
+        if self.source.remotes.is_empty() {
+            return None;
+        }
+        let catalog = self.store.catalog()?;
+        let mut seen = HashSet::new();
+        let mut jobs = Vec::new();
+        for entry in catalog.entries.iter().rev() {
+            if !seen.insert(entry.app_id())
+                || !entry.status.is_offered()
+                || is_retired_palpo(&entry.manifest)
+            {
+                continue;
+            }
+            let Some(asset) = entry.about().ok().flatten().and_then(|about| about.icon) else {
+                continue;
+            };
+            let Some((file, path)) = self.source.icon_target(&self.root, entry, &asset) else {
+                continue;
+            };
+            if file.is_file()
+                || (self
+                    .store
+                    .install_dir(entry.app_id())
+                    .join(&asset)
+                    .is_file()
+                    && self.store.installed_version(entry.app_id()).as_deref()
+                        == Some(entry.version()))
+            {
+                continue;
+            }
+            jobs.push((file, path));
+        }
+        if jobs.is_empty() {
+            return None;
+        }
+        let icons_dir = self.root.join(".icons");
+        let source = Arc::clone(&self.source);
+        Some(move |deadline: Instant| {
+            if Instant::now() >= deadline || fs::create_dir_all(&icons_dir).is_err() {
+                return false;
+            }
+            let workers = jobs.len().min(4);
+            let jobs = Mutex::new(jobs.into_iter());
+            let added = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        while Instant::now() < deadline {
+                            let Some((file, path)) = jobs.lock().unwrap().next() else {
+                                break;
+                            };
+                            if source.cache_icon(&file, &path, deadline) {
+                                added.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    });
+                }
+            });
+            added.into_inner()
+        })
+    }
+
     fn refresh_required(&mut self) -> Result<(), String> {
-        let json = self.source.catalog(self.channel)?;
-        self.accept(&json)
+        self.last_refresh = None;
+        self.source.clone().catalog(self.channel, |json| {
+            if self.accept(json)? {
+                self.durable = false;
+            }
+            Ok(())
+        })?;
+        // A local write failure is independent of the mirror. Keep verified
+        // withdrawals in memory and retry persistence even on identical bytes.
+        if !self.durable {
+            let json = self.store.catalog_json().unwrap();
+            atomic_write(&self.cache_path(), json.as_bytes())?;
+            self.durable = true;
+        }
+        self.last_refresh = Some(Instant::now());
+        Ok(())
     }
     pub fn snapshot(&self) -> Snapshot {
         let freshness = self.store.installs_allowed(&hub::today());
@@ -405,7 +659,8 @@ impl Client {
                     if matches!(status, Status::Installed) && local.is_file() {
                         Some(local.to_string_lossy().into_owned())
                     } else {
-                        self.source.asset(&listing.artifact, asset)
+                        let (file, _) = self.source.icon_target(&self.root, entry, asset)?;
+                        file.is_file().then(|| file.to_string_lossy().into_owned())
                     }
                 });
                 App {
@@ -419,6 +674,11 @@ impl Client {
                         .unwrap_or(listing.publisher),
                     repository: entry.source.repository.clone(),
                     permissions: listing.permissions,
+                    needs_conversation_grant: entry
+                        .manifest
+                        .capabilities
+                        .iter()
+                        .any(|cap| cap.starts_with("matrix.")),
                     icon,
                     status,
                     installed,
@@ -452,6 +712,7 @@ impl Client {
                     publisher: String::new(),
                     repository: String::new(),
                     permissions: vec![],
+                    needs_conversation_grant: false,
                     icon: None,
                     status: Status::Unavailable(
                         "This app is not offered by the verified catalog".into(),
@@ -494,24 +755,38 @@ impl Client {
         compatible(&entry.manifest, &self.platform, Some(entry))?;
         Ok(entry)
     }
+    /// Launch the exact approved version, keeping the installed path offline.
+    /// A failed verification of that installation must never trigger a silent repair.
+    pub fn launch(&mut self, consent: &Consent) -> Result<VerifiedBundle, String> {
+        if self.store.catalog().is_some() {
+            let entry = self.consent_entry(consent)?;
+            if self.store.installed_version(&consent.id).as_deref() == Some(entry.version()) {
+                return self.open(consent);
+            }
+        }
+        self.install(consent)?;
+        self.open(consent)
+    }
+
     pub fn install(&mut self, consent: &Consent) -> Result<Snapshot, String> {
-        self.refresh_required()?;
+        // Local sources may change synchronously. For a recent remote
+        // refresh, omit only the preflight; always recheck after staging.
+        let recent = !self.source.remotes.is_empty()
+            && self.store.catalog().is_some()
+            && self.durable
+            && self
+                .last_refresh
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(15));
+        if !recent {
+            self.refresh_required()?;
+        }
         self.store.installs_allowed(&hub::today())?;
-        let artifact = self.consent_entry(consent)?.artifact.clone();
-        let pack = self.source.pack(&artifact)?;
-        validate_pack(&pack)?;
-        let work = Scratch::new(&self.root)?;
+        let work = self
+            .source
+            .stage(&self.root, self.consent_entry(consent)?)?;
         let staged = work.0.join("download");
-        hub::unpack(&pack, &staged)?;
         self.refresh_required()?;
-        let entry = self.consent_entry(consent)?;
-        let verified = VerifiedBundle {
-            root: staged.clone(),
-            manifest: entry.manifest.clone(),
-            publisher: entry.publisher.clone(),
-            publisher_key: entry.publisher_key.clone(),
-        };
-        verified.verify(&staged)?;
+        self.consent_entry(consent)?;
         // The shared installer writes into an isolated staging root while
         // preserving the verified catalog and trust mode. A failed validation
         // or copy must never delete the last working installed version.
@@ -540,15 +815,20 @@ impl Client {
         bundle.verify(&bundle.root)?;
         Ok(bundle)
     }
+    /// Called by the host only after mounting succeeds. Publish the new
+    /// recent list to subscribers only once the atomic write succeeds.
     pub fn record_open(&mut self, id: &str) -> Result<Snapshot, String> {
         valid_id(id)?;
-        self.history.recent.retain(|known| known != id);
-        self.history.recent.insert(0, id.into());
-        self.history.recent.truncate(24);
+        let mut recent = self.history.recent.clone();
+        recent.retain(|known| known != id);
+        recent.insert(0, id.into());
+        recent.truncate(24);
+        let history = History { recent };
         atomic_write(
             &self.root.join("recent.json"),
-            &serde_json::to_vec(&self.history).map_err(err)?,
+            &serde_json::to_vec(&history).map_err(err)?,
         )?;
+        self.history = history;
         Ok(self.snapshot())
     }
     /// Remove executable bytes and history. Account-scoped app documents are

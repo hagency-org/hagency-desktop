@@ -1,29 +1,14 @@
-//! Rinx's mini-app sandbox: the Splash isolate settings Rinx builds from the
-//! app contract's [`AppPolicy`] (OctoSense ADR 0005).
-//!
-//! The contract fixes what an app may do; how a host sandboxes it is the
-//! host's own, under one rule: **a host may restrict more than `AppPolicy`
-//! says, never less.** This is the logic App Hub's `IsolateSettings` and
-//! `splash_adapter::apply` gave Rinx 1.0.x (App Hub `0f332112`), ported
-//! unchanged, so a mini app gets exactly the sandbox it had:
-//!
-//! - capabilities, hosts, storage quota, instruction budget and heap are the
-//!   policy's, never more;
-//! - the isolate's own network module is granted only with `net` and at
-//!   least one host;
-//! - the prompt right is the policy's `may_prompt` (the `prompt`
-//!   capability), not "always" as a foreground App Hub surface now grants;
-//! - the jail is `<root>/<app id>`, under a root Rinx chooses.
-//!
-//! Two additions are Rinx's own. As in 1.0.x, [`IsolateSettings::serve_bundle`]
-//! lets the app reach the loopback server that serves its own frozen bundle
-//! (images, kit files), and nothing else. And [`IsolateSettings::system_app`]
-//! gives an app that ships inside the build a longer per-entry time budget,
-//! a knob the contract does not have.
+//! Splash isolate settings derived from the reviewed app policy.
+//! The host gates script networking, storage and service calls. Makepad
+//! 378947cb records network hosts and cumulative instruction usage for
+//! disclosure. Neither is a runtime enforcement boundary on this pin.
 use makepad_widgets::{Cx, SplashRef};
 use octosense_app_contract::AppPolicy;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+/// Wall-clock limit for a single evaluation of external app code.
+pub const EXTERNAL_APP_TIME_BUDGET: Duration = Duration::from_secs(2);
 
 /// How long each entry into a system app's script (its body's evaluation, a
 /// handler, a render) may run before Makepad stops it with `script time
@@ -52,6 +37,8 @@ pub struct IsolateSettings {
     pub capabilities: Vec<String>,
     /// Whether the isolate's own network module is handed over.
     pub allow_net: bool,
+    /// Only the storage capability entitles an isolate to a writable jail.
+    pub allow_storage: bool,
     /// Whole-jail ceiling in bytes.
     pub storage_quota: u64,
     /// May this isolate raise a prompt.
@@ -62,10 +49,9 @@ pub struct IsolateSettings {
     pub memory_bytes: u64,
     /// The jail's directory.
     pub jail_root: PathBuf,
-    /// Exactly the hosts the isolate may reach, on every network path.
+    /// Declared hosts plus the optional bundle asset origin.
     pub hosts: Vec<String>,
-    /// How long each entry into the app's script may run; None keeps
-    /// Makepad's default.
+    /// How long each entry into the app's script may run.
     pub time_budget: Option<Duration>,
 }
 
@@ -73,18 +59,18 @@ impl IsolateSettings {
     /// Exactly what `policy` grants, in the isolate's knobs, with the jail
     /// at `<app_data_root>/<app id>`.
     pub fn for_app(policy: &AppPolicy, app_data_root: &Path) -> Self {
+        let allow_storage = policy.allows("storage");
         IsolateSettings {
             capabilities: policy.capabilities.iter().cloned().collect(),
-            // A granted `net` with no hosts reaches nothing, so the module is
-            // not handed over at all: less surface, same behaviour.
             allow_net: policy.allows("net") && !policy.hosts.is_empty(),
-            storage_quota: policy.storage_bytes,
+            allow_storage,
+            storage_quota: if allow_storage { policy.storage_bytes } else { 0 },
             host_prompts: policy.may_prompt,
             instruction_budget: policy.instruction_budget,
             memory_bytes: policy.memory_bytes,
             jail_root: app_data_root.join(&policy.app_id),
             hosts: policy.hosts.iter().cloned().collect(),
-            time_budget: None,
+            time_budget: Some(EXTERNAL_APP_TIME_BUDGET),
         }
     }
 
@@ -94,19 +80,18 @@ impl IsolateSettings {
         self.time_budget = Some(SYSTEM_APP_TIME_BUDGET);
     }
 
-    /// Let the app load its own bundle's files from Rinx's loopback asset
-    /// server (`allowlist_entry`, from `AssetServer::allowlist_entry`), the
-    /// only way a bundle's images and kit reach the isolate. An L0 card also
-    /// gets `rinx.event`, the channel its bindings call back through. As in
-    /// Rinx 1.0.x; the server serves only the app's frozen snapshot.
-    pub fn serve_bundle(&mut self, allowlist_entry: String, l0_card: bool) {
-        self.hosts.push(allowlist_entry);
-        self.allow_net = true;
-        if l0_card {
+    /// L0 event bindings work even on cards with no bundled images.
+    pub fn grant_l0_event(&mut self) {
+        if !self.capabilities.iter().any(|cap| cap == "rinx.event") {
             self.capabilities.push("rinx.event".into());
         }
-        if !self.capabilities.iter().any(|s| s == "net") {
-            self.capabilities.push("net".into());
+    }
+
+    /// The host resource loader can load images without giving script mod.net.
+    pub fn serve_bundle(&mut self, allowlist_entry: String, l0_card: bool) {
+        self.hosts.push(allowlist_entry);
+        if l0_card {
+            self.grant_l0_event();
         }
     }
 
@@ -133,6 +118,24 @@ impl IsolateSettings {
     }
 }
 
+/// Separate unsigned imports even when their IDs match verified applications.
+pub fn storage_root_for(app_data_dir: &Path, account: &str, verified_or_builtin: bool) -> PathBuf {
+    let account_hex: String = account.bytes().map(|b| format!("{b:02x}")).collect();
+    let root = app_data_dir.join("miniapps");
+    if verified_or_builtin {
+        root.join(account_hex)
+    } else {
+        root.join("developer-storage").join(account_hex)
+    }
+}
+
+pub fn prepare_jail(settings: &IsolateSettings) -> Result<(), String> {
+    if settings.allow_storage {
+        std::fs::create_dir_all(&settings.jail_root).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// Seat `settings` on `splash` before its body is evaluated.
 ///
 /// Order matters: the jail and the quota are set before anything the app
@@ -141,12 +144,15 @@ impl IsolateSettings {
 /// is granted last, so a failure earlier leaves an isolate with less reach
 /// rather than more.
 pub fn apply(splash: &SplashRef, cx: &mut Cx, settings: &IsolateSettings) {
-    splash.set_sandbox_dir(cx, Some(settings.jail_root.clone()));
-    splash.set_storage_quota(cx, Some(settings.storage_quota));
+    if settings.allow_storage {
+        splash.set_sandbox_dir(cx, Some(settings.jail_root.clone()));
+        splash.set_storage_quota(cx, Some(settings.storage_quota));
+    } else {
+        splash.set_sandbox_dir(cx, None);
+        splash.set_storage_quota(cx, Some(0));
+    }
     splash.set_host_caps(cx, settings.capabilities.clone());
     splash.set_host_prompts(cx, settings.host_prompts);
-    // `Some(hosts)` turns enforcement on for this isolate; an empty list
-    // under a granted `net` reaches nothing.
     splash.set_policy(cx, Some(settings.hosts.clone()), Some(settings.instruction_budget));
     splash.set_memory_bytes(cx, Some(settings.memory_bytes as usize));
     splash.set_time_budget(cx, settings.time_budget);
@@ -209,7 +215,8 @@ mod tests {
             assert_within(&settings, policy);
             assert_eq!(settings.capabilities, policy.capabilities.iter().cloned().collect::<Vec<_>>());
             assert_eq!(settings.hosts, policy.hosts.iter().cloned().collect::<Vec<_>>());
-            assert_eq!(settings.storage_quota, policy.storage_bytes);
+            assert_eq!(settings.allow_storage, policy.allows("storage"));
+            assert_eq!(settings.storage_quota, if settings.allow_storage { policy.storage_bytes } else { 0 });
             assert_eq!(settings.instruction_budget, policy.instruction_budget);
             assert_eq!(settings.memory_bytes, policy.memory_bytes);
             assert_eq!(settings.host_prompts, policy.may_prompt);
@@ -218,9 +225,28 @@ mod tests {
     }
 
     #[test]
+    fn storage_requires_a_grant_and_separates_trust_and_accounts() {
+        let base = tempfile::tempdir().unwrap();
+        let trusted = storage_root_for(base.path(), "@a", true);
+        let developer = storage_root_for(base.path(), "@a", false);
+        assert_eq!(trusted, base.path().join("miniapps/4061"));
+        assert_eq!(developer, base.path().join("miniapps/developer-storage/4061"));
+        assert!(!developer.starts_with(&trusted));
+        assert_ne!(developer, storage_root_for(base.path(), "@b", false));
+        let denied = IsolateSettings::for_app(&policy(&[], &[], serde_json::json!({})), &trusted);
+        prepare_jail(&denied).unwrap();
+        assert_eq!(denied.storage_quota, 0);
+        assert!(!trusted.exists());
+        let granted = IsolateSettings::for_app(&policy(&["storage"], &[], serde_json::json!({})), &developer);
+        prepare_jail(&granted).unwrap();
+        assert!(granted.jail_root.is_dir());
+        assert!(!denied.jail_root.exists());
+    }
+
+    #[test]
     fn host_ceilings_clamp_what_the_app_asks() {
         let limits = HostLimits::default();
-        let policy = policy(&[], &[], serde_json::json!({"instruction_budget": u64::MAX, "memory_bytes": u64::MAX}));
+        let policy = policy(&["storage"], &[], serde_json::json!({"instruction_budget": u64::MAX, "memory_bytes": u64::MAX}));
         let settings = IsolateSettings::for_app(&policy, Path::new("/r"));
         assert_eq!(settings.storage_quota, limits.max_storage_bytes);
         assert_eq!(settings.instruction_budget, limits.max_instruction_budget);
@@ -242,25 +268,32 @@ mod tests {
         let before = settings.clone();
         settings.serve_bundle("127.0.0.1:4321".into(), false);
         assert_eq!(settings.hosts, ["127.0.0.1:4321"]);
-        assert_eq!(settings.capabilities, ["storage", "net"]);
+        assert_eq!(settings.capabilities, ["storage"]);
+        assert!(!settings.allow_net);
         assert_eq!(
             (settings.storage_quota, settings.instruction_budget, settings.memory_bytes, settings.host_prompts, settings.jail_root.clone()),
             (before.storage_quota, before.instruction_budget, before.memory_bytes, before.host_prompts, before.jail_root.clone()),
         );
         let mut card = before.clone();
         card.serve_bundle("127.0.0.1:4321".into(), true);
-        assert_eq!(card.capabilities, ["storage", "rinx.event", "net"]);
+        card.grant_l0_event();
+        assert_eq!(card.capabilities, ["storage", "rinx.event"]);
+        assert!(!card.allow_net);
+        let mut plain = before;
+        plain.grant_l0_event();
+        assert!(plain.hosts.is_empty() && !plain.allow_net);
+        assert_eq!(plain.capabilities, ["storage", "rinx.event"]);
     }
 
     #[test]
     fn only_a_system_app_gets_the_longer_time_budget() {
         let policy = policy(&["storage"], &[], serde_json::json!({}));
         let installed = IsolateSettings::for_app(&policy, Path::new("/r"));
-        assert_eq!(installed.time_budget, None);
+        assert_eq!(installed.time_budget, Some(Duration::from_secs(2)));
         let mut system = installed.clone();
         system.system_app();
         assert_eq!(system.time_budget, Some(SYSTEM_APP_TIME_BUDGET));
-        assert_eq!(IsolateSettings { time_budget: None, ..system }, installed);
+        assert_eq!(IsolateSettings { time_budget: installed.time_budget, ..system }, installed);
     }
 
     #[test]

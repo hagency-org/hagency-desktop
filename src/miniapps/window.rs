@@ -34,17 +34,6 @@ script_mod! {
         }
         body +: {
             flow: Down
-            toolbar := SolidView {
-                width: Fill height: Fit flow: Right
-                padding: 8 align: Align {x: 1.0 y: 0.5}
-                draw_bg.color: RINX_SURFACE
-                dock_back := RinxBackButton {
-                    width: Fit
-                    padding: Inset{left: 12 right: 12 top: 0 bottom: 0}
-                    spacing: 6
-                    text: #(crate::i18n::tr("Dock back")) i18n_text: "Dock back"
-                }
-            }
             workspace := MiniAppsSideRegion {}
         }
     }

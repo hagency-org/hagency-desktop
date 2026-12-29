@@ -30,7 +30,10 @@ impl Fixture {
         .unwrap()
     }
     fn entry(&self, version: &str, capabilities: &[&str]) -> Entry {
-        let artifact = format!("artifacts/counter/{version}.bundle");
+        self.named_entry("counter", version, capabilities)
+    }
+    fn named_entry(&self, id: &str, version: &str, capabilities: &[&str]) -> Entry {
+        let artifact = format!("artifacts/{id}/{version}.bundle");
         let root = self.dir.path().join(&artifact);
         fs::create_dir_all(&root).unwrap();
         fs::write(
@@ -39,7 +42,7 @@ impl Fixture {
         )
         .unwrap();
         let mut manifest = AppManifest::parse(
-            &json!({"schema":1,"id":"counter","name":"Counter","version":version,
+            &json!({"schema":1,"id":id,"name":"Counter","version":version,
             "integrity":{"bundle_blake3":""},"capabilities":capabilities})
             .to_string(),
         )
@@ -309,6 +312,7 @@ fn app_removed_from_catalog_remains_removable_in_the_library() {
     f.publish(2, vec![]);
     let s = c.refresh();
     assert!(s.apps[0].installed);
+    assert!(!s.apps[0].needs_conversation_grant);
     assert!(matches!(s.apps[0].status, Status::Unavailable(_)));
     assert!(c.open(&a).is_err());
     assert!(c.remove("counter").unwrap().apps.is_empty());
@@ -319,11 +323,25 @@ fn app_removed_from_catalog_remains_removable_in_the_library() {
 fn production_catalog_verifies_with_github_provenance_and_installs_app() {
     let root = tempfile::tempdir().unwrap();
     let mut client = Client::production(root.path().into(), "macos").unwrap();
-    let snapshot = client.refresh();
+    let started = Instant::now();
+    let snapshot = client.refresh_catalog_only();
+    let preferred = client
+        .source
+        .preferred
+        .lock()
+        .unwrap()
+        .map(|(i, _)| HUB_FALLBACK_URLS[i]);
+    println!(
+        "Initial catalog including verification: {:?} via {preferred:?}",
+        started.elapsed()
+    );
     assert!(snapshot.verified, "{:?}", snapshot.warning);
     assert!(snapshot.warning.is_none(), "{:?}", snapshot.warning);
     let seq = client.store.catalog().unwrap().sequence;
-    assert!(seq >= 17, "expected catalog-v2 sequence >= 17, got {seq}");
+    assert!(
+        seq > 0,
+        "expected a published Hagency catalog, got sequence {seq}"
+    );
     assert!(
         root.path().join("catalog-v2.json").is_file(),
         "v2 catalog cache must be persisted to catalog-v2.json"
@@ -343,10 +361,16 @@ fn production_catalog_verifies_with_github_provenance_and_installs_app() {
             }
             Status::Unavailable(reason) => {
                 unavailable_count += 1;
-                println!("UNAVAILABLE: {} ({}) v{} -> {reason}", app.id, app.name, app.version);
+                println!(
+                    "UNAVAILABLE: {} ({}) v{} -> {reason}",
+                    app.id, app.name, app.version
+                );
             }
             other => {
-                println!("OTHER({other:?}): {} ({}) v{}", app.id, app.name, app.version);
+                println!(
+                    "OTHER({other:?}): {} ({}) v{}",
+                    app.id, app.name, app.version
+                );
             }
         }
     }
@@ -356,36 +380,65 @@ fn production_catalog_verifies_with_github_provenance_and_installs_app() {
         available_count,
         unavailable_count
     );
-    assert!(available_count >= 1, "expected at least one compatible v2 app");
+    assert!(
+        available_count >= 1,
+        "expected at least one compatible v2 app"
+    );
 
-    // Pick a real compatible v2 app (prefer cameracard), install, verify-open,
+    // Pick a real compatible v2 app, install, verify-open,
     // and verify offline restart from the cached catalog-v2.json.
     let target = snapshot
         .apps
         .iter()
-        .find(|a| a.id == "io.github.ymote.cameracard" && matches!(a.status, Status::Available))
-        .or_else(|| snapshot.apps.iter().find(|a| matches!(a.status, Status::Available)))
+        .find(|a| matches!(a.status, Status::Available))
         .expect("compatible v2 app");
     let approval = Consent {
         id: target.id.clone(),
         entry: target.consent.clone(),
     };
-    let installed_snap = client.install(&approval).unwrap();
+    let started = Instant::now();
+    let bundle = client.launch(&approval).unwrap();
+    println!(
+        "First launch including download and installation: {:?}",
+        started.elapsed()
+    );
+    let installed_snap = client.snapshot();
     let installed_app = installed_snap
         .apps
         .iter()
         .find(|a| a.id == target.id)
         .unwrap();
     assert_eq!(installed_app.status, Status::Installed);
-    let bundle = client.open(&approval).unwrap();
     bundle.verify(&bundle.root).unwrap();
-    println!("Installed and verified live v2 app: {} v{}", target.id, target.version);
+    println!(
+        "Installed and verified live v2 app: {} v{}",
+        target.id, target.version
+    );
+    let started = Instant::now();
+    client.launch(&approval).unwrap();
+    println!("Installed launch: {:?}", started.elapsed());
+    let started = Instant::now();
+    let refreshed = client.refresh_catalog_only();
+    assert!(refreshed.warning.is_none(), "{:?}", refreshed.warning);
+    println!("Repeat catalog refresh: {:?}", started.elapsed());
+    let started = Instant::now();
+    client.warm_icons(started + Duration::from_secs(5));
+    println!(
+        "Warm icons: {:?}, {} available",
+        started.elapsed(),
+        client
+            .snapshot()
+            .apps
+            .iter()
+            .filter(|app| app.icon.is_some())
+            .count()
+    );
 
     drop(client);
     // Restart offline (no refresh) using only the persisted catalog-v2.json cache.
-    let offline = Client::production(root.path().into(), "macos").unwrap();
+    let mut offline = Client::production(root.path().into(), "macos").unwrap();
     assert!(offline.snapshot().verified);
-    let reopened = offline.open(&approval).unwrap();
+    let reopened = offline.launch(&approval).unwrap();
     reopened.verify(&reopened.root).unwrap();
 }
 
@@ -547,4 +600,502 @@ fn builtin_article_editor_survives_recent_history_snapshot_and_restart() {
     drop(c);
     let c = f.client();
     assert_eq!(c.snapshot().recent, [ARTICLE_ID]);
+}
+
+#[test]
+fn production_uses_only_the_official_mirrors_in_order() {
+    let root = tempfile::tempdir().unwrap();
+    let client = Client::production(root.path().into(), "macos").unwrap();
+    let Source::Mirrors(urls) = &client.source.config else {
+        panic!("production must use mirrors")
+    };
+    assert_eq!(HUB_URL, "https://apphub.hagency.org/");
+    assert_eq!(
+        urls.as_slice(),
+        [
+            HUB_URL,
+            "https://hagency-org.github.io/hagency-app-hub/",
+            "https://raw.githubusercontent.com/hagency-org/hagency-app-hub/main/",
+        ]
+    );
+}
+
+// Run loopback requests with proxies disabled, without mutating a parallel
+// test runner's process-wide environment.
+fn run_isolated_if_needed() -> bool {
+    if std::env::var("NO_PROXY").as_deref() == Ok("127.0.0.1") {
+        return false;
+    }
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env("NO_PROXY", "127.0.0.1")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+        "{result:?}"
+    );
+    true
+}
+
+fn mirrors(responses: Vec<(u16, Vec<u8>)>) -> (Source, std::thread::JoinHandle<Vec<String>>) {
+    use std::io::{BufRead, BufReader};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let source = Source::Mirrors(
+        ["primary", "pages", "raw"]
+            .map(|name| format!("{base}/{name}/"))
+            .to_vec(),
+    );
+    let server = std::thread::spawn(move || {
+        let mut paths = vec![];
+        for (status, body) in responses {
+            let (mut socket, _) = listener.accept().unwrap();
+            let headers: Vec<_> = BufReader::new(&socket)
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+                .collect();
+            paths.push(headers[0].split_whitespace().nth(1).unwrap().to_string());
+            if status == 304 {
+                assert!(body.is_empty());
+                assert!(
+                    headers
+                        .iter()
+                        .any(|h| h.eq_ignore_ascii_case("If-None-Match: \"release\"")),
+                    "{headers:?}"
+                );
+            }
+            write!(
+                socket,
+                "HTTP/1.1 {status} Test\r\nETag: \"release\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            socket.write_all(&body).unwrap();
+        }
+        paths
+    });
+    (source, server)
+}
+
+#[test]
+fn v2_pack_and_icon_prefer_the_last_success_and_fall_back_in_order() {
+    if run_isolated_if_needed() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let entry = fixture.entry("1", &[]);
+    let pack = fs::read(
+        fixture
+            .dir
+            .path()
+            .join(format!("{}.pack.json", entry.artifact)),
+    )
+    .unwrap();
+    let mut damaged: hub::Pack = serde_json::from_slice(&pack).unwrap();
+    damaged.files.insert("main.splash".into(), "YmFk".into());
+    let png = b"\x89PNG\r\n\x1a\nimage";
+    let (source, server) = mirrors(vec![
+        (503, vec![]),
+        (200, b"<html>".to_vec()),
+        (200, b"candidate".to_vec()),
+        (200, serde_json::to_vec(&damaged).unwrap()),
+        (200, pack),
+        (404, vec![]),
+        (200, b"<html>".to_vec()),
+        (200, png.to_vec()),
+    ]);
+    let source = source.connect();
+    source
+        .catalog(Channel::GithubV2, |text| {
+            if text == "candidate" {
+                Ok(())
+            } else {
+                Err("unverified".into())
+            }
+        })
+        .unwrap();
+    let root = fixture.root();
+    fs::create_dir_all(&root).unwrap();
+    let staged = source.stage(&root, &entry).unwrap();
+    assert!(staged.0.join("download/manifest.json").is_file());
+    drop(staged);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    fs::create_dir_all(root.join(".icons")).unwrap();
+    let (file, path) = source.icon_target(&root, &entry, "icon.png").unwrap();
+    assert!(source.cache_icon(&file, &path, Instant::now() + Duration::from_secs(5)));
+    assert_eq!(fs::read(&file).unwrap(), png);
+    assert!(!source.cache_icon(&file, &path, Instant::now() + Duration::from_secs(5)));
+    assert_eq!(
+        server.join().unwrap(),
+        [
+            "/primary/catalog-v2.json",
+            "/pages/catalog-v2.json",
+            "/raw/catalog-v2.json",
+            "/raw/artifacts/counter/1.bundle.pack.json",
+            "/primary/artifacts/counter/1.bundle.pack.json",
+            "/primary/artifacts/counter/1.bundle/icon.png",
+            "/pages/artifacts/counter/1.bundle/icon.png",
+            "/raw/artifacts/counter/1.bundle/icon.png",
+        ]
+    );
+}
+
+#[test]
+fn all_mirrors_failing_report_only_primary_and_custom_urls_stay_single() {
+    if run_isolated_if_needed() {
+        return;
+    }
+    let (source, server) = mirrors(vec![
+        (503, vec![]),
+        (200, b"<html>not ready</html>".to_vec()),
+        (200, br#"{"error":"unavailable"}"#.to_vec()),
+        (500, vec![]),
+    ]);
+    let root = tempfile::tempdir().unwrap();
+    let mut client = Client::new_github(root.path().into(), source, "macos").unwrap();
+    let snapshot = client.refresh();
+    assert!(!snapshot.verified);
+    let warning = snapshot.warning.unwrap();
+    assert!(
+        warning.contains("/primary/catalog-v2.json") && warning.contains("503"),
+        "{warning}"
+    );
+    assert!(!warning.contains("/pages/") && !warning.contains("/raw/"));
+    let Source::Mirrors(bases) = &client.source.config else {
+        unreachable!()
+    };
+    let single = Source::Remote(bases[1].clone()).connect();
+    let mut attempts = 0;
+    let error = single
+        .try_remote(|remote| {
+            attempts += 1;
+            remote.github_catalog().map_err(MirrorError::Unavailable)
+        })
+        .unwrap_err();
+    assert_eq!(attempts, 1);
+    assert!(error.contains("/pages/catalog-v2.json"));
+    assert_eq!(
+        server.join().unwrap(),
+        [
+            "/primary/catalog-v2.json",
+            "/pages/catalog-v2.json",
+            "/raw/catalog-v2.json",
+            "/pages/catalog-v2.json",
+        ]
+    );
+}
+
+#[test]
+fn mirror_security_rejections_take_priority_over_outages_and_html() {
+    if run_isolated_if_needed() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let entry = fixture.entry("1", &[]);
+    let catalog = fixture.dir.path().join("catalog.json");
+    fixture.publish(1, vec![entry.clone()]);
+    let older = fs::read(&catalog).unwrap();
+    let mut tampered: serde_json::Value = serde_json::from_slice(&older).unwrap();
+    tampered["sequence"] = 3.into();
+    fixture.publish(2, vec![entry.clone()]);
+    let root = fixture.root();
+    fs::create_dir_all(&root).unwrap();
+    fs::copy(&catalog, root.join("catalog.json")).unwrap();
+    let mut pack = hub::pack_dir(&fixture.dir.path().join(&entry.artifact)).unwrap();
+    pack.files.insert("main.splash".into(), "YmFk".into());
+    let html = (200, b"<html>not ready</html>".to_vec());
+    let (source, server) = mirrors(vec![
+        (503, vec![]),
+        (200, serde_json::to_vec(&tampered).unwrap()),
+        html.clone(),
+        (503, vec![]),
+        html.clone(),
+        (200, older),
+        (503, vec![]),
+        (200, serde_json::to_vec(&pack).unwrap()),
+        html,
+    ]);
+    let mut client =
+        Client::new(root.clone(), source, fixture.anchor.public_hex(), "macos").unwrap();
+    let signature = client.refresh_required().unwrap_err();
+    assert!(
+        signature.contains("signature does not match"),
+        "{signature}"
+    );
+    let rollback = client.refresh_required().unwrap_err();
+    assert!(rollback.contains("older than the one held"), "{rollback}");
+    assert_eq!(client.store.catalog().unwrap().sequence, 2);
+    let digest = client.source.stage(&root, &entry).err().unwrap();
+    assert!(digest.contains("bundle digest"), "{digest}");
+    assert_eq!(server.join().unwrap().len(), 9);
+}
+
+#[test]
+fn failed_cache_write_keeps_verified_state_and_retries_identical_bytes() {
+    let fixture = Fixture::new();
+    fixture.publish(1, vec![fixture.entry("1", &[])]);
+    let mut client = fixture.client();
+    let path = client.cache_path();
+    fs::create_dir(&path).unwrap();
+    assert!(client.refresh_required().is_err());
+    assert_eq!(client.store.catalog().unwrap().sequence, 1);
+    assert!(!client.durable);
+    fs::remove_dir(&path).unwrap();
+    client.refresh_required().unwrap();
+    assert!(client.durable);
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        client.store.catalog_json().unwrap()
+    );
+}
+
+#[test]
+fn sticky_mirror_reuses_etags_and_launch_keeps_installed_bytes_offline() {
+    if run_isolated_if_needed() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut entry = fixture.entry("1", &["matrix.send_message"]);
+    entry.listing =
+        Some(json!({"publisher":{"name":"Test"},"platforms":["macos"],"icon":"icon.png"}));
+    fixture.publish(1, vec![entry.clone()]);
+    let catalog = fs::read(fixture.dir.path().join("catalog.json")).unwrap();
+    let pack = fs::read(
+        fixture
+            .dir
+            .path()
+            .join(format!("{}.pack.json", entry.artifact)),
+    )
+    .unwrap();
+    let (source, server) = mirrors(vec![
+        (503, vec![]),
+        (200, catalog),
+        (304, vec![]),
+        (200, b"\x89PNG\r\n\x1a\nimage".to_vec()),
+        (200, pack),
+        (304, vec![]),
+    ]);
+    let mut client =
+        Client::new(fixture.root(), source, fixture.anchor.public_hex(), "macos").unwrap();
+    let cold = client.refresh_catalog_only();
+    assert!(cold.verified && cold.apps[0].icon.is_none());
+    assert!(cold.apps[0].needs_conversation_grant);
+    let warm = client.refresh();
+    assert!(warm.warning.is_none() && warm.apps[0].icon.is_some());
+    let approval = consent(&warm);
+    let bundle = client.launch(&approval).unwrap();
+    assert_eq!(client.snapshot().apps[0].status, Status::Installed);
+    assert_eq!(
+        server.join().unwrap(),
+        [
+            "/primary/catalog.json",
+            "/pages/catalog.json",
+            "/pages/catalog.json",
+            "/pages/artifacts/counter/1.bundle/icon.png",
+            "/pages/artifacts/counter/1.bundle.pack.json",
+            "/pages/catalog.json",
+        ]
+    );
+
+    // Even an attempted HTTP connection would show up on this listener.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    drop(client);
+    let source = Source::Remote(format!("http://{}", listener.local_addr().unwrap()));
+    let mut client =
+        Client::new(fixture.root(), source, fixture.anchor.public_hex(), "macos").unwrap();
+    assert_eq!(client.launch(&approval).unwrap().root, bundle.root);
+    fs::write(bundle.root.join("main.splash"), "tampered").unwrap();
+    assert!(client.launch(&approval).unwrap_err().contains("digest"));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn launch_rechecks_withdrawals_after_a_recent_refresh_and_staging() {
+    if run_isolated_if_needed() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut entry = fixture.entry("1", &["storage"]);
+    fixture.publish(1, vec![entry.clone()]);
+    let catalog = fs::read(fixture.dir.path().join("catalog.json")).unwrap();
+    let pack = fs::read(
+        fixture
+            .dir
+            .path()
+            .join(format!("{}.pack.json", entry.artifact)),
+    )
+    .unwrap();
+    entry.status = hub::Status::Withdrawn("recalled".into());
+    fixture.publish(2, vec![entry]);
+    let withdrawn = fs::read(fixture.dir.path().join("catalog.json")).unwrap();
+    let (source, server) = mirrors(vec![(200, catalog), (200, pack), (200, withdrawn)]);
+    let mut client =
+        Client::new(fixture.root(), source, fixture.anchor.public_hex(), "macos").unwrap();
+    let snapshot = client.refresh_catalog_only();
+    assert!(!snapshot.apps[0].needs_conversation_grant);
+    let approval = consent(&snapshot);
+    assert!(client.launch(&approval).unwrap_err().contains("withdrawn"));
+    assert!(client.store.installed_version("counter").is_none());
+    assert_eq!(
+        server.join().unwrap(),
+        [
+            "/primary/catalog.json",
+            "/primary/artifacts/counter/1.bundle.pack.json",
+            "/primary/catalog.json",
+        ]
+    );
+}
+
+#[test]
+fn launch_installs_updates_and_rejects_a_damaged_pack() {
+    let fixture = Fixture::new();
+    let mut client = fixture.client();
+    let first = fixture.entry("1", &[]);
+    fixture.publish(1, vec![first.clone()]);
+    let approval = consent(&client.refresh_catalog_only());
+    client.launch(&approval).unwrap();
+    let second = fixture.entry("2", &[]);
+    fixture.publish(2, vec![first, second.clone()]);
+    let update = client.refresh_catalog_only();
+    assert_eq!(update.apps[0].status, Status::Update);
+    assert!(client.launch(&approval).is_err());
+    let new_approval = consent(&update);
+    let path = fixture
+        .dir
+        .path()
+        .join(&second.artifact)
+        .join("main.splash");
+    let good = fs::read(&path).unwrap();
+    fs::write(&path, "damaged").unwrap();
+    fixture.repack(&second);
+    assert!(client.launch(&new_approval).unwrap_err().contains("digest"));
+    assert_eq!(
+        client.store.installed_version("counter").as_deref(),
+        Some("1")
+    );
+    fs::write(&path, good).unwrap();
+    fixture.repack(&second);
+    assert_eq!(client.launch(&new_approval).unwrap().manifest.version, "2");
+}
+
+#[test]
+fn icon_warming_runs_four_requests_in_parallel_and_skips_cached_files() {
+    if run_isolated_if_needed() {
+        return;
+    }
+    use std::io::{BufRead, BufReader};
+    let fixture = Fixture::new();
+    let entries = (0..5)
+        .map(|i| {
+            let mut entry = fixture.named_entry(&format!("counter-{i}"), "1", &[]);
+            entry.listing =
+                Some(json!({"publisher":{"name":"Test"},"platforms":["macos"],"icon":"icon.png"}));
+            entry
+        })
+        .collect();
+    fixture.publish(1, entries);
+    let root = fixture.root();
+    fs::create_dir_all(&root).unwrap();
+    fs::copy(
+        fixture.dir.path().join("catalog.json"),
+        root.join("catalog.json"),
+    )
+    .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let source = Source::Remote(format!("http://{}", listener.local_addr().unwrap()));
+    let client = Client::new(root, source, fixture.anchor.public_hex(), "macos").unwrap();
+    assert!(client.snapshot().apps.iter().all(|app| app.icon.is_none()));
+    assert!(!client.warm_icons(Instant::now()));
+    let server = std::thread::spawn(move || {
+        // Hold the first four connections open. A serial implementation
+        // cannot finish all downloads before the per-request timeout.
+        for batch in [4, 1] {
+            let mut sockets = vec![];
+            for _ in 0..batch {
+                let (socket, _) = listener.accept().unwrap();
+                let mut headers = BufReader::new(&socket).lines();
+                assert!(headers.next().unwrap().unwrap().contains("/icon.png "));
+                for line in headers {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                sockets.push(socket);
+            }
+            listener.set_nonblocking(true).unwrap();
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            listener.set_nonblocking(false).unwrap();
+            for mut socket in sockets {
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n\x89PNG\r\n\x1a\n").unwrap();
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    assert!(client.warm_icons(deadline));
+    let snapshot = client.snapshot();
+    assert_eq!(snapshot.apps.len(), 5);
+    assert!(
+        snapshot
+            .apps
+            .iter()
+            .all(|app| app.icon.as_deref().is_some_and(|p| Path::new(p).is_file()))
+    );
+    server.join().unwrap();
+    assert!(!client.warm_icons(deadline));
+}
+
+#[test]
+fn preferred_mirror_expires_and_security_rejections_still_win() {
+    let session = Source::default_remote().connect();
+    let index = |remote: &hub::Remote| {
+        session
+            .remotes
+            .iter()
+            .position(|r| std::ptr::eq(remote, r))
+            .unwrap()
+    };
+    *session.preferred.lock().unwrap() = Some((1, Instant::now()));
+    let mut order = vec![];
+    let error = session
+        .try_remote::<()>(|remote| {
+            let i = index(remote);
+            order.push(i);
+            match i {
+                2 => Err(MirrorError::Rejected("withdrawn".into())),
+                _ => Err(MirrorError::Unavailable("unreachable".into())),
+            }
+        })
+        .unwrap_err();
+    assert_eq!(order, [1, 0, 2]);
+    assert_eq!(error, "withdrawn");
+    *session.preferred.lock().unwrap() = Some((1, Instant::now() - Duration::from_secs(301)));
+    assert_eq!(session.try_remote(|remote| Ok(index(remote))).unwrap(), 0);
+}
+
+#[test]
+fn launching_without_mount_and_failed_record_do_not_publish_recents() {
+    let fixture = Fixture::new();
+    fixture.publish(1, vec![fixture.entry("1", &[])]);
+    let mut client = fixture.client();
+    let approval = consent(&client.refresh_catalog_only());
+    client.launch(&approval).unwrap();
+    let path = fixture.root().join("recent.json");
+    assert!(!path.exists());
+    assert!(client.snapshot().recent.is_empty());
+    fs::create_dir(&path).unwrap();
+    assert!(client.record_open(&approval.id).is_err());
+    assert!(client.snapshot().recent.is_empty());
+    fs::remove_dir(&path).unwrap();
+    assert_eq!(client.record_open(&approval.id).unwrap().recent, ["counter"]);
+    drop(client);
+    assert_eq!(fixture.client().snapshot().recent, ["counter"]);
 }

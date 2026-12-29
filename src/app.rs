@@ -1505,6 +1505,14 @@ impl MatchEvent for App {
                 continue;
             }
             if let Some(action) = action.downcast_ref::<crate::hagency::ui::HagencyAction>() {
+                // A native page supersedes a modal that has not started its script yet.
+                if !matches!(action, HagencyAction::Close) {
+                    let panel = self.ui.mini_apps_panel(cx, ids!(octoscript_apps_modal.content));
+                    if panel.is_opening() {
+                        let modal = self.ui.modal(cx, ids!(octoscript_apps_modal));
+                        panel.action(cx, modal, &MiniAppsAction::Close);
+                    }
+                }
                 if matches!(action,HagencyAction::NewProject) {
                     cx.action(SpaceManagementAction::Open{parent:None});continue;
                 }
@@ -5137,6 +5145,23 @@ mod back_navigation_tests {
             !mini_apps_panel.needs_background_events(),
             "closed octoscript_apps_modal must receive its parked reclaim Timer event"
         );
+    }
+
+    #[test]
+    fn native_management_cancels_a_pending_agent_modal() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut app = embedded_app(&mut cx);
+        app.app_state.logged_in = true;
+        crate::home::home_screen::set_effective_is_desktop_for_test(&mut cx, Some(false));
+        let modal = app.ui.modal(&cx, ids!(octoscript_apps_modal));
+        let panel = app.ui.mini_apps_panel(&cx, ids!(octoscript_apps_modal.content));
+        let open: ActionsBuf = vec![Box::new(MiniAppsAction::OpenPalpo("link".into()))];
+        app.handle_actions(&mut cx, &open);
+        assert!(modal.is_open() && panel.is_opening());
+        let management: ActionsBuf = vec![Box::new(HagencyAction::OpenAgents)];
+        app.handle_actions(&mut cx, &management);
+        assert!(!modal.is_open() && !panel.is_open() && !panel.is_opening());
+        crate::home::home_screen::set_effective_is_desktop_for_test(&mut cx, None);
     }
 
     #[test]

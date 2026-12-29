@@ -21,6 +21,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "hub_start.rs"]
+mod hub_start;
 #[path = "execution_ui.rs"]
 mod execution_ui;
 #[path = "sheet_ui.rs"]
@@ -45,6 +47,8 @@ mod personal_configuration_ui;
 mod web_connections_ui;
 #[path = "personal_folder_picker.rs"]
 mod personal_folder_picker;
+#[path = "builtin_start.rs"]
+mod builtin_start;
 #[path = "startup.rs"]
 mod startup;
 #[path = "owner_approvals.rs"]
@@ -393,9 +397,11 @@ script_mod! {
         show_bg: true
         draw_bg +: {color: instance(mod.widgets.RINX_PAGE) pixel: fn() {return self.color}}
         panel_chrome := View {
-            width: Fill height: Fill flow: Down padding: 20 spacing: 10
-            header := View {
-                width: Fill height: 38 flow: Right spacing: 8 align: Align{y: 0.5}
+            width: Fill height: Fill flow: Down padding: 0 spacing: 0
+            header := SolidView {
+                width: Fill height: 44 flow: Right spacing: 8 align: Align{y: 0.5}
+                padding: Inset{left: 12 right: 12 top: 6 bottom: 6}
+                draw_bg.color: RINX_SURFACE
                 left_slot := View {
                     width: 87 height: 32 flow: Right align: Align{x: 0.0 y: 0.5}
                     back := RinxButton {
@@ -422,7 +428,36 @@ script_mod! {
                 }
                 capsule := MiniAppCapsule {}
             }
-            panel_stack := View {width: Fill height: Fill flow: Down spacing: 12
+            header_line := SolidView {width: Fill height: 1 draw_bg.color: RINX_BORDER_SUBTLE}
+            panel_stack := View {width: Fill height: Fill flow: Down spacing: 0 padding: 0
+            hub_loading := View {
+                visible: false width: Fill height: Fill flow: Down spacing: 12 padding: 0
+                align: Align{x: 0.5 y: 0.45}
+                View {
+                    width: 84 height: 84 flow: Overlay align: Align{x: 0.5 y: 0.5}
+                    RoundedView {
+                        width: 64 height: 64 flow: Overlay align: Align{x: 0.5 y: 0.5}
+                        draw_bg +: {color: RINX_SURFACE border_radius: 16.0}
+                        hub_fallback := Icon {icon_walk: Walk{width: 32 height: 32} draw_icon +: {svg: ICON_SQUARES color: RINX_ACCENT}}
+                        hub_image := Image {visible: false width: 44 height: 44}
+                    }
+                    hub_spinner := PacedLoadingSpinner {visible: false width: 84 height: 84 draw_bg +: {color: RINX_ACCENT stroke_width: 2.5}}
+                }
+                hub_name := RinxLabel {width: Fill align: Align{x: 0.5} max_lines: 1 text_overflow: Ellipsis}
+                RinxHint {width: Fit text: #(crate::i18n::tr("Opening…")) i18n_text: "Opening…"}
+            }
+            builtin_loading := View {
+                visible: false width: Fill height: Fill flow: Down spacing: 14
+                align: Align{x: 0.5 y: 0.45}
+                RoundedView {
+                    width: 64 height: 64 flow: Overlay align: Align{x: 0.5 y: 0.5}
+                    draw_bg +: {color: RINX_SELECTED border_radius: 32.0}
+                    opening_spinner := PacedLoadingSpinner {visible: false width: 56 height: 56 draw_bg +: {color: RINX_ACCENT stroke_width: 2.5}}
+                    loading_agent := Icon {icon_walk: Walk{width: 24 height: 24} draw_icon +: {svg: ICON_ROBOT color: RINX_ACCENT}}
+                    loading_pulse := Icon {icon_walk: Walk{width: 24 height: 24} draw_icon +: {svg: mod.rinx_icons.gauge color: RINX_ACCENT}}
+                }
+                RinxLabel {width: Fit text: #(crate::i18n::tr("Loading…")) i18n_text: "Loading…"}
+            }
             library := MiniAppLibrary {visible: false}
         catalog := View {width: Fill height: Fill flow: Down spacing: 12
             catalog_title := RinxLabel {text: #(crate::i18n::tr("Built-in apps")) i18n_text: "Built-in apps"}
@@ -497,20 +532,34 @@ script_mod! {
                 run := RinxButton {text: #(crate::i18n::tr("Run")) i18n_text: "Run"}
             }
         }
-        // Shown only while the built-in panel is not running: it failed to
-        // start, or its session ended and could not be started again.
+        about_view := ScrollYView {
+            visible: false width: Fill height: Fill flow: Down spacing: 14
+            RinxPageTitle {width: Fill text: #(crate::i18n::tr("About & permissions")) i18n_text: "About & permissions"}
+            about_details := RinxLabel {width: Fill flow: Flow.Right{wrap: true}}
+            manage_app := RinxButton {width: Fill text: #(crate::i18n::tr("Manage or uninstall in App Hub")) i18n_text: "Manage or uninstall in App Hub"}
+            manage_confirmation := View {
+                visible: false width: Fill height: Fit flow: Down spacing: 8
+                RinxHint {width: Fill flow: Flow.Right{wrap: true}
+                    text: #(crate::i18n::tr("Leaving will close this app. Unsaved changes may be lost."))
+                    i18n_text: "Leaving will close this app. Unsaved changes may be lost."}
+                View {width: Fill height: Fit flow: Right spacing: 8
+                    stay := RinxButton {text: #(crate::i18n::tr("Cancel")) i18n_text: "Cancel"}
+                    leave := RinxPrimaryButton {text: #(crate::i18n::tr("Close and manage")) i18n_text: "Close and manage"}
+                }
+            }
+        }
         hagency_review := View {visible: false width: Fill height: Fill flow: Down spacing: 12
             recovery_scroll := ScrollYView {width: Fill height: Fill flow: Down spacing: 12
-                RinxPageTitle {width: Fill text: #(crate::i18n::tr("Hagency is not running")) i18n_text: "Hagency is not running"}
+                failure_title := RinxPageTitle {width: Fill}
                 account := RinxHint {width: Fill flow: Flow.Right{wrap: true}}
                 reason := RinxLabel {width: Fill flow: Flow.Right{wrap: true} text: ""}
             }
             buttons := View {width: Fill height: Fit flow: Right spacing: 12
-                hagency_cancel := RinxButton {text: #(crate::i18n::tr("Cancel")) i18n_text: "Cancel"}
+                hagency_cancel := RinxButton {text: #(crate::i18n::tr("Back")) i18n_text: "Back"}
                 hagency_run := RinxPrimaryButton {text: #(crate::i18n::tr("Retry")) i18n_text: "Retry"}
             }
         }
-        notice := RinxLabel {width: Fill height: Fit flow: Flow.Right{wrap: true} text: ""}
+        notice := RinxLabel {visible: false width: Fill height: Fit flow: Flow.Right{wrap: true} text: ""}
         approval := View {visible: false width: Fill height: Fit flow: Down spacing: 8
             details := RinxLabel {width: Fill flow: Flow.Right{wrap: true}}
             buttons := View {width: Fill height: Fit spacing: 8
@@ -610,7 +659,7 @@ script_mod! {
             use_room := RinxPrimaryButton {text: "Use this room"}
             cancel_room := RinxButton {text: "Cancel"}
         }
-        app_content := View {visible: false width: Fill height: Fill
+        app_content := View {visible: false width: Fill height: Fill padding: 0 spacing: 0
             card := Splash {width: Fill height: Fill}
         }
             }
@@ -679,6 +728,18 @@ script_mod! {
                             width: Fill height: Fit padding: 0 align: Align{x: 0.5}
                             flow: Flow.Right{wrap: true} max_lines: 2
                             text: #(crate::i18n::tr("Reload mini app")) i18n_text: "Reload mini app"
+                            draw_text +: {color: RINX_INK text_style: theme.font_regular{font_size: (11.5 * mod.widgets.RINX_TEXT_SCALE)}}
+                        }
+                    }
+                    more_about_tile := View {visible: false
+                        width: Fill height: Fit flow: Down spacing: 8 align: Align{x: 0.5}
+                        more_about := MiniAppSheetTileButton {
+                            draw_icon +: {svg: ICON_GLOBE}
+                        }
+                        Label {
+                            width: Fill height: Fit padding: 0 align: Align{x: 0.5}
+                            flow: Flow.Right{wrap: true} max_lines: 2
+                            text: #(crate::i18n::tr("About & permissions")) i18n_text: "About & permissions"
                             draw_text +: {color: RINX_INK text_style: theme.font_regular{font_size: (11.5 * mod.widgets.RINX_TEXT_SCALE)}}
                         }
                     }
@@ -761,6 +822,74 @@ struct Pending {
     turn: bool,
     navigation: Option<HostNavigation>,
 }
+// All native consent flows enqueue through this adapter, including those
+// completed asynchronously. Renewing a lease never rebinds existing replies.
+#[derive(Default)]
+struct PendingQueue {
+    origin: Option<Lease>,
+    entries: Vec<(Lease, Pending)>,
+}
+impl PendingQueue {
+    fn push(&mut self, request: Pending) {
+        if let Some(lease) = &self.origin {
+            self.entries.push((lease.clone(), request));
+        }
+    }
+    fn current(origin: &Lease, current: Option<&Lease>, account: &str) -> bool {
+        origin.check(account).is_ok() && current.is_some_and(|active|
+            active.identity() == origin.identity() && active.check(account).is_ok())
+    }
+    fn len(&self) -> usize { self.entries.len() }
+    fn is_empty(&self) -> bool { self.entries.is_empty() }
+}
+
+struct AboutInfo {
+    id: String,
+    name: String,
+    version: String,
+    publisher: String,
+    repository: String,
+    capabilities: Vec<String>,
+    hosts: Vec<String>,
+    room: Option<String>,
+    verified: bool,
+    installed: bool,
+}
+
+impl AboutInfo {
+    fn loading(app: &rinx_miniapp_catalog::App) -> Self {
+        let entry = serde_json::from_str::<Value>(&app.consent).unwrap_or_default();
+        let manifest = &entry["manifest"];
+        Self {
+            id: app.id.clone(), name: app.name.clone(), version: app.version.clone(),
+            publisher: app.publisher.clone(), repository: app.repository.clone(),
+            capabilities: serde_json::from_value(manifest["capabilities"].clone()).unwrap_or_default(),
+            hosts: serde_json::from_value(manifest["network"]["hosts"].clone()).unwrap_or_default(),
+            room: None, verified: true, installed: app.installed,
+        }
+    }
+
+    fn details(&self, loading: bool) -> String {
+        use crate::i18n::tr;
+        let shown = |value: &str| if value.is_empty() { "—".to_owned() } else { value.to_owned() };
+        let permissions = if loading { tr("Requested permissions") } else { tr("Granted permissions") };
+        let mut lines = vec![
+            format!("{}  ·  v{}", self.name, self.version),
+            self.id.clone(),
+            format!("{}  {}", tr("Publisher"), shown(&self.publisher)),
+            format!("{}  {}", tr("Repository"), shown(&self.repository)),
+            format!("{}  {}", permissions, shown(&self.capabilities.join(", "))),
+            format!("{}  {}", tr("Declared network hosts"), shown(&self.hosts.join(", "))),
+        ];
+        if self.capabilities.iter().any(|cap| cap == "net") {
+            lines.push(tr("Network access is granted by capability. Requests may reach hosts outside this list.").into());
+        }
+        lines.push(format!("{}  {}", tr("Authorized conversation"), self.room.as_deref().unwrap_or(tr("None"))));
+        if self.verified { lines.push(tr("Verified App Hub catalog").into()); }
+        lines.join("\n\n")
+    }
+}
+
 struct Approval {
     id: String,
     message: String,
@@ -872,6 +1001,22 @@ pub struct MiniAppsPanel {
     #[live]
     modal_host: bool,
     #[rust]
+    tab_hosted: bool,
+    #[rust(true)]
+    script_visible: bool,
+    #[rust]
+    last_user_interaction: Option<Instant>,
+    #[rust]
+    about: Option<AboutInfo>,
+    #[rust]
+    about_open: bool,
+    #[rust]
+    confirm_manage: bool,
+    #[rust]
+    catalog_origin: Option<(String, String, String)>,
+    #[rust]
+    startup_failed: bool,
+    #[rust]
     import_focus: crate::home::mobile::FormFocus,
     #[rust]
     open: bool,
@@ -904,6 +1049,10 @@ pub struct MiniAppsPanel {
     #[rust]
     package: Option<Package>,
     #[rust]
+    opening: Option<builtin_start::BuiltinStart>,
+    #[rust]
+    hub_start: Option<hub_start::HubStart>,
+    #[rust]
     lease: Option<Lease>,
     #[rust]
     parked: Option<ParkedPanel>,
@@ -932,7 +1081,7 @@ pub struct MiniAppsPanel {
     #[rust]
     data: Value,
     #[rust]
-    pending: Vec<Pending>,
+    pending: PendingQueue,
     #[rust]
     approvals: VecDeque<Approval>,
     #[rust]
@@ -1183,11 +1332,24 @@ impl ScriptHook for MiniAppsPanel {
         if self.open {
             let cx = vm.cx_mut();
             let show_header = self.shows_header();
-            self.view.mini_app_library(cx, ids!(library)).set_embedded_header(cx, !show_header);
+            self.view.mini_app_library(cx, ids!(library)).set_embedded_header(cx, !self.tab_hosted && !show_header);
             self.view.widget(cx, ids!(library)).set_visible(cx, self.showing_hub);
             self.view.view(cx, ids!(catalog)).set_visible(cx, self.showing_catalog);
             self.view.view(cx, ids!(header)).set_visible(cx, show_header);
             self.sync_more_sheet(cx);
+            self.view.view(cx, ids!(about_view)).set_visible(cx, self.about_open);
+            if self.about_open {
+                self.present_about(cx);
+                return;
+            }
+            if self.hub_start.is_some() {
+                self.show_hub_loading(cx);
+                return;
+            }
+            if self.opening.is_some() {
+                self.show_opening(cx);
+                return;
+            }
             let app = !self.showing_hub && !self.showing_catalog;
             self.view.view(cx, ids!(app_content)).set_visible(cx, app && self.project_room_reply.is_none());
             self.view.view(cx, ids!(project_room_picker)).set_visible(cx, self.project_room_reply.is_some());
@@ -1201,9 +1363,8 @@ impl ScriptHook for MiniAppsPanel {
                 self.present_selected_room(cx, selected);
             }
             self.view.view(cx, ids!(import_form)).set_visible(cx, app && self.lease.is_none());
-            self.sync_import_room_picker(cx);
-            self.view.label(cx, ids!(notice)).set_text(cx, &self.notice_text);
-            self.view.widget(cx, ids!(notice)).set_visible(cx, (self.board.is_none() && self.hagency.is_none()) || !self.notice_text.is_empty());
+            if !self.is_builtin_panel() { self.sync_import_room_picker(cx); }
+            self.notice(cx, &self.notice_text.clone());
             self.present_review_controls(cx);
             let imported = self.package.as_ref().and_then(Package::builtin_id).is_none();
             self.view.view(cx, ids!(bundle_path)).set_visible(cx, imported);
@@ -1235,7 +1396,7 @@ impl MiniAppsPanel {
     /// outer chrome, so it keeps `header` (with its WeChat-style top-right
     /// capsule) visible across all pages, including `App Hub`.
     fn shows_header(&self) -> bool {
-        self.modal_host || (!self.showing_hub && !self.direct_agent && self.board.is_none())
+        !self.tab_hosted && (self.modal_host || (!self.showing_hub && !self.direct_agent && self.board.is_none()))
     }
 
     fn has_native_prompt(&self) -> bool {
@@ -1247,13 +1408,21 @@ impl MiniAppsPanel {
             || self.project_room_reply.is_some()
     }
 
-    fn can_step_back(&self) -> bool {
-        self.has_native_prompt() || (!self.direct_agent && !self.showing_catalog)
+    fn can_step_back(&self, cx: &Cx) -> bool {
+        self.about_open || self.has_native_prompt() || (!self.direct_agent && !self.showing_catalog
+            && (!self.tab_hosted || !self.showing_hub
+                || self.view.mini_app_library(cx, ids!(library)).selected_title().is_some()))
     }
 
     fn current_header_title(&self, cx: &Cx) -> String {
-        if self.direct_agent {
+        if self.about_open {
+            crate::i18n::tr("About & permissions").to_owned()
+        } else if self.direct_agent || self.opening_agent() || self.is_builtin_panel() {
             crate::i18n::tr("Agent").to_owned()
+        } else if let Some(start) = &self.hub_start {
+            start.app.name.clone()
+        } else if let Some(start) = &self.opening {
+            crate::i18n::tr(&start.app.manifest.name).to_owned()
         } else if self.showing_hub {
             self.view
                 .mini_app_library(cx, ids!(library))
@@ -1276,10 +1445,14 @@ impl MiniAppsPanel {
         let on_import = !self.showing_catalog
             && !self.showing_hub
             && self.package.is_none()
+            && self.opening.is_none()
+            && self.hub_start.is_none()
             && !self.direct_agent;
         let title = self.current_header_title(cx);
         let subtitle = if let Some(package) = &self.package {
             format!("v{}", package.manifest.version)
+        } else if let Some(start) = &self.hub_start {
+            format!("v{}", start.app.version)
         } else if self.direct_agent {
             "Hagency".to_owned()
         } else if self.showing_hub || on_import {
@@ -1287,7 +1460,8 @@ impl MiniAppsPanel {
         } else {
             crate::i18n::tr("Built-in apps").to_owned()
         };
-        let builtin_id = self.package.as_ref().and_then(Package::builtin_id);
+        let builtin_id = self.opening.as_ref().map(|start| start.app.manifest.id.as_str())
+            .or_else(|| self.package.as_ref().and_then(Package::builtin_id));
         let is_agent = self.direct_agent || builtin_id == Some(super::palpo::APP_ID);
         let is_pulse = builtin_id == Some(crate::system_apps::SPACE_PULSE_ID);
         let is_hub = !is_agent && !is_pulse && self.showing_hub;
@@ -1297,19 +1471,64 @@ impl MiniAppsPanel {
         self.view.widget(cx, ids!(more_icon_default)).set_visible(cx, !is_agent && !is_pulse && !is_hub);
         self.view.label(cx, ids!(more_app_name)).set_text(cx, &title);
         self.view.label(cx, ids!(more_app_subtitle)).set_text(cx, &subtitle);
-        let reload_label = if self.package.is_some() {
+        let reload_label = if self.package.is_some() || self.opening.is_some() {
             crate::i18n::tr("Reload mini app")
         } else {
             crate::i18n::tr("Refresh list")
         };
         self.view.label(cx, ids!(more_reload_label)).set_text(cx, reload_label);
+        self.view.view(cx, ids!(more_about_tile)).set_visible(cx, (self.lease.is_some() || self.hub_start.is_some()) && !self.has_native_prompt() && self.approvals.is_empty() && !self.about_open);
+        self.view.view(cx, ids!(more_reload_tile)).set_visible(cx, self.hub_start.is_none() && !self.about_open);
         self.view.view(cx, ids!(more_all_apps_tile)).set_visible(cx, !self.showing_catalog);
         self.view.view(cx, ids!(more_hub_tile)).set_visible(cx, !self.showing_hub);
         self.view.view(cx, ids!(more_developer_tile)).set_visible(cx, !on_import);
     }
 
+    fn open_about(&mut self, cx: &mut Cx) {
+        self.set_more_open(cx, false);
+        if self.about.is_none() || self.has_native_prompt() || !self.approvals.is_empty() { return; }
+        self.about_open = true;
+        self.confirm_manage = false;
+        self.notify_script_visibility(cx, self.script_visible);
+        cx.set_key_focus(Area::Empty);
+        self.present_about(cx);
+    }
+
+    fn present_about(&mut self, cx: &mut Cx) {
+        let Some(info) = &self.about else { return };
+        for path in [ids!(app_content), ids!(hub_loading), ids!(hub_spinner), ids!(import_form),
+            ids!(hagency_review), ids!(notice), ids!(catalog), ids!(library)] {
+            self.view.widget(cx, path).set_visible(cx, false);
+        }
+        self.view.view(cx, ids!(about_view)).set_visible(cx, true);
+        self.view.label(cx, ids!(about_details)).set_text(cx, &info.details(self.hub_start.is_some()));
+        self.view.button(cx, ids!(manage_app)).set_visible(cx, info.verified && info.installed && !self.confirm_manage);
+        self.view.view(cx, ids!(manage_confirmation)).set_visible(cx, self.confirm_manage);
+        self.view.redraw(cx);
+    }
+
+    fn about_actions(&mut self, cx: &mut Cx, actions: &Actions) {
+        let Some(info) = self.about.as_ref().filter(|info| info.verified && info.installed) else { return };
+        if self.confirm_manage && self.view.button(cx, ids!(leave)).clicked(actions) {
+            let id = info.id.clone();
+            self.show_hub(cx);
+            self.view.mini_app_library(cx, ids!(library)).about(cx, &id);
+        } else if self.view.button(cx, ids!(manage_app)).clicked(actions)
+            || self.view.button(cx, ids!(stay)).clicked(actions)
+        {
+            self.confirm_manage = !self.confirm_manage;
+            self.present_about(cx);
+        }
+    }
+
     fn set_more_open(&mut self, cx: &mut Cx, open: bool) {
         self.more_open = open;
+        if open { self.last_user_interaction = None; }
+        // The native menu owns the next action. Starting the script underneath
+        // it would close the menu before a destination could be selected.
+        if open && let Some(start) = &mut self.opening {
+            start.frame = NextFrame::default();
+        }
         self.sync_more_sheet(cx);
         if open {
             cx.hide_text_ime();
@@ -1318,6 +1537,7 @@ impl MiniAppsPanel {
     }
 
     fn reload_current_surface(&mut self, cx: &mut Cx) {
+        if self.opening.is_some() { return; }
         if self.showing_hub {
             self.view.mini_app_library(cx, ids!(library)).refresh(cx);
         } else if self.showing_catalog {
@@ -1337,7 +1557,7 @@ impl MiniAppsPanel {
             }
         } else if self.package.is_some() {
             self.stop(cx);
-            if let Err(error) = self.run(cx) {
+            if let Err(error) = self.run(cx) && !self.startup_failed {
                 self.stop(cx);
                 self.notice(cx, &error);
                 self.present_review_controls(cx);
@@ -1355,6 +1575,7 @@ impl MiniAppsPanel {
         self.header_cache = None;
         self.stop(cx);
         self.package = None;
+        self.catalog_origin = None;
         self.palpo_action = None;
         self.review_notice.clear();
         self.reviewed_room.clear();
@@ -1366,7 +1587,7 @@ impl MiniAppsPanel {
         self.sync_imported_apps(true);
         self.view.mini_app_library(cx, ids!(library)).deactivate(cx);
         self.view.widget(cx, ids!(library)).set_visible(cx, false);
-        self.view.view(cx, ids!(header)).set_visible(cx, true);
+        self.view.view(cx, ids!(header)).set_visible(cx, self.shows_header());
         self.view.view(cx, ids!(catalog)).set_visible(cx, true);
         self.view.view(cx, ids!(import_form)).set_visible(cx, false);
         self.view.view(cx, ids!(app_content)).set_visible(cx, false);
@@ -1378,6 +1599,7 @@ impl MiniAppsPanel {
         self.header_cache = None;
         self.stop(cx);
         self.package = None;
+        self.catalog_origin = None;
         self.palpo_action = None;
         self.review_notice.clear();
         self.reviewed_room.clear();
@@ -1391,7 +1613,7 @@ impl MiniAppsPanel {
         self.view.view(cx, ids!(import_form)).set_visible(cx, false);
         self.view.view(cx, ids!(app_content)).set_visible(cx, false);
         self.view.view(cx, ids!(header)).set_visible(cx, show_header);
-        self.view.mini_app_library(cx, ids!(library)).set_embedded_header(cx, !show_header);
+        self.view.mini_app_library(cx, ids!(library)).set_embedded_header(cx, !self.tab_hosted && !show_header);
         self.view.widget(cx, ids!(library)).set_visible(cx, true);
         self.view.mini_app_library(cx, ids!(library)).begin(cx);
         self.notice(cx, "");
@@ -1400,6 +1622,22 @@ impl MiniAppsPanel {
     fn navigate_back(&mut self, cx: &mut Cx) -> bool {
         if self.more_open {
             self.set_more_open(cx, false);
+            return false;
+        }
+        if self.about_open {
+            self.about_open = false;
+            self.confirm_manage = false;
+            self.view.view(cx, ids!(about_view)).set_visible(cx, false);
+            if self.hub_start.is_some() {
+                self.show_hub_loading(cx);
+                self.advance_hub_start(cx);
+            } else {
+                self.view.view(cx, ids!(app_content)).set_visible(cx, self.lease.is_some());
+                self.notify_script_visibility(cx, self.script_visible);
+                self.notice(cx, &self.notice_text.clone());
+                self.reply_redraw = cx.new_next_frame();
+            }
+            self.view.redraw(cx);
             return false;
         }
         if self.reauthentication.is_some(){self.finish_reauthentication(cx,false);return false;}
@@ -1554,40 +1792,13 @@ impl MiniAppsPanel {
             self.package.as_ref().and_then(Package::builtin_id),
         )
     }
-    fn open_builtin(&mut self, cx: &mut Cx, index: usize) -> Result<(), String> {
-        let app = crate::system_apps::apps().get(index).ok_or("Unknown built-in app")?;
-        if app.native.is_some() {
-            cx.action(MiniAppsAction::Close);
-            crate::system_apps::launch_native(cx, app);
-        } else {
-            if self.parked.is_none() || app.manifest.id != super::palpo::APP_ID { self.stop(cx); }
-            self.package = None;
-            let package = Package::load_builtin(&app.manifest.id, &crate::app_data_dir().join("miniapps/imports"))?;
-            self.show_import(cx);
-            self.view.text_input(cx, ids!(import_form.room)).set_text(cx, "");
-            self.sync_import_room_picker(cx);
-            self.review_package(cx, package)?;
-            if app.manifest.id == super::palpo::APP_ID
-                || app.manifest.id == crate::system_apps::SPACE_PULSE_ID
-            {
-                // Built-in apps are packed into this build and verified against
-                // their sealed digest; they start immediately without a manual
-                // Review/Run step.
-                if let Err(error) = self.run(cx) {
-                    self.stop(cx);
-                    self.notice(cx, &error);
-                    self.present_review_controls(cx);
-                    return Err(error);
-                }
-            }
-        }
-        Ok(())
+    fn opening_agent(&self) -> bool {
+        self.opening.as_ref().is_some_and(|start| start.app.manifest.id == super::palpo::APP_ID)
     }
     fn is_builtin_panel(&self) -> bool {
         self.package.as_ref().and_then(Package::builtin_id) == Some(super::palpo::APP_ID)
     }
-    /// Loads the built-in panel again and starts it: Retry on its recovery
-    /// page. A failure is shown there.
+    /// Starts the built-in Agent panel, including explicit Retry from recovery.
     fn restart_builtin_panel(&mut self, cx: &mut Cx) {
         let result = crate::system_apps::apps().iter().position(|app| app.manifest.id == super::palpo::APP_ID)
             .ok_or_else(|| "Unknown built-in app".to_string())
@@ -1603,14 +1814,7 @@ impl MiniAppsPanel {
         self.view.label(cx, ids!(notice)).set_text(cx, message);
         self.view.label(cx, ids!(hagency_review.reason)).set_text(cx, message);
         let recovering = self.view.view(cx, ids!(hagency_review)).visible();
-        let builtin_space_pulse = self.package.as_ref().and_then(Package::builtin_id)
-            == Some(crate::system_apps::SPACE_PULSE_ID);
-        self.view.widget(cx, ids!(notice)).set_visible(
-            cx,
-            !recovering
-                && ((self.board.is_none() && self.hagency.is_none() && !builtin_space_pulse)
-                    || !message.is_empty()),
-        );
+        self.view.widget(cx, ids!(notice)).set_visible(cx, !recovering && !self.about_open && !message.is_empty());
     }
     /// Sweeps expired or LRU-evicted parked isolates, releasing the heavy
     /// `ScriptVm` heap (~64 MB) while keeping lightweight host state intact so
@@ -1663,10 +1867,21 @@ impl MiniAppsPanel {
         self.end_instance(cx);
     }
     fn end_instance(&mut self, cx: &mut Cx) {
+        self.cancel_hub_start(cx);
+        self.last_user_interaction = None;
+        self.about = None;
+        self.about_open = false;
+        self.confirm_manage = false;
+        self.view.view(cx, ids!(about_view)).set_visible(cx, false);
+        if self.opening.take().is_some() {
+            self.set_opening_visible(cx, false);
+        }
         self.more_open = false;
         self.view.view(cx, ids!(more_sheet)).set_visible(cx, false);
         self.finish_pending_owner_approvals(cx, false);
         self.launching_saved_import = None;
+        self.restyle_card = false;
+        self.startup_failed = false;
         self.view.view(cx, ids!(hagency_review)).set_visible(cx, false);
         self.reauthentication=None;
         self.view.view(cx,ids!(account_confirmation)).set_visible(cx,false);
@@ -1692,11 +1907,11 @@ impl MiniAppsPanel {
         }
         self.palpo = None;
         if let Some(host) = self.hagency.take() {host.retire();}
-        self.pending.clear();
+        self.pending = PendingQueue::default();
         self.assets = None;
         self.approvals.clear();
         self.view.view(cx, ids!(approval)).set_visible(cx, false);
-        if self.parked.is_none() { self.view.splash(cx, ids!(card)).set_text(cx, ""); }
+        if self.parked.is_none() { super::sandbox::release_isolate(&self.view.splash(cx, ids!(card)), cx); }
         self.view.view(cx, ids!(import_form)).set_visible(cx, true);
         self.publish_to_assistant();
     }
@@ -1995,11 +2210,17 @@ impl MiniAppsPanel {
         self.view.redraw(cx);
     }
     fn present_review_controls(&mut self, cx: &mut Cx) {
-        let palpo = self.package.as_ref().and_then(Package::builtin_id) == Some(super::palpo::APP_ID);
-        let reviewing = palpo && self.lease.is_none() && !self.showing_catalog && !self.showing_hub;
+        let palpo = self.is_builtin_panel() || (self.direct_agent && self.package.is_none());
+        let reviewing = (palpo || self.startup_failed) && self.opening.is_none() && self.lease.is_none() && !self.showing_catalog && !self.showing_hub;
         self.view.view(cx, ids!(hagency_review)).set_visible(cx, reviewing);
         if reviewing {
-            // Keep this built-in flow separate from imported apps' review forms.
+            let title = if self.startup_failed && let Some(package) = &self.package {
+                crate::i18n::format_in(crate::i18n::language(), "{app} could not open",
+                    &[("app", crate::i18n::tr(&package.manifest.name).to_owned())])
+            } else {
+                crate::i18n::tr("Hagency is not running").to_owned()
+            };
+            self.view.label(cx, ids!(failure_title)).set_text(cx, &title);
             self.view.view(cx, ids!(import_form)).set_visible(cx, false);
             self.view.view(cx, ids!(app_content)).set_visible(cx, false);
             let account = crate::sliding_sync::current_user_id().map(|id| id.to_string()).unwrap_or_default();
@@ -2198,31 +2419,34 @@ impl MiniAppsPanel {
                     .set_cell(octoscript_ui_l0::CARD_STATE_KEY, &field, value);
             }
         }
-        let server = if package.has_bundle_assets() {
+        let server = if package.needs_asset_origin() {
             let server = octosense_app_contract::AssetServer::start(&package.root)?;
             octosense_app_contract::rewrite_assets(&mut self.data, server.origin());
             Some(server)
         } else {
             None
         };
-        let account_dir: String = account.bytes().map(|b| format!("{b:02x}")).collect();
+        let verified_or_builtin = package.builtin_id().is_some() || package.is_verified();
         // The local core's default read boundary is its data root. Allocate
         // an account/app child there and then narrow the session to that child.
         // The location comes from the native host, never from bundle input.
         // The isolate's own storage stays in Rinx's data dir; the assistant's
         // workspace for this instance is its kernel request context's.
-        let root = crate::app_data_dir().join("miniapps").join(account_dir);
+        let root = super::sandbox::storage_root_for(&crate::app_data_dir(), &account, verified_or_builtin);
         let mut settings = super::sandbox::IsolateSettings::for_app(&package.policy, &root);
         if package.builtin_id().is_some() {
             settings.system_app();
         }
-        if package.builtin_id().is_some() && package.policy.allows("clipboard") {
+        if package.policy.allows("clipboard") {
             settings.grant_clipboard_copy();
         }
         if is_builtin_space_pulse {
             settings.grant_space_pulse_host();
         }
-        std::fs::create_dir_all(&settings.jail_root).map_err(|e| e.to_string())?;
+        if !package.script {
+            settings.grant_l0_event();
+        }
+        super::sandbox::prepare_jail(&settings)?;
         let wants_octos = package
             .manifest
             .capabilities
@@ -2248,20 +2472,34 @@ impl MiniAppsPanel {
             if let (Some(host), Some(reads)) = (&self.hagency, reads) { host.restore_reads(&lease, reads); }
             true
         });
+        if !resumed {
+            super::sandbox::release_isolate(&splash, cx);
+        }
         super::sandbox::apply(&splash, cx, &settings);
         splash.set_host_tag(cx, Some(self.tag.clone()));
         self.assets = server;
         self.pulse_session = Default::default();
+        let origin = self.catalog_origin.as_ref().filter(|(id, _, _)| package.is_verified() && id == &package.manifest.id);
+        self.about = Some(AboutInfo {
+            id: package.manifest.id.clone(), name: package.manifest.name.clone(),
+            version: package.manifest.version.clone(),
+            publisher: origin.map(|(_, publisher, _)| publisher.clone()).unwrap_or_default(),
+            repository: origin.map(|(_, _, repo)| repo.clone()).unwrap_or_default(),
+            capabilities: package.manifest.capabilities.clone(), hosts: package.manifest.network.hosts.clone(),
+            room: lease.identity().room.clone(), verified: package.is_verified(), installed: true,
+        });
+        let record = package.is_verified() || package.builtin_id() == Some(crate::system_apps::SPACE_PULSE_ID);
+        self.pending.origin = Some(lease.clone());
         self.lease = Some(lease);
         self.publish_to_assistant();
-        if resumed {
-            self.notify_script_visibility(cx, true);
-        } else {
+        if !resumed {
             self.render(cx)?;
         }
         let calls = self.package.as_ref().unwrap().bindings.on_open.clone();
         for call in calls {
-            self.binding(cx, call, "root", &Value::Null)?;
+            if self.binding(cx, call, "root", &Value::Null).is_err() {
+                return Err(self.fail_startup(cx));
+            }
         }
         if let Some(saved_id) = saved_import_id {
             let _ = super::local_imports::touch(&account, &saved_id);
@@ -2288,33 +2526,29 @@ impl MiniAppsPanel {
         self.view.view(cx, ids!(app_content)).set_visible(cx, true);
         self.view.view(cx, ids!(import_form)).set_visible(cx, false);
         self.view.view(cx, ids!(hagency_review)).set_visible(cx, false);
-        let is_space_pulse = self.package.as_ref().and_then(Package::builtin_id)
-            == Some(crate::system_apps::SPACE_PULSE_ID);
-        self.notice(
-            cx,
-            if self.hagency.is_some() || is_space_pulse {
-                ""
-            } else {
-                "Running · Back closes this app and revokes its services."
-            },
-        );
-        if self.board.is_some() {
-            self.view.view(cx, ids!(header)).set_visible(cx, show_header);
-            self.notice(cx, "");
+        self.view.view(cx, ids!(catalog)).set_visible(cx, false);
+        self.notice(cx, "");
+        self.notify_script_visibility(cx, self.script_visible);
+        if record && let Some(info) = &self.about {
+            self.view.mini_app_library(cx, ids!(library)).record(&account, &info.id);
         }
         Ok(())
     }
     fn render(&mut self, cx: &mut Cx) -> Result<(), String> {
+        match self.render_source(cx) {
+            Err(_) if !self.startup_failed => Err(self.fail_startup(cx)),
+            result => result,
+        }
+    }
+
+    fn render_source(&mut self, cx: &mut Cx) -> Result<(), String> {
         let package = self.package.as_ref().ok_or("No package")?;
         if package.script {
-            let source = if let Some(server) = self.assets.as_ref() {
-                octosense_app_contract::script_source(&package.root, server.origin())
-                    .ok_or("Missing main.splash")??.into()
-            } else {
-                package.source.clone()
-            };
+            let origin = self.assets.as_ref().map(octosense_app_contract::AssetServer::origin);
+            let source = package.resolved_script_source(origin).into_owned();
             return self.install_script_source(cx, &source);
         }
+        if package.source.trim().is_empty() { return Err("Empty card".into()); }
         let report = octoscript_ui_l0::realize_with_state(
             &package.source,
             &self.data,
@@ -2340,8 +2574,7 @@ impl MiniAppsPanel {
         let body = format!(
             "let NAV = fn(t, v=\"\") {{ host.request(\"rinx.event\", {{route:t, value:v}}, fn(r){{}}) }}\nwidth:Fill height:Fill flow:Down\n{ui}"
         );
-        self.view.splash(cx, ids!(card)).reapply_text(cx, &body);
-        Ok(())
+        self.install_card_source(cx, &body, true)
     }
     fn begin_room_picker(&mut self, cx: &mut Cx, args: Value, reply: (usize, u64)) -> Result<(), String> {
         if args != json!({}) || self.execution_confirmation.is_some() || self.reauthentication.is_some() || self.project_room_reply.is_some() || self.provider_confirmation.is_some() || self.grant_confirmation.is_some() || self.adoption_confirmation.is_some() {
@@ -2410,7 +2643,7 @@ impl MiniAppsPanel {
         reply: Option<(usize, u64)>,
         target: Option<String>,
     ) -> Result<(), String> {
-        if target.is_some() && self.pending.iter().any(|p| p.target == target) {
+        if target.is_some() && self.pending.entries.iter().any(|(_, p)| p.target == target) {
             return Err("This action is already running".into());
         }
         if service == crate::host::hagency::tool_approvals::OPEN && !cfg!(feature = "agent_chat") {
@@ -2578,29 +2811,48 @@ impl MiniAppsPanel {
         let account = crate::sliding_sync::current_user_id();
         let account = account.as_deref().map(|id| id.as_str()).unwrap_or_default();
         if lease.check(account).is_err() {
-            let renewed = self.is_builtin_panel() && Instant::now() >= lease.expires()
+            let natural_expiry = Instant::now() >= lease.expires()
                 && self.renewed.is_none_or(|at| at.elapsed() >= Duration::from_secs(60));
-            if renewed { self.renewed = Some(Instant::now()); }
-            let next = self.package.as_ref().filter(|p| renewed && p.unchanged().is_ok())
+            if natural_expiry { self.renewed = Some(Instant::now()); }
+            let next = self.package.as_ref().filter(|p| natural_expiry && p.unchanged().is_ok())
                 .and_then(|package| {
-                    if lease.identity().room.is_some() || !self.reviewed_room.is_empty()
-                        || lease.identity().app != package.manifest.id { return None; }
-                    let next = super::AUTHORITY.renew_expired(
-                        &lease, account, &package.manifest.capabilities.iter().cloned().collect(),
-                        &Default::default(), Instant::now() + Duration::from_secs(3600),
-                    )?;
-                    self.hagency.as_ref()?.renew(&next, &package.manifest.integrity.bundle_blake3).then_some(next)
+                    if lease.identity().app != package.manifest.id { return None; }
+                    if self.is_builtin_panel() {
+                        if lease.identity().room.is_some() || !self.reviewed_room.is_empty() { return None; }
+                        let next = super::AUTHORITY.renew_expired(
+                            &lease, account, &package.manifest.capabilities.iter().cloned().collect(),
+                            &Default::default(), Instant::now() + Duration::from_secs(3600),
+                        )?;
+                        self.hagency.as_ref()?.renew(&next, &package.manifest.integrity.bundle_blake3).then_some(next)
+                    } else if self.script_visible
+                        && (package.builtin_id() == Some(crate::system_apps::SPACE_PULSE_ID) || package.is_verified())
+                    {
+                        super::AUTHORITY.renew_preserving_scope(
+                            &lease, account, Instant::now() + Duration::from_secs(3600),
+                        )
+                    } else {
+                        None
+                    }
                 });
             if let Some(next) = next {
                 lease = next;
+                self.pending.origin = Some(lease.clone());
                 self.lease = Some(lease.clone());
             } else {
+                let structured_recovery = self
+                    .package
+                    .as_ref()
+                    .is_some_and(|p| p.is_verified() || p.builtin_id().is_some());
                 self.stop(cx);
-                self.notice(cx, crate::i18n::tr(if self.is_builtin_panel() {"Session ended."} else {"Session ended. Review and run again."}));
+                self.startup_failed = structured_recovery;
+                self.notice(cx, crate::i18n::tr(if structured_recovery {"Session ended."} else {"Session ended. Review and run again."}));
                 self.present_review_controls(cx);
                 return;
             }
         }
+        // Defer new prompts and callbacks under the read-only page. Lease
+        // expiration and account changes above must still tear down the app.
+        if self.about_open { return; }
         let heap = self.view.splash(cx, ids!(card)).isolate_heap_key(cx);
         if self.provider_confirmation.as_mut().is_some_and(|pending|pending.consent.poll()) {
             self.reply_ceiling(cx);
@@ -2616,13 +2868,16 @@ impl MiniAppsPanel {
         let owned_heaps: Vec<_> = heap.into_iter().collect();
         let mut responded = self.drain_splash_requests(cx, &owned_heaps);
         let mut updates = Vec::new();
-        self.pending.retain_mut(|pending| {
+        self.pending.entries.retain_mut(|(origin, pending)| {
+            if !PendingQueue::current(origin, Some(&lease), account) {
+                return false;
+            }
             let mut done = false;
             loop {
                 match pending.receiver.try_recv() {
                     Ok(event) => {
                         let complete = matches!(event, ServiceEvent::Complete(_));
-                        updates.push((pending.reply, pending.target.clone(), pending.turn, pending.navigation, pending.started, event));
+                        updates.push((origin.clone(), pending.reply, pending.target.clone(), pending.turn, pending.navigation, pending.started, event));
                         if complete {
                             done = true;
                             break;
@@ -2630,7 +2885,7 @@ impl MiniAppsPanel {
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        updates.push((
+                        updates.push((origin.clone(),
                             pending.reply,
                             pending.target.clone(),
                             pending.turn,
@@ -2646,7 +2901,7 @@ impl MiniAppsPanel {
                 }
             }
             if !done && pending.started.elapsed() > Duration::from_secs(185) {
-                updates.push((
+                updates.push((origin.clone(),
                     pending.reply,
                     pending.target.clone(),
                     pending.turn,
@@ -2659,7 +2914,10 @@ impl MiniAppsPanel {
             !done
         });
         let mut redraw = false;
-        for (reply, target, turn, navigation, started, event) in updates {
+        for (lease, reply, target, turn, navigation, started, event) in updates {
+            if !PendingQueue::current(&lease, self.lease.as_ref(), account) {
+                continue;
+            }
             let (complete, mut result) = match event {
                 ServiceEvent::Data(v) => (false, Ok(v)),
                 ServiceEvent::Complete(r) => (true, r),
@@ -2905,17 +3163,37 @@ impl MiniAppsPanel {
             .unwrap_or_default()
     }
 
-    fn handle_clipboard_copy(&self, cx: &mut Cx, args: Value) -> Result<Value, String> {
+    fn interactive(&self) -> bool {
+        self.open && self.script_visible && !self.about_open && !self.more_open && !self.has_native_prompt()
+            && self.owner_approvals.is_none() && self.approvals.is_empty()
+    }
+    fn track_interaction(&mut self, cx: &Cx, event: &Event, rect: Rect) {
+        if self.lease.is_some() && self.interactive() && rect.size.x > 0. && rect.size.y > 0. {
+            let gesture = match event {
+                Event::MouseDown(e) => rect.contains(e.abs),
+                Event::TouchUpdate(e) => e.touches.iter().any(|t|
+                    matches!(t.state, makepad_widgets::event::TouchState::Start) && rect.contains(t.abs)),
+                Event::KeyDown(e) => !e.is_repeat && cx.key_focus().is_valid(cx)
+                    && rect.contains(cx.key_focus().rect(cx).pos),
+                _ => false,
+            };
+            if gesture { self.last_user_interaction = Some(Instant::now()); }
+        }
+    }
+    fn clipboard_gesture(&self) -> bool {
+        self.interactive() && self.last_user_interaction.is_some_and(|at| at.elapsed() <= Duration::from_secs(3))
+    }
+
+    fn clipboard_text<'a>(&self, account: Option<&str>, args: &'a Value) -> Result<&'a str, String> {
         let package = self.package.as_ref().ok_or("No package")?;
-        if package.builtin_id().is_none() {
-            return Err("Built-in app required".into());
+        if package.builtin_id().is_none() && !self.clipboard_gesture() {
+            return Err("Clipboard requires a recent interaction with this app".into());
         }
         if !package.policy.allows("clipboard") {
             return Err("Mini app was not granted clipboard".into());
         }
         let lease = self.lease.as_ref().ok_or("Mini app is closed")?;
-        let account = crate::sliding_sync::current_user_id().ok_or("Not logged in")?;
-        lease.check(account.as_str())?;
+        lease.authorize(account.ok_or("Not logged in")?, "clipboard", None)?;
         let text = args
             .get("text")
             .and_then(Value::as_str)
@@ -2923,6 +3201,12 @@ impl MiniAppsPanel {
         if text.len() > super::space_pulse::MAX_CLIPBOARD_BYTES {
             return Err("Clipboard text exceeds 64 KiB limit".into());
         }
+        Ok(text)
+    }
+
+    fn handle_clipboard_copy(&self, cx: &mut Cx, args: Value) -> Result<Value, String> {
+        let account = crate::sliding_sync::current_user_id();
+        let text = self.clipboard_text(account.as_ref().map(|id| id.as_str()), &args)?;
         cx.copy_to_clipboard(text);
         Ok(json!({ "copied": true }))
     }
@@ -2957,6 +3241,7 @@ impl MiniAppsPanel {
         let (updated, count) = Self::refresh_space_pulse_lease(lease, || {
             Self::joined_space_and_group_room_ids(cx)
         });
+        self.pending.origin = Some(updated.clone());
         self.lease = Some(updated);
         Ok(json!({ "roomCount": count, "nowMs": now_ms }))
     }
@@ -2995,14 +3280,10 @@ impl MiniAppsPanel {
     }
 
     fn notify_script_visibility(&mut self, cx: &mut Cx, visible: bool) {
-        if !self.open
-            || self.lease.is_none()
-            || !matches!(
-                self.package.as_ref().and_then(Package::builtin_id),
-                Some(octosense_app_contract::hagency::APP_ID)
-                    | Some(crate::system_apps::SPACE_PULSE_ID)
-            )
-        {
+        self.script_visible = visible;
+        let visible = visible && !self.about_open;
+        if !visible { self.last_user_interaction = None; }
+        if !self.open || self.lease.is_none() || !self.package.as_ref().is_some_and(|p| p.script) {
             return;
         }
         let state = if visible { "visible" } else { "hidden" };
@@ -3024,6 +3305,11 @@ impl Widget for MiniAppsPanel {
             }
             return;
         }
+        if matches!(event, Event::MouseDown(_) | Event::TouchUpdate(_) | Event::KeyDown(_)) {
+            let rect = self.view.widget(cx, ids!(app_content)).area().clipped_rect(cx);
+            self.track_interaction(cx, event, rect);
+        }
+        self.advance_opening(cx, event);
         // Desktop focus is routed by the exact mini-app window host. On mobile
         // the retained panel follows the application's foreground lifecycle.
         #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
@@ -3050,8 +3336,8 @@ impl Widget for MiniAppsPanel {
                 self.poll_adoption_confirmation(cx);
             }
         }
-        if self.more_open && matches!(event, Event::KeyUp(KeyEvent { key_code: KeyCode::Escape, .. })) {
-            self.set_more_open(cx, false);
+        if (self.more_open || self.about_open) && matches!(event, Event::KeyUp(KeyEvent { key_code: KeyCode::Escape, .. })) {
+            self.navigate_back(cx);
             return;
         }
         if has_modal && (self.execution_key(cx,event) || self.reauthentication_key(cx,event) || self.adoption_key(cx,event) || self.grant_key(cx,event) || self.ceiling_key(cx,event) || self.provider_key(cx,event)) {return;}
@@ -3070,6 +3356,9 @@ impl Widget for MiniAppsPanel {
         }
         if self.more_open {
             self.view.view(cx, ids!(more_sheet)).handle_event(cx, event, scope);
+        } else if self.about_open {
+            self.view.view(cx, ids!(header)).handle_event(cx, event, scope);
+            self.view.view(cx, ids!(about_view)).handle_event(cx, event, scope);
         } else {
             self.view.handle_event(cx, event, scope);
         }
@@ -3095,6 +3384,7 @@ impl Widget for MiniAppsPanel {
             }
             if self.view.button(cx, ids!(capsule.close)).clicked(actions) {
                 self.set_more_open(cx, false);
+                self.cancel_hub_start(cx);
                 cx.action(MiniAppsAction::Close);
                 return;
             }
@@ -3111,6 +3401,8 @@ impl Widget for MiniAppsPanel {
                 } else if self.view.button(cx, ids!(more_reload)).clicked(actions) {
                     self.set_more_open(cx, false);
                     self.reload_current_surface(cx);
+                } else if self.view.button(cx, ids!(more_about)).clicked(actions) {
+                    self.open_about(cx);
                 } else if self.view.button(cx, ids!(more_all_apps)).clicked(actions) {
                     self.set_more_open(cx, false);
                     self.show_catalog(cx);
@@ -3120,7 +3412,7 @@ impl Widget for MiniAppsPanel {
                 } else if self.view.button(cx, ids!(more_developer)).clicked(actions) {
                     let from_hub = self.showing_hub;
                     self.set_more_open(cx, false);
-                    if self.package.is_some() || self.direct_agent {
+                    if self.package.is_some() || self.opening.is_some() || self.hub_start.is_some() || self.direct_agent {
                         self.direct_agent = false;
                         self.stop(cx);
                         self.package = None;
@@ -3134,6 +3426,11 @@ impl Widget for MiniAppsPanel {
                     self.show_import(cx);
                     self.notice(cx, "Import an OctoSense bundle to review its services.");
                 }
+                return;
+            }
+            if self.opening.is_some() { return; }
+            if self.about_open {
+                self.about_actions(cx, actions);
                 return;
             }
             if self.reauthentication.is_some() {
@@ -3227,23 +3524,24 @@ impl Widget for MiniAppsPanel {
                 return;
             }
             if self.view.button(cx, ids!(hagency_cancel)).clicked(actions) {
-                self.show_catalog(cx);
+                if self.navigate_back(cx) { cx.action(MiniAppsAction::Close); }
                 return;
             }
             for action in actions {
                 if !self.showing_hub { break; }
                 if let Some(action) = action.downcast_ref::<LibraryAction>() {
+                    if action.source() != self.view.widget(cx, ids!(library)).widget_uid() { continue; }
                     match action {
-                        LibraryAction::Back => { self.navigate_back(cx); }
-                        LibraryAction::Developer => {
+                        LibraryAction::Back(_) => { self.navigate_back(cx); }
+                        LibraryAction::Developer(_) => {
                             self.return_to_hub = true;
                             self.show_import(cx);
                         }
-                        LibraryAction::Article => {
+                        LibraryAction::Article(_) => {
                             cx.action(MiniAppsAction::Close);
                             crate::system_apps::open_article(cx);
                         }
-                        LibraryAction::SpacePulse => {
+                        LibraryAction::SpacePulse(_) => {
                             self.return_to_hub = true;
                             let result = crate::system_apps::apps()
                                 .iter()
@@ -3255,20 +3553,16 @@ impl Widget for MiniAppsPanel {
                                 self.notice(cx, &error);
                             }
                         }
-                        LibraryAction::Launch(bundle, room, account) => {
-                            if crate::sliding_sync::current_user_id().is_none_or(|user| user.as_str() != account) { continue; }
-                            self.return_to_hub = true;
-                            self.reviewed_room = room.clone().unwrap_or_default();
-                            self.view.text_input(cx, ids!(import_form.room)).set_text(cx, &self.reviewed_room);
-                            self.sync_import_room_picker(cx);
-                            let result = Package::load_verified(bundle.clone(), &crate::app_data_dir().join("miniapps/imports"))
-                                .and_then(|package| { self.package = Some(package); self.run(cx) });
-                            if let Err(error) = result {
-                                self.show_hub(cx);
-                                self.notice(cx, &error);
-                            } else {
-                                self.view.mini_app_library(cx, ids!(library)).record(account, &bundle.manifest.id);
+                        LibraryAction::OpenHubApp { source, app, account } => {
+                            if *source == self.view.widget(cx, ids!(library)).widget_uid() {
+                                self.open_hub_app(cx, app.clone(), account.clone());
                             }
+                        }
+                        LibraryAction::Launch(source, bundle, room, account) => {
+                            if *source != self.view.widget(cx, ids!(library)).widget_uid()
+                                || crate::sliding_sync::current_user_id().is_none_or(|user| user.as_str() != account)
+                            { continue; }
+                            self.mount_hub_bundle(cx, bundle.clone(), room.clone());
                         }
                     }
                 }
@@ -3291,7 +3585,7 @@ impl Widget for MiniAppsPanel {
                     }
                     Some(CatalogRow::Imported(id)) => {
                         if item.button(cx, ids!(actions.launch)).clicked(actions) {
-                            if let Err(e) = self.open_imported(cx, &id) {
+                            if let Err(e) = self.open_imported(cx, &id) && !self.startup_failed {
                                 self.show_catalog(cx);
                                 self.notice(cx, &e);
                             }
@@ -3361,14 +3655,18 @@ impl Widget for MiniAppsPanel {
             } else if self.view.button(cx, ids!(review)).clicked(actions) {
                 self.review(cx)
             } else if self.view.button(cx, ids!(hagency_run)).clicked(actions) {
-                self.restart_builtin_panel(cx);
-                Ok(())
+                if self.is_builtin_panel() || self.direct_agent {
+                    self.restart_builtin_panel(cx);
+                    Ok(())
+                } else {
+                    self.run(cx)
+                }
             } else if self.view.button(cx, ids!(run)).clicked(actions) {
                 self.run(cx)
             } else {
                 Ok(())
             };
-            if let Err(e) = result {
+            if let Err(e) = result && !self.startup_failed {
                 self.stop(cx);
                 self.notice(cx, &e);
                 self.present_review_controls(cx);
@@ -3382,6 +3680,9 @@ impl Widget for MiniAppsPanel {
                 cx.action(MiniAppsAction::Close);
             }
         }
+        if self.hub_start.is_some() {
+            self.advance_hub_start(cx);
+        }
         if !is_hover_move || has_modal || !self.pending.is_empty() {
             self.pump(cx);
         }
@@ -3391,8 +3692,35 @@ impl Widget for MiniAppsPanel {
         // modal hosts (`modal_host: true`, e.g. iOS/Android/OHOS) keep the
         // WeChat-style top-right capsule header visible on every page.
         let show_header = self.shows_header();
-        let show_back = show_header && self.can_step_back();
-        let title = self.current_header_title(cx);
+        let show_back = show_header && self.can_step_back(cx);
+        let builtin_hagency = !self.about_open
+            && !self.showing_hub
+            && !self.showing_catalog
+            && !self.has_native_prompt()
+            && self.lease.is_some()
+            && self.is_builtin_panel();
+        let full_bleed = !self.about_open
+            && !self.showing_hub
+            && !self.showing_catalog
+            && !self.has_native_prompt()
+            && !builtin_hagency
+            && (self.hub_start.is_some() || self.opening.is_some() || self.lease.is_some());
+        if let Some(mut stack) = self.view.view(cx, ids!(panel_stack)).borrow_mut() {
+            stack.layout.padding = if builtin_hagency {
+                Inset { left: 10., right: 10., top: 8., bottom: 10. }
+            } else if full_bleed || self.showing_hub {
+                Inset::default()
+            } else {
+                Inset { left: 14., right: 14., top: 8., bottom: 10. }
+            };
+            stack.layout.spacing = if full_bleed || builtin_hagency { 0. } else { 12. };
+        }
+        self.view.view(cx, ids!(header_line)).set_visible(cx, show_header);
+        let title = if show_header && !self.modal_host && full_bleed {
+            String::new()
+        } else {
+            self.current_header_title(cx)
+        };
         let cache_key = (title.clone(), show_header, show_back);
         if self.header_cache.as_ref() != Some(&cache_key) {
             self.header_cache = Some(cache_key);
@@ -3400,7 +3728,7 @@ impl Widget for MiniAppsPanel {
             self.view.button(cx, ids!(header.back)).set_visible(cx, show_back);
             self.view.label(cx, ids!(header.title)).set_text(cx, &title);
             if self.showing_hub {
-                self.view.mini_app_library(cx, ids!(library)).set_embedded_header(cx, !show_header);
+                self.view.mini_app_library(cx, ids!(library)).set_embedded_header(cx, !self.tab_hosted && !show_header);
             }
         }
         let walk = if self.modal_host {
@@ -3485,6 +3813,12 @@ impl Widget for MiniAppsPanel {
                 }
             }
         }
+        if let Some(start) = &mut self.opening {
+            if !self.more_open && start.frame == NextFrame::default() {
+                start.frame = cx.new_next_frame();
+            }
+            return DrawStep::done();
+        }
         let form = self.view.view(cx, ids!(import_form));
         self.import_focus.reveal(cx, form, &[
             id!(path), id!(room), id!(local_family), id!(local_model),
@@ -3494,13 +3828,77 @@ impl Widget for MiniAppsPanel {
     }
 }
 impl MiniAppsPanelRef {
+    pub(super) fn set_tab_hosted(&self, cx: &mut Cx, hosted: bool) {
+        if let Some(mut panel) = self.borrow_mut() {
+            panel.tab_hosted = hosted;
+            panel.header_cache = None;
+            let header = panel.shows_header();
+            panel.view.view(cx, ids!(header)).set_visible(cx, header);
+            panel.view.view(cx, ids!(header_line)).set_visible(cx, header);
+            panel.view.mini_app_library(cx, ids!(library)).set_embedded_header(cx, !hosted && !header);
+        }
+    }
+    pub(super) fn left_agent(&self) -> bool {
+        self.borrow().is_some_and(|panel| panel.open && !panel.direct_agent
+            && (panel.showing_hub || panel.showing_catalog || !panel.opening_agent() && !panel.is_builtin_panel()))
+    }
+
+    pub(super) fn is_idle_list(&self, cx: &Cx) -> bool {
+        self.borrow().is_some_and(|panel| panel.open && panel.lease.is_none()
+            && panel.opening.is_none() && panel.hub_start.is_none() && !panel.more_open
+            && !panel.has_native_prompt() && (panel.showing_catalog
+                || panel.showing_hub && panel.view.mini_app_library(cx, ids!(library)).is_list()))
+    }
+    pub(super) fn can_step_back(&self, cx: &Cx) -> bool {
+        self.borrow().is_some_and(|panel| panel.can_step_back(cx))
+    }
+    pub(super) fn step_back(&self, cx: &mut Cx) {
+        if let Some(mut panel) = self.borrow_mut() && panel.can_step_back(cx) {
+            panel.navigate_back(cx);
+        }
+    }
+    pub(super) fn toggle_more(&self, cx: &mut Cx) {
+        if let Some(mut panel) = self.borrow_mut() {
+            let open = !panel.more_open;
+            panel.set_more_open(cx, open);
+        }
+    }
+    pub(super) fn launch_target(&self, cx: &Cx, actions: &Actions) -> Option<(String, String)> {
+        let panel = self.borrow()?;
+        if !panel.showing_hub { return None; }
+        let uid = panel.view.widget(cx, ids!(library)).widget_uid();
+        actions.iter().find_map(|action| {
+            let action = action.downcast_ref::<LibraryAction>()?;
+            if action.source() != uid { return None; }
+            let account = crate::sliding_sync::current_user_id()?.to_string();
+            let id = match action {
+                LibraryAction::OpenHubApp { app, account: owner, .. } if *owner == account => app.id.clone(),
+                LibraryAction::Launch(_, bundle, _, owner) if *owner == account => bundle.manifest.id.clone(),
+                LibraryAction::SpacePulse(_) => crate::system_apps::SPACE_PULSE_ID.to_owned(),
+                _ => return None,
+            };
+            Some((account, id))
+        })
+    }
+    pub(super) fn running_app(&self, account: &str, id: &str) -> bool {
+        self.borrow().is_some_and(|panel| panel.open && (
+            panel.lease.as_ref().is_some_and(|lease| lease.identity().app == id && lease.check(account).is_ok())
+            || panel.hub_start.as_ref().is_some_and(|start| start.app.id == id && start.account == account && start.current())
+            || panel.opening.as_ref().is_some_and(|start| start.app.manifest.id == id)))
+    }
+
     /// Optional retained-heap hook; it cannot reopen a lease or replay startup.
     pub(super) fn script_visibility(&self, cx: &mut Cx, visible: bool) {
         let Some(mut inner) = self.borrow_mut() else { return; };
+        // Hidden tabs and native management pages can still receive NextFrame.
+        // Discard their token. Only drawing the opening page again can rearm it.
+        if !visible && let Some(start) = &mut inner.opening {
+            start.frame = NextFrame::default();
+        }
         inner.notify_script_visibility(cx, visible);
     }
 
-    /// The app this panel is reviewing or running, as (manifest id, name), so a
+    /// The app this panel is opening, reviewing or running, as (manifest id, name), so a
     /// host with one tab per opened item can find it again. `None` while the
     /// panel is closed or shows the catalog or Hub.
     pub(super) fn current_app(&self) -> Option<(String, String)> {
@@ -3508,7 +3906,12 @@ impl MiniAppsPanelRef {
         if !inner.open || inner.showing_catalog || inner.showing_hub {
             return None;
         }
-        inner.package.as_ref().map(|package| (package.manifest.id.clone(), package.manifest.name.clone()))
+        if let Some(start) = &inner.hub_start {
+            return Some((start.app.id.clone(), start.app.name.clone()));
+        }
+        let manifest = inner.opening.as_ref().map(|start| &start.app.manifest)
+            .or_else(|| inner.package.as_ref().map(|package| &package.manifest))?;
+        Some((manifest.id.clone(), manifest.name.clone()))
     }
 
     pub(super) fn parked_for_reopen(&self) -> bool {
@@ -3530,6 +3933,9 @@ impl MiniAppsPanelRef {
             inner.parked_reclaim_timer = timer;
         }
         timer
+    }
+    pub(crate) fn is_opening(&self) -> bool {
+        self.borrow().is_some_and(|inner| inner.opening.is_some())
     }
     /// Whether the panel is open: closing it stops its app and revokes its lease.
     pub fn is_open(&self) -> bool {
@@ -3576,29 +3982,38 @@ impl MiniAppsPanelRef {
                 MiniAppsAction::OpenSignupApproval(_) | MiniAppsAction::OpenAgentChat(_) | MiniAppsAction::OpenActionsRoom(_) | MiniAppsAction::OpenToolApprovals(_) => {} // Handled by the account-bound app shell.
                 MiniAppsAction::Open => {
                     inner.open = true;
-                    inner.show_catalog(cx);
+                    if crate::sliding_sync::current_user_id().is_some() {
+                        inner.show_hub(cx);
+                    } else {
+                        inner.show_catalog(cx);
+                    }
                     modal.open(cx);
                 }
-                MiniAppsAction::OpenAgent => {
-                    // First run: the Agent rail item also opens the native Create
-                    // agent dialog in one click, above the Agents page that opens
-                    // below it. The dialog is not a consent to the mini-app's
-                    // permissions; its review (if not yet given) still shows.
-                    crate::hagency::agent_presence::refresh();
-                    if agent_entry(crate::hagency::agent_presence::needs_first_agent()) == AgentEntry::CreateDialog {
-                        cx.action(crate::hagency::create_agent::CreateAgentAction::Open);
+                MiniAppsAction::OpenAgent | MiniAppsAction::OpenPalpo(_) => {
+                    // Repeated clicks focus the existing start without re-opening
+                    // the first-run dialog or discarding a notification's target.
+                    let opening = inner.opening_agent();
+                    if !opening && matches!(action, MiniAppsAction::OpenAgent) {
+                        crate::hagency::agent_presence::refresh();
+                        if agent_entry(crate::hagency::agent_presence::needs_first_agent()) == AgentEntry::CreateDialog {
+                            cx.action(crate::hagency::create_agent::CreateAgentAction::Open);
+                        }
                     }
-                    // A panel that is not running (its recovery page shows)
-                    // is started again by coming back to it.
-                    let already_open = inner.hagency_panel_running();
+                    let running = inner.hagency_panel_running();
                     inner.set_more_open(cx, false);
                     inner.open = true;
                     inner.direct_agent = true;
-                    if !already_open {
-                        inner.palpo_action = None;
-                        inner.board = None;
-                        if let Some(index) = crate::system_apps::apps().iter().position(|app| app.manifest.id == super::palpo::APP_ID) {
-                            if let Err(error) = inner.open_builtin(cx, index) { inner.notice(cx, &error); }
+                    if !running {
+                        // Until the host is created, the newest deep link wins.
+                        // A plain reselect keeps the pending destination.
+                        if let MiniAppsAction::OpenPalpo(id) = action {
+                            inner.palpo_action = Some(id.clone());
+                        } else if !opening {
+                            inner.palpo_action = None;
+                        }
+                        if !opening {
+                            inner.board = None;
+                            inner.restart_builtin_panel(cx);
                         }
                     }
                     modal.open(cx);
@@ -3611,21 +4026,7 @@ impl MiniAppsPanelRef {
                     inner.open_owner_approvals(cx, owner, Some((request_id.clone(), role.clone())));
                     modal.open(cx);
                 }
-                MiniAppsAction::OpenPalpo(id) => {
-                    // A running panel only comes forward, as for OpenAgent. Starting it
-                    // again drops its script, host, read caches and page, and its bundle
-                    // has no Palpo host that would read the link's action.
-                    let running = inner.hagency_panel_running();
-                    inner.set_more_open(cx, false);
-                    inner.open = true;
-                    if !running {
-                        inner.palpo_action = Some(id.clone());
-                        if let Some(index) = crate::system_apps::apps().iter().position(|a| a.manifest.id == super::palpo::APP_ID) {
-                            if let Err(error) = inner.open_builtin(cx, index) { inner.notice(cx, &error); }
-                        }
-                    }
-                    modal.open(cx);
-                }
+                MiniAppsAction::OpenReviewed if inner.opening.is_some() || inner.hub_start.is_some() => modal.open(cx),
                 MiniAppsAction::OpenReviewed => {
                     inner.return_to_hub = false;
                     inner.view.mini_app_library(cx, ids!(library)).deactivate(cx);
@@ -3956,6 +4357,7 @@ mod tests {
             capabilities: vec!["matrix.rooms_list".into()],
             bundle_blake3: "abc".into(),
             snapshot_digest: "def".into(),
+            policy_digest: String::new(),
             bundle_key: "key".into(),
             updated_at_ms: 1,
         }];

@@ -6,7 +6,8 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex},
+    time::Duration,
 };
 
 #[derive(Clone, Deserialize)]
@@ -28,6 +29,20 @@ pub struct Bindings {
     #[serde(default)]
     pub events: BTreeMap<String, Call>,
 }
+/// A launch reply owns the frozen files until the last recipient lets go.
+#[derive(Clone)]
+pub struct PreparedPackage(pub Arc<Package>);
+
+impl std::fmt::Debug for PreparedPackage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedPackage")
+            .field("id", &self.0.manifest.id)
+            .field("version", &self.0.manifest.version)
+            .field("verified", &self.0.is_verified())
+            .finish()
+    }
+}
+
 #[derive(Clone)]
 pub struct Package {
     pub root: PathBuf,
@@ -39,9 +54,9 @@ pub struct Package {
     pub bindings: Bindings,
     original: PathBuf,
     verified: Option<rinx_miniapp_catalog::VerifiedBundle>,
-    snapshot: Option<std::sync::Arc<Snapshot>>,
+    snapshot: Option<Arc<Snapshot>>,
     #[cfg(unix)]
-    stamps: Option<std::sync::Arc<(TreeStamp, TreeStamp)>>,
+    stamps: Option<Arc<(Option<TreeStamp>, TreeStamp)>>,
     builtin: Option<&'static crate::system_apps::PackedApp>,
 }
 // One saved bundle per UI thread. Directory entries are included so additions,
@@ -72,10 +87,41 @@ fn stamp(root: &Path) -> Result<TreeStamp, String> {
     Ok(out)
 }
 
+static LIVE_SNAPSHOTS: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
 struct Snapshot(PathBuf);
+impl Snapshot {
+    fn new(path: PathBuf) -> Self {
+        LIVE_SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(path.clone());
+        Self(path)
+    }
+}
 impl Drop for Snapshot {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+        LIVE_SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
+/// Reclaim crash leftovers without following links or deleting a live isolate's assets.
+pub fn sweep_stale_snapshots(snapshots_dir: &Path, max_age: Duration) {
+    if !std::fs::symlink_metadata(snapshots_dir).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(snapshots_dir) else { return };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with("rinx-miniapp-") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if meta.is_dir()
+            && meta.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > max_age)
+            && !LIVE_SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner()).contains(&path)
+        {
+            let _ = std::fs::remove_dir_all(path);
+        }
     }
 }
 // Built-in `PackedApp` records live in static read-only memory for the lifetime
@@ -149,7 +195,7 @@ impl Package {
         } else {
             std::fs::create_dir_all(snapshots).map_err(|e| e.to_string())?;
             app.materialize(&root)?;
-            Some(Snapshot(root.clone()))
+            Some(Snapshot::new(root.clone()))
         };
         let find_file = |name: &str| {
             app.files
@@ -206,17 +252,47 @@ impl Package {
             bindings,
             original: root.to_owned(),
             verified: None,
-            snapshot: snapshot.map(std::sync::Arc::new),
+            snapshot: snapshot.map(Arc::new),
             #[cfg(unix)]
             stamps: None,
             builtin: Some(app),
         })
     }
-    /// Whether this bundle ships any files besides manifest/script/data/bindings
-    /// that require the loopback asset server.
+    /// Built-in materialization and the need for an HTTP origin are separate decisions.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn has_bundle_assets(&self) -> bool {
         self.builtin.is_none_or(|app| app.has_bundle_assets())
     }
+
+    pub fn needs_asset_origin(&self) -> bool {
+        // Match octosense_app_contract::rewrite_assets, including nested values.
+        fn local_asset(value: &Value) -> bool {
+            match value {
+                Value::String(path) => !path.contains("://")
+                    && [".svg", ".png", ".webp", ".jpg"].iter().any(|ext| path.ends_with(*ext)),
+                Value::Array(items) => items.iter().any(local_asset),
+                Value::Object(map) => map.values().any(local_asset),
+                _ => false,
+            }
+        }
+        if self.script {
+            self.source.contains(octosense_app_contract::ASSETS_PLACEHOLDER)
+        } else {
+            local_asset(&self.data)
+        }
+    }
+
+    /// Use only the script whose bytes were admitted during the freeze.
+    pub fn resolved_script_source(&self, asset_origin: Option<&str>) -> std::borrow::Cow<'_, str> {
+        let placeholder = octosense_app_contract::ASSETS_PLACEHOLDER;
+        if let Some(origin) = asset_origin
+            && self.script && self.source.contains(placeholder)
+        {
+            return self.source.replace(placeholder, origin.trim_end_matches('/')).into();
+        }
+        std::borrow::Cow::Borrowed(self.source.as_ref())
+    }
+
     pub(super) fn forget_saved() {
         #[cfg(unix)]
         LAST_SAVED.with(|slot| slot.replace(None));
@@ -232,8 +308,7 @@ impl Package {
                 return Ok(hit);
             }
             Self::forget_saved();
-            let before = stamp(root)?;
-            let package = Self::freeze(root, snapshots, None, None, Some(before))?;
+            let package = Self::load_in(root, snapshots)?;
             package.unchanged()?;
             LAST_SAVED.with(|slot| slot.replace(Some(package.clone())));
             Ok(package)
@@ -241,7 +316,12 @@ impl Package {
     }
     fn load_inner(root: &Path, snapshots: &Path, builtin: Option<&'static crate::system_apps::PackedApp>, verified: Option<rinx_miniapp_catalog::VerifiedBundle>) -> Result<Self, String> {
         #[cfg(unix)]
-        return Self::freeze(root, snapshots, builtin, verified, None);
+        {
+            // Built-in extraction directories are disposable. All external
+            // sources must still match what the user approved at mount time.
+            let before = builtin.is_none().then(|| stamp(root)).transpose()?;
+            Self::freeze(root, snapshots, builtin, verified, before)
+        }
         #[cfg(not(unix))]
         Self::freeze(root, snapshots, builtin, verified)
     }
@@ -260,14 +340,11 @@ impl Package {
         std::fs::create_dir(&path).map_err(|e| e.to_string())?;
         // Own cleanup only after creating the directory: a failed admission
         // must never remove another import's snapshot on a name collision.
-        let snapshot = Snapshot(path);
+        let snapshot = Snapshot::new(path);
         copy_bundle(root, &snapshot.0, &mut 0, &mut 0, 0)?;
         let root = &snapshot.0;
         #[cfg(unix)]
-        let stamps = match before {
-            Some(original) => Some(std::sync::Arc::new((original, stamp(root)?))),
-            None => None,
-        };
+        let stamps = Some(Arc::new((before, stamp(root)?)));
         let manifest = AppManifest::parse(
             &std::fs::read_to_string(root.join("manifest.json")).map_err(|e| e.to_string())?,
         )?;
@@ -349,7 +426,7 @@ impl Package {
             bindings,
             original,
             verified,
-            snapshot: Some(std::sync::Arc::new(snapshot)),
+            snapshot: Some(Arc::new(snapshot)),
             #[cfg(unix)]
             stamps,
             builtin,
@@ -361,22 +438,31 @@ impl Package {
             return if self.snapshot.is_none() { Ok(()) } else { app.verify(&self.root) };
         }
         #[cfg(unix)]
-        if let Some(stamps) = &self.stamps {
-            if stamp(&self.original)? != stamps.0 || stamp(&self.root)? != stamps.1 {
-                return Err("Saved bundle changed during review".into());
+        {
+            let (before, frozen) = self.stamps.as_deref().ok_or("Missing frozen bundle metadata")?;
+            if &stamp(&self.root)? != frozen {
+                return Err("Frozen bundle changed during review".into());
             }
-            return Ok(());
+            if let Some(before) = before
+                && &stamp(&self.original)? != before
+            {
+                return Err("Source bundle changed during review".into());
+            }
+            Ok(())
         }
-        let current = Self::load_inner(
-            &self.original,
-            self.root.parent().ok_or("Missing bundle cache")?,
-            None,
-            self.verified.clone(),
-        )?;
-        if current.manifest.signing_bytes()? != self.manifest.signing_bytes()? {
-            return Err("Package changed; review it again".into());
+        #[cfg(not(unix))]
+        {
+            let current = Self::load_inner(
+                &self.original,
+                self.root.parent().ok_or("Missing bundle cache")?,
+                None,
+                self.verified.clone(),
+            )?;
+            if current.manifest.signing_bytes()? != self.manifest.signing_bytes()? {
+                return Err("Package changed; review it again".into());
+            }
+            Ok(())
         }
-        Ok(())
     }
     pub fn builtin_id(&self) -> Option<&'static str> {
         self.builtin.map(|app| app.manifest.id.as_str())
@@ -525,6 +611,8 @@ mod tests {
         std::fs::create_dir(&original).unwrap();
         let _cleanup = Snapshot(original.clone());
         std::fs::write(original.join("main.splash"), "Label{text: \"Signed app\"}").unwrap();
+        std::fs::create_dir(original.join("assets")).unwrap();
+        std::fs::write(original.join("assets/icon.png"), b"listing only").unwrap();
         let mut manifest = AppManifest::parse(r#"{"schema":1,"id":"signed-demo","name":"Signed demo","version":"1","integrity":{"bundle_blake3":""}}"#).unwrap();
         std::fs::write(
             original.join("manifest.json"),
@@ -551,7 +639,15 @@ mod tests {
         };
         let package = Package::load_verified(verified, &std::env::temp_dir()).unwrap();
         assert!(package.script);
+        assert!(!package.needs_asset_origin());
         assert_ne!(package.root, original);
+        #[cfg(unix)]
+        assert!(package.stamps.is_some());
+        let reply = PreparedPackage(Arc::new(package.clone()));
+        assert_eq!(
+            format!("{reply:?}"),
+            r#"PreparedPackage { id: "signed-demo", version: "1", verified: true }"#
+        );
         package.unchanged().unwrap();
         std::fs::write(original.join("main.splash"), "modified after admission").unwrap();
         assert!(package.unchanged().is_err());
@@ -560,6 +656,33 @@ mod tests {
                 .unwrap()
                 .contains("Signed app")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_removes_only_old_unowned_snapshot_directories() {
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let stale = dir.join("rinx-miniapp-stale");
+        let fresh = dir.join("rinx-miniapp-fresh");
+        let other = dir.join("other");
+        let active = dir.join("rinx-miniapp-active");
+        let link = dir.join("rinx-miniapp-link");
+        let file = dir.join("rinx-miniapp-file");
+        let old = std::time::SystemTime::now() - Duration::from_secs(48 * 3600);
+        fs::create_dir(&fresh).unwrap();
+        for path in [&stale, &other, &active] {
+            fs::create_dir(path).unwrap();
+            fs::File::open(path).unwrap().set_modified(old).unwrap();
+        }
+        let _owner = Snapshot::new(active.clone());
+        fs::File::create(&file).unwrap().set_modified(old).unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        sweep_stale_snapshots(dir, Duration::from_secs(24 * 3600));
+        assert!(!stale.exists());
+        assert!(fresh.is_dir() && active.is_dir() && other.is_dir());
+        assert!(link.is_symlink() && file.is_file());
     }
 
     #[test]
@@ -729,14 +852,31 @@ mod tests {
             "Image{src: http_resource(\"{{assets}}/icon.png\")}",
         )
         .unwrap();
-        let rendered = octosense_app_contract::script_source(&package.root, "http://127.0.0.1:1234/")
-            .unwrap()
-            .unwrap();
+        let rendered = package.resolved_script_source(Some("http://127.0.0.1:1234/"));
+        assert_eq!(rendered, package.source);
+        #[cfg(unix)]
+        assert!(package.unchanged().is_err());
+        assert!(Package::load(&package.root).is_err());
+    }
+
+    #[test]
+    fn asset_detection_matches_script_placeholders_and_card_rewrites() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/miniapps/matrix-octos-script");
+        let mut package = Package::load(&path).unwrap();
+        package.source = r#"Image{src: http_resource("{{assets}}/icon.png")}"#.into();
+        assert!(package.needs_asset_origin());
+        assert!(matches!(package.resolved_script_source(None), std::borrow::Cow::Borrowed(_)));
         assert_eq!(
-            rendered,
+            package.resolved_script_source(Some("http://127.0.0.1:1234/")),
             "Image{src: http_resource(\"http://127.0.0.1:1234/icon.png\")}"
         );
-        assert!(Package::load(&package.root).is_err());
+        package.script = false;
+        for image in ["x.svg", "/x.png", "x.webp", "x.jpg", "https://a/x.png", "x.jpeg", "x.SVG", "x"] {
+            package.data = serde_json::json!({"items": [null, 1, {"image": image}]});
+            let mut rewritten = package.data.clone();
+            octosense_app_contract::rewrite_assets(&mut rewritten, "http://127.0.0.1:1234/");
+            assert_eq!(package.needs_asset_origin(), package.data != rewritten, "{image}");
+        }
     }
     #[test]
     fn service_results_realize_as_declared_record_state() {
