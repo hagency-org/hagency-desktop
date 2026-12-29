@@ -23,7 +23,7 @@ script_mod! {
         height: Fill{weight: 0.0 basis: FitBound.Abs(44.0) shrink: 1.0},
         min_height: FitBound.Abs(44.0),
         padding: (SPACE_XS),
-        margin: Inset{top: 2, bottom: 2, left: (SPACE_XS), right: (SPACE_XS)},
+        margin: Inset{top: 0.5, bottom: 0.5, left: (SPACE_XS), right: (SPACE_XS)},
         align: Align{x: 0.5, y: 0.5}
         flow: Down,
 
@@ -110,7 +110,7 @@ script_mod! {
     }
 
 
-    // A rail button with a short caption under its icon (Chats, Agents, More).
+    // A rail button with a short caption under its icon (Chats, Agents, Meetings, More).
     mod.widgets.RailLabeledButton = mod.widgets.NavigationTabButton {
         height: Fill{weight: 0.0 basis: FitBound.Abs((NAVIGATION_TAB_BAR_SIZE - 12)) shrink: 1.0}
         min_height: FitBound.Abs(44.0)
@@ -130,7 +130,7 @@ script_mod! {
     }
 
     mod.widgets.Separator = LineH {
-        margin: Inset{top: (SPACE_SM), bottom: (SPACE_SM), left: (SPACE_MD), right: (SPACE_MD)}
+        margin: Inset{top: 3, bottom: 3, left: (SPACE_MD), right: (SPACE_MD)}
         draw_bg +: {color: instance((RBX_NAV_DIVIDER))}
     }
 
@@ -166,7 +166,7 @@ script_mod! {
             show_bg: true
             draw_bg +: {color: instance((RBX_NAV_BG))}
 
-            // Two primary items, Chats and Agents (the Buzz-style rail, UX item A1).
+            // Primary destinations remain visible while More is closed.
             AccountCachedWidget {
                 home_button := mod.widgets.HomeButton {}
             }
@@ -174,6 +174,12 @@ script_mod! {
                 tooltip_text: #(crate::i18n::tr("Agents"))
                 icon +: {icon_walk: Walk{width: 22 height: 22} draw_icon.svg: ICON_ROBOT}
                 label.text: #(crate::i18n::tr("Agents")) label.i18n_text: "Agents"
+            }
+
+            meetings_button := mod.widgets.RailLabeledButton {
+                tooltip_text: #(crate::i18n::tr("Meetings"))
+                icon +: {icon_walk: Walk{width: 22 height: 22} draw_icon.svg: crate_resource("self://resources/icons/video_call.svg")}
+                label.text: #(crate::i18n::tr("Meetings")) label.i18n_text: "Meetings"
             }
 
             // Empty while "More" is closed, so the bottom group stays pinned down.
@@ -244,6 +250,10 @@ script_mod! {
             agents_tab := mod.widgets.MobileTabButton {
                 icon.draw_icon.svg: ICON_ROBOT
                 label.text: #(crate::i18n::tr("Agents")) label.i18n_text: "Agents"
+            }
+            meetings_tab := mod.widgets.MobileTabButton {
+                icon.draw_icon.svg: crate_resource("self://resources/icons/video_call.svg")
+                label.text: #(crate::i18n::tr("Meetings")) label.i18n_text: "Meetings"
             }
             contacts_tab := mod.widgets.MobileTabButton {icon.draw_icon.svg: ICON_PEOPLE label.text: #(crate::i18n::tr("Contacts")) label.i18n_text: "Contacts"}
             discover_tab := mod.widgets.MobileTabButton {icon.draw_icon.svg: ICON_GLOBE label.text: #(crate::i18n::tr("Discover")) label.i18n_text: "Discover"}

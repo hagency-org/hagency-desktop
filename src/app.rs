@@ -83,6 +83,7 @@ mod embedded_content {
                     draw_bg.color: (COLOR_ACTIVE_PRIMARY)
                 }
             }
+            meeting_overlay := View { width: Fill height: Fill flow: Overlay visible: false }
             PopupList {}
             app_tooltip := CalloutTooltip {}
             // The avatar hover card: no scrim, so it never blocks the UI under it.
@@ -686,6 +687,7 @@ app_main!(App);
 
 #[derive(Script)]
 pub struct App {
+    #[rust] meetings: crate::home::meetings_integration::Coordinator,
     #[rust] matrix_link_navigation: MatrixLinkController,
     #[live] ui: WidgetRef,
     #[rust] ui_session: Option<crate::matrix_context::SessionPin>,
@@ -872,6 +874,7 @@ impl MatchEvent for App {
     }
 
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
+        self.meetings.actions(cx, &self.ui, &self.app_state, actions);
         // TODO(R4): app.rs is over budget; session-chrome hooks (title, login visibility) belong in their own module.
         crate::shared::attachment_download::handle_share_actions(actions);
         for action in actions {if let Some(review)=action.downcast_ref::<WorkReviewAction>() {
@@ -1330,24 +1333,6 @@ impl MatchEvent for App {
                 } else {
                     let modal = self.ensure_overlay_modal(cx, id!(space_management_modal));
                     self.ui.space_management_panel(cx, ids!(space_management_modal.content)).action(cx, modal, action);
-                }
-            }
-            if let Some(action) = action.downcast_ref::<crate::home::call_window::CallWindowAction>() {
-                if matches!(action, crate::home::call_window::CallWindowAction::HangUp) {
-                    self.call_window_host(cx).close(cx);
-                } else if self.docks_mini_apps() && crate::home::home_screen::effective_is_desktop(cx) {
-                    self.call_window_host(cx).action(cx, action);
-                } else if let crate::home::call_window::CallWindowAction::Join {
-                    call_url,
-                    with_video,
-                    ..
-                } = action
-                    && let Ok(parsed) = url::Url::parse(
-                        &crate::home::call_window::with_video_intent_param(call_url, *with_video),
-                    )
-                {
-                    let modal = self.ensure_overlay_modal(cx, id!(web_browser_modal));
-                    self.ui.web_browser(cx, ids!(web_browser_modal.content)).action(cx, modal, &WebBrowserAction::Open(parsed));
                 }
             }
             if let Some(nav) = action.downcast_ref::<NavigationBarAction>() {
@@ -2439,7 +2424,7 @@ impl App {
         }
         self.space_management_window_host(cx).close(cx);
         self.settings_window_host(cx).close(cx);
-        self.call_window_host(cx).close(cx);
+        self.meetings.close(cx, &self.ui);
         // The New room form holds the old account's draft and request id.
         if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(new_room_modal)) {
             crate::home::new_room_dialog::NewRoomDialogWidgetRefExt::new_room_dialog(&self.ui, cx, ids!(new_room_modal.content)).action(cx, modal, &crate::home::new_room_dialog::NewRoomAction::Close);
@@ -2582,6 +2567,7 @@ impl AppStateSaveFingerprint {
 /// app after its theme and base widgets, or an OctoSense host's isolate.
 /// Creates no window and does not replace the host's theme.
 pub fn register_widgets(vm: &mut ScriptVm) {
+    hagency_meet_ui::script_mod(vm);
     crate::i18n::install(vm);
     makepad_code_editor::script_mod(vm);
     crate::shared::script_mod(vm);
@@ -2690,6 +2676,7 @@ impl AppMain for App {
         if let Event::AppOpen(open) = event {
             crate::matrix_links::handle_app_open(cx, open);
         }
+        self.meetings.event(cx, &self.ui, &self.app_state, event);
         let effects = self.matrix_link_navigation.poll();
         self.apply_matrix_link_effects(cx, effects);
         if matches!(event, Event::BackPressed {..} | Event::KeyDown(KeyEvent {key_code: KeyCode::Escape, ..}))
@@ -3294,7 +3281,7 @@ impl App {
                     self.article_window_host(cx).close(cx);
                     self.space_management_window_host(cx).close(cx);
                     self.settings_window_host(cx).close(cx);
-                    self.call_window_host(cx).close(cx);
+                    self.meetings.close(cx, &self.ui);
                     self.close_web_browser(cx);
                     self.close_mini_apps(cx);
                 }
@@ -3306,7 +3293,7 @@ impl App {
                     self.article_window_host(cx).close(cx);
                     self.space_management_window_host(cx).close(cx);
                     self.settings_window_host(cx).close(cx);
-                    self.call_window_host(cx).close(cx);
+                    self.meetings.close(cx, &self.ui);
                     self.close_web_browser(cx);
                     self.close_mini_apps(cx);
                 }
@@ -3352,19 +3339,15 @@ impl App {
         self.ui.widget(cx, ids!(settings_window_host)).as_settings_window_host()
     }
 
-    fn call_window_host(&self, cx: &mut Cx) -> crate::home::call_window::CallWindowHostRef {
-        use crate::home::call_window::CallWindowHostWidgetRefExt;
-        self.ui.widget(cx, ids!(call_window_host)).as_call_window_host()
-    }
-
     /// Raises `main_window` when opening a main-window overlay modal while a
-    /// secondary native window (`Settings`, `Rooms and spaces`, `Call`) is open,
+    /// secondary native window (settings, spaces or a meeting) is open,
     /// so confirmations and dialogs are never hidden behind the secondary window.
     fn raise_main_window_if_secondary_open(&self, cx: &mut Cx) {
+        use crate::home::call_window::CallWindowHostWidgetRefExt;
         if !self.embedded
             && (self.settings_window_host(cx).is_open()
                 || self.space_management_window_host(cx).is_open()
-                || self.call_window_host(cx).is_open())
+                || self.ui.widget(cx, ids!(call_window_host)).as_call_window_host().is_open())
         {
             self.ui.window(cx, ids!(main_window)).set_visible(cx, true);
         }
