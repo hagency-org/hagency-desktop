@@ -604,6 +604,8 @@ pub struct MiniAppsSideRegion {
     floating: bool,
     #[rust(true)]
     host_visible: bool,
+    #[rust(true)]
+    scripts_active: bool,
 }
 
 impl ScriptHook for MiniAppsSideRegion {
@@ -1107,7 +1109,12 @@ impl MiniAppsSideRegion {
         let shown = self.view.visible && self.foreground && self.host_visible;
         let deck = self.deck(cx);
         for id in &self.tabs {
-            deck.surface(*id).set_host_visible(cx, shown && Some(*id) == self.selected);
+            let surface = deck.surface(*id);
+            // A visible reader keeps its native layer when another window
+            // gets keyboard focus. Background script polling can still pause.
+            let active = shown && Some(*id) == self.selected
+                && (self.scripts_active || surface.key(cx) == Some(SurfaceKey::Reader));
+            surface.set_host_visible(cx, active);
         }
     }
 
@@ -1162,6 +1169,12 @@ impl MiniAppsSideRegionRef {
     }
     pub fn prepare_window(&self, cx: &mut Cx) {
         if let Some(mut inner) = self.borrow_mut() {inner.prepare_window(cx);}
+    }
+    pub fn set_scripts_active(&self, cx: &mut Cx, active: bool) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.scripts_active = active;
+            inner.sync_visibility(cx);
+        }
     }
     pub fn set_host_visible(&self, cx: &mut Cx, visible: bool) {
         if let Some(mut inner) = self.borrow_mut() {

@@ -14,7 +14,7 @@ use std::{
 use makepad_widgets::*;
 use matrix_sdk::ruma::OwnedRoomId;
 
-use crate::shared::web_browser::{WebBrowserAction, WebBrowserWidgetExt};
+use crate::shared::web_browser::{ReaderHost, WebBrowserAction, WebBrowserWidgetExt};
 
 /// UI action emitted to open, focus, or end a MatrixRTC call in the standalone call window.
 #[derive(Clone, Debug)]
@@ -46,6 +46,16 @@ pub struct ActiveCallSession {
 
 static ACTIVE_CALL: LazyLock<Mutex<Option<ActiveCallSession>>> =
     LazyLock::new(|| Mutex::new(None));
+
+impl ActiveCallSession {
+    pub(crate) fn new(room_id: OwnedRoomId, room_name: String, url: &str, with_video: bool) -> Self {
+        Self {
+            room_id, room_name, with_video,
+            call_url: with_video_intent_param(url, with_video),
+            started_at_unix_secs: now_unix_secs(),
+        }
+    }
+}
 
 fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -310,7 +320,9 @@ impl Widget for CallMiniPanel {
             if self.view.button(cx, ids!(open_external_btn)).clicked(actions)
                 && let Some(session) = self.session.as_ref()
             {
-                let _ = robius_open::Uri::new(&session.call_url).open();
+                if let Some(url) = crate::shared::web_browser_session::http_url(&session.call_url) {
+                    let _ = robius_open::Uri::new(url.as_str()).open();
+                }
             }
             if self.view.button(cx, ids!(switch_mode_btn)).clicked(actions)
                 && let Some(session) = self.session.clone()
@@ -353,23 +365,19 @@ impl CallMiniPanel {
         self.view
             .button(cx, ids!(switch_mode_btn))
             .set_text(cx, &toggle_label);
-        if let Ok(parsed_url) = url::Url::parse(&session.call_url) {
-            self.view.web_browser(cx, ids!(call_browser)).action(
-                cx,
-                ModalRef::default(),
-                &WebBrowserAction::Open(parsed_url),
-            );
+        let browser = self.view.web_browser(cx, ids!(call_browser));
+        browser.set_host(cx, ReaderHost::Call);
+        if let Some(url) = crate::shared::web_browser_session::http_url(&session.call_url) {
+            browser.action(cx, ModalRef::default(), &WebBrowserAction::Open(url));
+        } else {
+            browser.close_local(cx);
         }
         self.session = Some(session);
         self.view.redraw(cx);
     }
 
     pub fn stop_session(&mut self, cx: &mut Cx) {
-        self.view.web_browser(cx, ids!(call_browser)).action(
-            cx,
-            ModalRef::default(),
-            &WebBrowserAction::Close,
-        );
+        self.view.web_browser(cx, ids!(call_browser)).close_local(cx);
         self.session = None;
     }
 }
@@ -549,16 +557,11 @@ impl CallWindowHost {
                 {
                     publish_msc3401_call_membership(prev.room_id, CallMembershipUpdate::Leave);
                 }
-                let final_url = with_video_intent_param(call_url, *with_video);
                 let focus_base =
                     crate::home::room_screen::call_link::call_base_from_room_url(call_url);
-                let session = ActiveCallSession {
-                    room_id: room_id.clone(),
-                    room_name: room_name.clone(),
-                    call_url: final_url,
-                    with_video: *with_video,
-                    started_at_unix_secs: now_unix_secs(),
-                };
+                let session = ActiveCallSession::new(
+                    room_id.clone(), room_name.clone(), call_url, *with_video,
+                );
                 set_active_local_call(Some(session.clone()));
                 publish_msc3401_call_membership(
                     room_id.clone(),

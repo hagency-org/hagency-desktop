@@ -65,6 +65,8 @@ pub(super) fn account_library_root(account: &str) -> PathBuf {
     crate::app_data_dir().join("miniapps/library").join(key)
 }
 
+pub(super) const AGENT_UNSUPPORTED: &str = "This app requires an OctoSense built-in agent (AGENT.md). This client supports standard mini apps and Octos AI services only.";
+
 const REFRESH_WARNING: &str =
     "Could not refresh App Hub. Using verified local information if available. ";
 
@@ -187,7 +189,7 @@ fn translate_catalog_text_in(language: crate::i18n::Language, text: &str) -> Str
             return tr("This app ships with its host and cannot be installed from the Hub");
         }
         "This app requires a Hub agent profile; Rinx provides explicit Octos services" => {
-            return tr("This app requires a Hub agent profile; Rinx provides explicit Octos services");
+            return tr(AGENT_UNSUPPORTED);
         }
         "Palpo administration mini-apps are no longer supported" => {
             return tr("Palpo administration mini-apps are no longer supported");
@@ -295,7 +297,7 @@ script_mod! {
                 draw_icon +: {svg: crate_resource("self://resources/icons/arrow_back.svg") color: mod.widgets.RINX_INK}}
             title := Label {width: Fill height: Fit max_lines: 1 text_overflow: Ellipsis text: #(crate::i18n::tr("Mini apps")) i18n_text: "Mini apps" draw_text +: {color: mod.widgets.RINX_INK text_style.font_size: (17 * mod.widgets.RINX_TEXT_SCALE)}}
             refresh := RinxButton {width: Fit height: mod.widgets.RINX_CONTROL_HEIGHT padding: Inset{left: 10 right: 10 top: 8 bottom: 8} text: #(crate::i18n::tr("Refresh")) i18n_text: "Refresh"}
-            developer := RinxButton {width: Fit height: mod.widgets.RINX_CONTROL_HEIGHT padding: Inset{left: 10 right: 10 top: 8 bottom: 8} text: #(crate::i18n::tr("Developer")) i18n_text: "Developer"}
+            developer := RinxButton {width: Fit height: mod.widgets.RINX_CONTROL_HEIGHT padding: Inset{left: 10 right: 10 top: 8 bottom: 8} text: #(crate::i18n::tr("Local import")) i18n_text: "Local import"}
         }
         status := Label {width: Fill height: Fit draw_text.color: mod.widgets.RINX_MUTED text: #(crate::i18n::tr("Loading App Hub…")) i18n_text: "Loading App Hub…"}
         collection := View {width: Fill height: Fill flow: Down spacing: 10
@@ -1505,9 +1507,15 @@ mod tests {
     #[test]
     fn catalog_messages_translate_cleanly_in_chinese() {
         let zh = crate::i18n::Language::Chinese;
+        let agent = "This app requires a Hub agent profile; Rinx provides explicit Octos services";
+        for language in [zh, crate::i18n::Language::English] {
+            let reason = translate_catalog_text_in(language, agent);
+            assert!(reason.contains("AGENT.md") && !reason.contains("Rinx"));
+        }
+        assert!(translate_catalog_text_in(zh, agent).contains("当前客户端暂不支持"));
         assert_eq!(
             translate_catalog_text_in(zh, "Another Rinx window is using this app library"),
-            "另一个 Rinx 窗口正在使用此应用库"
+            "另一个 Hagency Desktop 窗口正在使用此应用库"
         );
         assert_eq!(
             translate_catalog_text_in(zh, "Withdrawn: Policy violation"),
@@ -1538,11 +1546,11 @@ mod tests {
         );
         assert_eq!(
             translate_catalog_text_in(zh, "Rinx does not yet support the wasm-components-v1 feature"),
-            "Rinx 暂不支持 wasm-components-v1 特性"
+            "当前客户端暂不支持 wasm-components-v1 特性"
         );
         assert_eq!(
             translate_catalog_text_in(zh, "Rinx does not yet support shared WebAssembly components"),
-            "Rinx 暂不支持共享 WebAssembly 组件"
+            "当前客户端暂不支持共享 WebAssembly 组件"
         );
         assert_eq!(
             translate_catalog_text_in(zh, "Reach only: api.open-meteo.com"),

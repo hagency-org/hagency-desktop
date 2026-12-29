@@ -3,6 +3,7 @@
 
 use makepad_widgets::*;
 use super::surface::SurfaceKey;
+use crate::shared::web_browser::WebBrowserWidgetRefExt;
 
 /// The template a native panel of `key` is built (and restyled) from.
 pub(super) fn native_template(vm: &mut ScriptVm, key: &SurfaceKey) -> ScriptValue {
@@ -14,10 +15,10 @@ pub(super) fn native_template(vm: &mut ScriptVm, key: &SurfaceKey) -> ScriptValu
 }
 
 /// The tab title of a native panel of `key`.
-pub(super) fn native_title(key: &SurfaceKey) -> &'static str {
-    crate::i18n::tr(match key {
-        SurfaceKey::Reader => "Web pages",
-        SurfaceKey::Profile => "Profile",
-        _ => "Article editor",
-    })
+pub(super) fn native_title(key: &SurfaceKey, panel: &WidgetRef) -> String {
+    match key {
+        SurfaceKey::Reader => panel.as_web_browser().display_title(),
+        SurfaceKey::Profile => crate::i18n::tr("Profile").to_owned(),
+        _ => crate::i18n::tr("Article editor").to_owned(),
+    }
 }

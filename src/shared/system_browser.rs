@@ -15,7 +15,7 @@
 //! Gaps against the fork: no navigation policy (`spawn` cannot pin a card to
 //! one document), no JS bridge, no WebView2 data directory.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, rc::Rc};
 
 use makepad_widgets::*;
 
@@ -32,23 +32,30 @@ impl From<LiveId> for SystemBrowserId {
 #[derive(Clone, Debug, Default)]
 pub struct NativeSystemBrowserNavigation {
     pub browser_id: u64,
+    pub revision: u64,
+    pub mode: NativeLayerMode,
+    pub requested_url: String,
+    /// Only the native URL event can confirm the current document.
     pub url: String,
+    pub can_back: bool,
+    pub can_forward: bool,
+    pub focused: bool,
     pub title: String,
     pub loading: bool,
     pub error: Option<String>,
 }
 
 struct Browser {
-    layer: NativeLayer,
-    url: String,
-    title: String,
-    loading: bool,
-    detached: bool,
+    layer: Rc<NativeLayer>,
+    state: NativeSystemBrowserNavigation,
+    area: Area,
 }
 
 #[derive(Default)]
 struct Browsers {
     map: HashMap<LiveId, Browser>,
+    ids: HashMap<NativeLayerId, LiveId>,
+    revision: u64,
 }
 
 fn browsers(cx: &mut Cx) -> &mut Browsers {
@@ -87,14 +94,41 @@ impl CxSystemBrowser<'_> {
     pub fn spawn_navigable(&mut self, url: &str) {
         self.close();
         let layer = self.cx.native_layer_new(NativeContent::Web { url: url.to_string() });
-        browsers(self.cx).map.insert(self.id.0, Browser {
-            layer,
-            url: url.to_string(),
-            title: String::new(),
-            loading: true,
-            detached: false,
+        let registry = browsers(self.cx);
+        registry.ids.insert(layer.id(), self.id.0);
+        registry.revision += 1;
+        registry.map.insert(self.id.0, Browser {
+            layer: Rc::new(layer),
+            state: NativeSystemBrowserNavigation {
+                browser_id: self.id.0.0,
+                revision: registry.revision,
+                requested_url: url.into(),
+                loading: true,
+                ..Default::default()
+            },
+            // The owning widget schedules the first draw.
+            area: Area::Empty,
         });
-        self.cx.redraw_all();
+    }
+
+    pub fn snapshot(&mut self) -> Option<NativeSystemBrowserNavigation> {
+        browsers(self.cx).map.get(&self.id.0).map(|b| b.state.clone())
+    }
+
+    pub fn reload(&mut self) {
+        if let Some(layer) = self.layer_id() { self.cx.native_layer(layer).reload(); }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(layer) = self.layer_id() { self.cx.native_layer(layer).stop(); }
+    }
+
+    pub fn blur(&mut self) {
+        let Some(browser) = browsers(self.cx).map.get_mut(&self.id.0) else { return };
+        if std::mem::take(&mut browser.state.focused) {
+            let layer = browser.layer.id();
+            self.cx.native_layer(layer).blur();
+        }
     }
 
     /// WebView2 profile selection (Windows); native layers pick their own.
@@ -103,16 +137,17 @@ impl CxSystemBrowser<'_> {
 
     /// Hide the browser until the next visible `update`, keeping its page.
     pub fn detach(&mut self) {
+        self.blur();
         if let Some(browser) = browsers(self.cx).map.get_mut(&self.id.0) {
-            if !browser.detached {
-                browser.detached = true;
-                self.cx.redraw_all();
-            }
+            let area = std::mem::take(&mut browser.area);
+            self.cx.redraw_area(area);
         }
     }
 
     pub fn set_url(&mut self, url: &str, replace: bool) {
-        if let Some(layer) = self.layer_id() {
+        if let Some(browser) = browsers(self.cx).map.get_mut(&self.id.0) {
+            browser.state.requested_url = url.into();
+            let layer = browser.layer.id();
             self.cx.native_layer(layer).navigate(url, replace);
         }
     }
@@ -125,8 +160,9 @@ impl CxSystemBrowser<'_> {
 
     pub fn close(&mut self) {
         if let Some(browser) = browsers(self.cx).map.remove(&self.id.0) {
+            browsers(self.cx).ids.remove(&browser.layer.id());
             self.cx.native_layer(browser.layer.id()).close();
-            self.cx.redraw_all();
+            self.cx.redraw_area(browser.area);
         }
     }
 
@@ -136,7 +172,7 @@ impl CxSystemBrowser<'_> {
         let _ = (area, visible);
     }
 
-    fn layer_id(&mut self) -> Option<NativeLayerId> {
+    pub(super) fn layer_id(&mut self) -> Option<NativeLayerId> {
         browsers(self.cx).map.get(&self.id.0).map(|browser| browser.layer.id())
     }
 }
@@ -160,23 +196,22 @@ impl<'b, 'c> SystemBrowserCx2d<'b, 'c> for Cx2d<'b, 'c> {
 
 impl Cx2dSystemBrowser<'_, '_, '_> {
     pub fn update(&mut self, area: Area, visible: bool) {
-        let id = self.id.0;
-        let cx: &mut Cx = self.cx;
-        let Some(browser) = browsers(cx).map.get_mut(&id) else { return };
-        if visible {
-            browser.detached = false;
-        }
-        if !visible || browser.detached || !area.is_valid(self.cx) {
+        if !visible || !area.is_valid(self.cx) || self.cx.get_window_id_of(&area).is_none() {
             return;
         }
-        let rect = area.rect(self.cx);
+        let mut rect = area.clipped_rect(self.cx);
         if rect.size.x <= 0.0 || rect.size.y <= 0.0 {
-            return;
+            // Makepad finalizes instance draw_clip only at the end of the
+            // root turtle. Mid-draw, intersect the live layout clips instead.
+            let parent = self.cx.turtle().rect_unscrolled();
+            rect = area.rect(self.cx).clip(self.cx.turtle_ancestor_clip())
+                .clip((parent.pos, parent.pos + parent.size));
         }
-        // Take the layer out so it can be drawn while `cx` is borrowed.
-        let Some(browser) = browsers(self.cx).map.remove(&id) else { return };
-        browser.layer.draw(self.cx, rect, NativeLayerStyle::default());
-        browsers(self.cx).map.insert(id, browser);
+        if !(rect.size.x > 0.0 && rect.size.y > 0.0) { return; }
+        let Some(browser) = browsers(self.cx).map.get_mut(&self.id.0) else { return };
+        browser.area = area;
+        let layer = Rc::clone(&browser.layer);
+        layer.draw(self.cx, rect, NativeLayerStyle::default());
     }
 }
 
@@ -184,35 +219,47 @@ impl Cx2dSystemBrowser<'_, '_, '_> {
 /// the top of the app's `handle_event`.
 pub fn handle_event(cx: &mut Cx, event: &Event) {
     let Event::NativeLayer(event) = event else { return };
-    let browsers = browsers(cx);
-    let Some((&id, browser)) = browsers.map.iter_mut().find(|(_, b)| b.layer.id() == event.layer) else {
-        return;
-    };
-    let mut error = None;
+    let registry = browsers(cx);
+    let Some(&id) = registry.ids.get(&event.layer) else { return };
+    let Some(browser) = registry.map.get_mut(&id) else { return };
+    let state = &mut browser.state;
     match &event.kind {
-        NativeLayerEventKind::Url(url) => browser.url.clone_from(url),
-        NativeLayerEventKind::Title(title) => browser.title.clone_from(title),
-        NativeLayerEventKind::Loading(loading) => browser.loading = *loading,
-        NativeLayerEventKind::Crashed(message) => {
-            browser.loading = false;
-            error = Some(message.clone());
+        NativeLayerEventKind::Url(url) => {
+            if state.url != *url {
+                state.title.clear();
+                state.url.clone_from(url);
+            }
         }
-        NativeLayerEventKind::Realized(NativeLayerMode::Unsupported) => {
-            browser.loading = false;
-            error = Some("web view not supported on this platform".to_string());
+        NativeLayerEventKind::Title(title) => state.title.clone_from(title),
+        NativeLayerEventKind::Loading(loading) => state.loading = *loading,
+        NativeLayerEventKind::Nav { can_back, can_forward } => {
+            state.can_back = *can_back;
+            state.can_forward = *can_forward;
         }
-        NativeLayerEventKind::Closed => {
-            browsers.map.remove(&id);
-            return;
+        NativeLayerEventKind::FocusIn => state.focused = true,
+        NativeLayerEventKind::FocusOut => state.focused = false,
+        NativeLayerEventKind::Realized(mode) => {
+            state.mode = mode.clone();
+            if *mode == NativeLayerMode::Unsupported {
+                state.error = Some("Unsupported browser".into());
+            }
         }
-        _ => return,
+        NativeLayerEventKind::Crashed(message) => state.error = Some(message.clone()),
+        NativeLayerEventKind::Closed => state.error = Some("Browser closed".into()),
+        NativeLayerEventKind::Cursor(_) => return,
     }
-    let navigation = NativeSystemBrowserNavigation {
-        browser_id: id.0,
-        url: browser.url.clone(),
-        title: browser.title.clone(),
-        loading: browser.loading,
-        error,
-    };
+    if state.error.is_some() {
+        state.loading = false;
+        state.focused = false;
+        state.can_back = false;
+        state.can_forward = false;
+    }
+    registry.revision += 1;
+    state.revision = registry.revision;
+    let navigation = state.clone();
+    if matches!(event.kind, NativeLayerEventKind::Closed) {
+        registry.ids.remove(&event.layer);
+        registry.map.remove(&id);
+    }
     cx.action(navigation);
 }

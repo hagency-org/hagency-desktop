@@ -6,7 +6,7 @@
 //! builds the `WebBrowserWindow` widget when the web reader is first opened,
 //! and drops it once the user or the panel closes that window.
 use makepad_widgets::*;
-use super::web_browser::{WebBrowserAction, WebBrowserWidgetRefExt, WebBrowserRef};
+use super::web_browser::{ReaderDismiss, ReaderHost, WebBrowserAction, WebBrowserWidgetRefExt, WebBrowserRef};
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -99,6 +99,13 @@ impl Widget for WebBrowserWindowHost {
             return;
         };
         let window_id = window.as_window().window_id();
+        if let Event::Actions(actions) = event
+            && actions.iter().any(|a| a.downcast_ref::<ReaderDismiss>().is_some_and(|dismiss|
+                dismiss.0 == window.web_browser(cx, ids!(web_browser)).widget_uid()))
+        {
+            self.close(cx);
+            return;
+        }
         match event {
             Event::WindowGotFocus(id) if Some(*id) == window_id => self.focused = true,
             Event::WindowLostFocus(id) if Some(*id) == window_id => self.focused = false,
@@ -146,6 +153,7 @@ impl WebBrowserWindowHost {
                 let template = vm.eval(script! { mod.widgets.WebBrowserWindow });
                 WidgetRef::script_from_value(vm, template)
             });
+            window.web_browser(cx, ids!(web_browser)).set_host(cx, ReaderHost::Window);
             self.window = Some(window);
             self.closing = false;
             self.focused = false;

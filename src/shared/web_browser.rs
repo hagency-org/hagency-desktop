@@ -8,8 +8,24 @@ use crate::article_app::{ArticleAction, ArticlePanelWidgetRefExt};
 use crate::shared::navigation_bar_button::{NavigationBarButtonAction, NavigationBarButtonWidgetExt};
 use super::attachment_download::{DownloadableAttachment, MediaDownloadResult, markdown_source};
 use super::document_preview::DocumentPreview;
-use super::web_browser_session::{ReaderSession, ReaderTab};
+use super::web_browser_session::{http_url, ReaderSession, ReaderTab};
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum ReaderHost {
+    Workspace,
+    Window,
+    #[default]
+    Modal,
+    Call,
+}
+
+#[derive(Debug)]
+pub(crate) struct ReaderDismiss(pub WidgetUid);
+
+const MAX_RESTORED_TABS: usize = 32;
+const NATIVE_BROWSER: bool = cfg!(any(
+    target_os = "macos", target_os = "ios", target_os = "android", target_os = "windows"
+));
 const CAPTION_PADDING: f64 = if cfg!(target_os = "macos") { 28.0 } else { 0.0 };
 
 /// A document made in the app itself, which the reader tab that shows it can save as a file.
@@ -75,12 +91,9 @@ pub fn open_chat_link(cx: &mut Cx, address: &str) -> bool {
         cx.action(crate::miniapps::MiniAppsAction::OpenPalpo(id));
         return true;
     }
-    let Ok(url) = Url::parse(address) else {
+    let Some(url) = http_url(address) else {
         return false;
     };
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        return false;
-    }
     cx.action(WebBrowserAction::Open(url));
     true
 }
@@ -90,9 +103,9 @@ script_mod! {
     use mod.widgets.*
 
     mod.widgets.WebBrowserIconButton = NavigationBarButton {
-        width: 36 height: 36 padding: 8
+        width: 32 height: 32 padding: 7
         draw_bg +: {color_hover: mod.widgets.RINX_FIELD color_active: mod.widgets.RINX_PRESSED border_radius: 6}
-        icon := Icon {width: 20 height: 20 draw_icon.color: mod.widgets.RINX_INK}
+        icon := Icon {icon_walk: Walk{width: 18 height: 18} draw_icon.color: mod.widgets.RINX_INK}
     }
 
     mod.widgets.WebBrowser = #(WebBrowser::register_widget(vm)) {
@@ -100,54 +113,91 @@ script_mod! {
         width: Fill height: Fill flow: Down
         draw_bg.color: mod.widgets.RINX_SURFACE
         padding: Inset{top: mod.widgets.SAFE_INSET_PAD_TOP + #(CAPTION_PADDING) bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM}
-        web_tabs := TabBar {
-            height: 40
-            draw_bg +: {color: mod.widgets.RINX_FIELD color_dither: 0 border_size: 0}
-            draw_fill +: {color: mod.widgets.RINX_FIELD color_2: vec4(-1, -1, -1, -1) border_size: 0}
-            CloseableTab := Tab {
-                closeable: true height: 40 margin: 0
-                padding: Inset{left: 10 right: 14 top: 0 bottom: 0}
-                draw_text +: {
-                    color: mod.widgets.RINX_MUTED color_active: mod.widgets.RINX_INK color_hover: mod.widgets.RINX_INK
-                    text_style: theme.font_regular {font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}
-                }
-                draw_bg +: {
-                    color: mod.widgets.RINX_FIELD color_hover: mod.widgets.RINX_HOVER color_active: mod.widgets.RINX_SURFACE
-                    color_2: vec4(-1, -1, -1, -1) border_size: 0 color_dither: 0
-                }
-                close_button +: {
-                    width: 18 height: 18 margin: Inset{right: 8 left: 0}
-                    draw_button +: {color: mod.widgets.RINX_MUTED color_hover: mod.widgets.RINX_INK}
+        tab_strip := View {
+            width: Fill height: 32 visible: false
+            web_tabs := TabBar {
+                height: 32
+                draw_bg +: {color: mod.widgets.RINX_FIELD color_dither: 0 border_size: 0}
+                draw_fill +: {color: mod.widgets.RINX_FIELD color_2: vec4(-1, -1, -1, -1) border_size: 0}
+                CloseableTab := Tab {
+                    closeable: true height: 32 margin: 0
+                    padding: Inset{left: 10 right: 14 top: 0 bottom: 0}
+                    draw_text +: {
+                        color: mod.widgets.RINX_MUTED color_active: mod.widgets.RINX_INK color_hover: mod.widgets.RINX_INK
+                        text_style: theme.font_regular {font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}
+                    }
+                    draw_bg +: {
+                        color: mod.widgets.RINX_FIELD color_hover: mod.widgets.RINX_HOVER color_active: mod.widgets.RINX_SURFACE
+                        color_2: vec4(-1, -1, -1, -1) border_size: 0 color_dither: 0
+                    }
+                    close_button +: {
+                        width: 18 height: 18 margin: Inset{right: 8 left: 0}
+                        draw_button +: {color: mod.widgets.RINX_MUTED color_hover: mod.widgets.RINX_INK}
+                    }
                 }
             }
         }
-        toolbar := View {
-            width: Fill height: 60 flow: Right spacing: 4 padding: Inset{left: 8 right: 8} align: Align{y: 0.5}
+        toolbar := SolidView {
+            width: Fill height: 44 flow: Right spacing: 2 padding: Inset{left: 6 right: 6} align: Align{y: 0.5}
+            draw_bg.color: mod.widgets.RINX_SURFACE
             web_close := mod.widgets.WebBrowserIconButton {icon.draw_icon.svg: (ICON_CLOSE)}
             web_back := mod.widgets.WebBrowserIconButton {icon.draw_icon.svg: crate_resource("self://resources/icons/web_back.svg")}
+            back_disabled := Icon {
+                width: 32 height: 32 align: Align{x: 0.5 y: 0.5}
+                icon_walk: Walk{width: 18 height: 18}
+                draw_icon +: {color: mod.widgets.RINX_MUTED svg: crate_resource("self://resources/icons/web_back.svg")}
+            }
             web_forward := mod.widgets.WebBrowserIconButton {icon.draw_icon.svg: crate_resource("self://resources/icons/web_forward.svg")}
+            forward_disabled := Icon {
+                width: 32 height: 32 align: Align{x: 0.5 y: 0.5}
+                icon_walk: Walk{width: 18 height: 18}
+                draw_icon +: {color: mod.widgets.RINX_MUTED svg: crate_resource("self://resources/icons/web_forward.svg")}
+            }
             web_reopen := mod.widgets.WebBrowserIconButton {icon.draw_icon.svg: crate_resource("self://resources/icons/article_refresh.svg")}
-            address := View {
-                width: Fill height: Fit flow: Down spacing: 3 padding: Inset{left: 8 right: 8}
-                web_title := Label {
-                    width: Fill max_lines: 1 text_overflow: Ellipsis padding: 0
-                    draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_bold {font_size: (13 * mod.widgets.RINX_TEXT_SCALE)}}
+            web_stop := mod.widgets.WebBrowserIconButton {icon.draw_icon.svg: (ICON_CLOSE)}
+            address := RoundedView {
+                width: Fill height: 30 flow: Right align: Align{y: 0.5} spacing: 7 padding: Inset{left: 9 right: 2}
+                draw_bg +: {color: mod.widgets.RINX_FIELD border_color: mod.widgets.RINX_BORDER_SUBTLE border_size: 1 border_radius: mod.widgets.RINX_RADIUS_SM}
+                web_scheme := Label {
+                    width: Fit max_lines: 1 padding: 0
+                    draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: (9 * mod.widgets.RINX_TEXT_SCALE)}}
                 }
                 web_address := Label {
-                    width: Fill height: Fit padding: 0 max_lines: 1 text_overflow: Ellipsis
-                    draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}}
+                    width: Fill max_lines: 1 text_overflow: Ellipsis padding: 0
+                    draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular {font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}
+                }
+                web_copy := mod.widgets.WebBrowserIconButton {
+                    width: 26 height: 26 padding: 6
+                    icon +: {icon_walk: Walk{width: 14 height: 14} draw_icon.svg: (ICON_COPY)}
                 }
             }
+            web_title := Label {
+                width: Fill max_lines: 1 text_overflow: Ellipsis padding: Inset{left: 6}
+                draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_bold {font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}
+            }
             web_save := mod.widgets.WebBrowserIconButton {visible: false icon.draw_icon.svg: (ICON_DOWNLOAD)}
-            web_external := mod.widgets.WebBrowserIconButton {icon.draw_icon.svg: (ICON_EXTERNAL_LINK)}
+            web_external := mod.widgets.WebBrowserIconButton {icon.draw_icon.svg: (ICON_GLOBE)}
         }
-        SolidView {width: Fill height: 1 draw_bg.color: mod.widgets.RINX_BORDER}
+        web_rule := View {
+            width: Fill height: 1 flow: Overlay
+            SolidView {width: Fill height: Fill draw_bg.color: mod.widgets.RINX_BORDER_SUBTLE}
+            web_progress := SolidView {visible: false width: Fill height: Fill draw_bg.color: mod.widgets.RINX_ACCENT}
+        }
         web_surface := SolidView {
             width: Fill height: Fill flow: Overlay draw_bg.color: mod.widgets.RINX_SURFACE
             native_page := View {width: Fill height: Fill}
-            web_status := Label {
-                visible: false width: Fill height: Fit margin: 24 flow: Flow.Right{wrap: true}
-                draw_text.color: mod.widgets.RINX_MUTED
+            recovery := View {
+                visible: false width: Fill height: Fill padding: 18 align: Align{x: 0.5 y: 0.5}
+                RoundedView {
+                    width: Fill height: Fit flow: Down spacing: 12 padding: 16
+                    draw_bg +: {color: mod.widgets.RINX_FIELD border_radius: mod.widgets.RINX_RADIUS_SM}
+                    web_status := Label {
+                        width: Fill height: Fit flow: Flow.Right{wrap: true}
+                        draw_text.color: mod.widgets.RINX_INK
+                    }
+                    retry := RinxPrimaryButton {width: Fill height: 36}
+                    retry_external := RinxButton {width: Fill height: 36}
+                }
             }
         }
         web_tooltip := Tooltip {
@@ -161,6 +211,8 @@ script_mod! {
 pub struct WebBrowser {
     #[deref]
     view: View,
+    #[rust]
+    host: ReaderHost,
     #[rust]
     tabs: Vec<WebTab>,
     #[rust]
@@ -186,6 +238,9 @@ impl ScriptHook for WebBrowser {
         scope: &mut Scope,
         _value: ScriptValue,
     ) {
+        if self.host != ReaderHost::Modal {
+            self.view.layout.padding = Default::default();
+        }
         if apply.is_script_reapply() {
             for tab in &mut self.tabs {
                 if let Some(panel) = &mut tab.article {
@@ -198,7 +253,11 @@ impl ScriptHook for WebBrowser {
     }
 }
 
+#[derive(Default)]
 struct WebTab {
+    cold: bool,
+    navigation: NativeSystemBrowserNavigation,
+    last_valid: Option<Url>,
     id: LiveId,
     original_url: Option<Url>,
     article: Option<WidgetRef>,
@@ -211,9 +270,41 @@ struct WebTab {
 }
 
 impl WebTab {
+    fn spawn(&mut self, cx: &mut Cx, account: Option<&OwnedUserId>) {
+        let Some(url) = self.preview.as_ref().map(DocumentPreview::url)
+            .or(self.last_valid.as_ref()).or(self.original_url.as_ref()) else { return };
+        if !NATIVE_BROWSER && self.preview.is_none() {
+            self.status = Some(crate::i18n::tr(
+                "In-app browsing is unavailable on this platform. Use Open in browser."
+            ).into());
+            return;
+        }
+        WebBrowser::spawn_webview(cx, self.id, url, account);
+        self.navigation = cx.system_browser(self.id).snapshot().unwrap_or_default();
+        self.spawned = true;
+        self.status = None;
+    }
+
+    fn current_url(&self) -> Option<Url> {
+        self.original_url.as_ref()?;
+        if self.preview.is_some() { return None; }
+        http_url(&self.navigation.url)
+    }
+
+    fn export_url(&self) -> Option<Url> {
+        // A preview's loopback capability must never leave its private tab.
+        if self.preview.is_some() || self.original_url.is_none() { return None; }
+        if self.navigation.url.is_empty() {
+            return self.last_valid.clone().or_else(|| self.original_url.clone());
+        }
+        self.current_url()
+    }
+
     fn title(&self) -> String {
         if let Some(url) = &self.original_url {
-            return tab_label(url);
+            let title = shorten_title(&self.navigation.title);
+            if !title.is_empty() { return title; }
+            return host_label(self.current_url().as_ref().unwrap_or(url));
         }
         let title = self
             .article
@@ -229,6 +320,7 @@ impl WebTab {
 
     fn close(&self, cx: &mut Cx) {
         if self.spawned {
+            cx.system_browser(self.id).blur();
             cx.system_browser(self.id).close();
         }
         if let Some(panel) = &self.article {
@@ -254,6 +346,7 @@ impl WebBrowser {
 
     fn session(&self) -> ReaderSession {
         let mut session = ReaderSession::default();
+        if self.host == ReaderHost::Call { return session; }
         for (index, tab) in self.tabs.iter().enumerate() {
             if let Some(location) = &tab.location {
                 if self.active_tab.is_some_and(|active| index <= active) {
@@ -266,16 +359,19 @@ impl WebBrowser {
     }
 
     fn save_session(&self) {
-        if self.preserve_session {
-            return;
+        if let Some(account) = &self.session_account
+            && crate::sliding_sync::current_user_id().as_ref() == Some(account)
+            && let Err(error) = self.persist(|session| session.save(account))
+        {
+            error!("Could not save reader tabs: {error}");
         }
-        if let Some(account) = &self.session_account {
-            if crate::sliding_sync::current_user_id().as_ref() == Some(account) {
-                if let Err(error) = self.session().save(account) {
-                    error!("Could not save reader tabs: {error}");
-                }
-            }
+    }
+
+    fn persist(&self, write: impl FnOnce(ReaderSession) -> anyhow::Result<()>) -> anyhow::Result<()> {
+        if self.host != ReaderHost::Call && !self.preserve_session {
+            write(self.session())?;
         }
+        Ok(())
     }
 
     fn prepare_shutdown(&mut self) {
@@ -308,31 +404,26 @@ impl WebBrowser {
     }
 
     fn open(&mut self, cx: &mut Cx, url: Url) {
-        // Browser widgets elsewhere use raw WidgetUid values. A namespaced
-        // hashed ID keeps tabs out of that separate numeric ID space.
-        let id = LiveId::from_str(&format!("rinx.web_browser.tab.{}", LiveId::unique().0));
-        let spawned = cfg!(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "android",
-            target_os = "windows"
-        ));
-        if spawned {
-            Self::spawn_webview(cx, id, &url, self.session_account.as_ref());
+        if http_url(url.as_str()).is_none() { return; }
+        if self.host == ReaderHost::Call {
+            if self.active().is_some_and(|t| t.status.is_none() && t.original_url.as_ref() == Some(&url)) { return; }
+            self.close(cx);
+        } else if let Some(index) = self.tabs.iter().position(|tab| {
+            tab.current_url().as_ref() == Some(&url)
+                || (tab.navigation.url.is_empty() && (tab.cold || tab.navigation.loading)
+                    && tab.last_valid.as_ref().or(tab.original_url.as_ref()) == Some(&url))
+        }) {
+            self.select_tab(cx, index);
+            return;
         }
-        self.tabs.push(WebTab {
-            id,
-            location: Some(ReaderTab::Web {
-                url: url.to_string(),
-            }),
+        let mut tab = WebTab {
+            id: LiveId::from_str(&format!("rinx.web_browser.tab.{}", LiveId::unique().0)),
+            location: (self.host != ReaderHost::Call).then(|| ReaderTab::Web { url: url.to_string() }),
             original_url: Some(url),
-            article: None,
-            title: String::new(),
-            spawned,
-            status: None,
-            preview: None,
-            save: None,
-        });
+            ..Default::default()
+        };
+        tab.spawn(cx, self.session_account.as_ref());
+        self.tabs.push(tab);
         self.select_tab(cx, self.tabs.len() - 1);
     }
 
@@ -349,18 +440,12 @@ impl WebBrowser {
 
     fn open_attachment(&mut self, cx: &mut Cx, title: String, preview: DocumentPreview, save: Option<SavedCopy>) {
         let id = LiveId::from_str(&format!("rinx.document.tab.{}", LiveId::unique().0));
-        Self::spawn_webview(cx, id, preview.url(), self.session_account.as_ref());
-        self.tabs.push(WebTab {
-            id,
-            original_url: None,
-            article: None,
-            title,
-            spawned: true,
-            location: None,
-            status: None,
-            preview: Some(preview),
-            save,
-        });
+        let mut tab = WebTab {
+            id, title, preview: Some(preview), save,
+            ..Default::default()
+        };
+        tab.spawn(cx, self.session_account.as_ref());
+        self.tabs.push(tab);
         self.select_tab(cx, self.tabs.len() - 1);
     }
 
@@ -382,6 +467,7 @@ impl WebBrowser {
             status: None,
             preview: None,
             save,
+            ..Default::default()
         });
         self.select_tab(cx, self.tabs.len() - 1);
     }
@@ -406,72 +492,75 @@ impl WebBrowser {
     }
 
     fn restore(&mut self, cx: &mut Cx, session: &ReaderSession) {
-        // A late/duplicate restore must not replace tabs opened in this process.
-        if !self.tabs.is_empty() {
-            return;
-        }
+        if self.host == ReaderHost::Call || !self.tabs.is_empty() { return; }
+        let session = session.filtered(MAX_RESTORED_TABS);
         self.session_account = crate::sliding_sync::current_user_id();
+        for location in session.tabs {
+            let (original_url, title) = match &location {
+                ReaderTab::Web { url } => (http_url(url), String::new()),
+                ReaderTab::Article { .. } => (None, crate::i18n::tr("Read full article").to_owned()),
+                ReaderTab::Markdown { attachment } => (None, attachment.filename.clone()),
+            };
+            self.tabs.push(WebTab {
+                id: LiveId::from_str(&format!("rinx.web_browser.tab.{}", LiveId::unique().0)),
+                original_url, title, location: Some(location), cold: true,
+                ..Default::default()
+            });
+        }
         self.preserve_session = true;
-        let mut selected = 0;
-        for (index, location) in session.tabs.iter().enumerate() {
-            match location {
-                ReaderTab::Web { url } => {
-                    let Ok(url) = Url::parse(url) else { continue };
-                    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-                        continue;
-                    }
-                    self.open(cx, url);
-                }
-                ReaderTab::Article { room, event } => {
-                    self.open_article(cx, room.clone(), event.clone())
-                }
-                ReaderTab::Markdown { attachment } => {
-                    let id = LiveId::from_str(&format!("rinx.document.tab.{}", LiveId::unique().0));
-                    self.tabs.push(WebTab {
-                        id,
-                        original_url: None,
-                        article: None,
-                        title: attachment.filename.clone(),
-                        spawned: false,
-                        location: Some(location.clone()),
-                        status: Some(crate::i18n::tr("Loading file preview...").into()),
-                        preview: None,
-                        save: None,
-                    });
-                    self.select_tab(cx, self.tabs.len() - 1);
-                    let account = self.session_account.clone();
-                    crate::sliding_sync::submit_async_request(
-                        crate::sliding_sync::MatrixRequest::DownloadMedia {
-                            media_source: attachment.media_source.clone(),
-                            filename: attachment.filename.clone(),
-                            max_bytes: crate::attachment_transport::MARKDOWN_LIMIT,
-                            on_download_result: Box::new(move |result| {
-                                let result = match result {
-                                    MediaDownloadResult::Downloaded(bytes) => {
-                                        bytes.read_small(crate::attachment_transport::MARKDOWN_LIMIT).and_then(markdown_source)
-                                    }
-                                    MediaDownloadResult::Failed(error) => Err(error),
-                                    MediaDownloadResult::Cancelled => {
-                                        Err("Download cancelled".into())
-                                    }
-                                };
-                                Cx::post_action(RestoredMarkdown {
-                                    tab: id,
-                                    account,
-                                    result,
-                                });
-                            }),
-                        },
-                    );
-                }
+        self.select_tab(cx, session.active);
+        self.preserve_session = false;
+    }
+
+    // Only drawing an unobscured host starts a restored document or download.
+    fn ensure_active(&mut self, cx: &mut Cx) {
+        if self.host_hidden || self.overlay_occluded { return; }
+        let Some(index) = self.active_tab else { return };
+        let tab = &mut self.tabs[index];
+        if !std::mem::take(&mut tab.cold) { return; }
+        let id = tab.id;
+        let Some(location) = &tab.location else { return };
+        match location {
+            ReaderTab::Web { .. } => {
+                tab.spawn(cx, self.session_account.as_ref());
             }
-            if index <= session.active {
-                selected = self.tabs.len() - 1;
+            ReaderTab::Article { room, event } => {
+                let panel = Self::new_article_panel(cx);
+                panel.as_article_panel().action(cx, ModalRef::default(), &ArticleAction::Read {
+                    room: room.clone(), event: event.clone(),
+                });
+                tab.article = Some(panel);
+            }
+            ReaderTab::Markdown { attachment } => {
+                tab.status = Some(crate::i18n::tr("Loading file preview...").into());
+                let account = self.session_account.clone();
+                crate::sliding_sync::submit_async_request(
+                    crate::sliding_sync::MatrixRequest::DownloadMedia {
+                        media_source: attachment.media_source.clone(),
+                        filename: attachment.filename.clone(),
+                        max_bytes: crate::attachment_transport::MARKDOWN_LIMIT,
+                        on_download_result: Box::new(move |result| {
+                            let result = match result {
+                                MediaDownloadResult::Downloaded(bytes) => {
+                                    bytes.read_small(crate::attachment_transport::MARKDOWN_LIMIT).and_then(markdown_source)
+                                }
+                                MediaDownloadResult::Failed(error) => Err(error),
+                                MediaDownloadResult::Cancelled => {
+                                    Err("Download cancelled".into())
+                                }
+                            };
+                            Cx::post_action(RestoredMarkdown {
+                                tab: id,
+                                account,
+                                result,
+                            });
+                        }),
+                    },
+                );
             }
         }
-        self.select_tab(cx, selected);
-        self.preserve_session = false;
-        self.save_session();
+        self.attach_document(cx);
+        self.update_header(cx);
     }
 
     fn finish_markdown_restore(&mut self, cx: &mut Cx, result: &RestoredMarkdown) {
@@ -530,7 +619,6 @@ impl WebBrowser {
         self.attach_document(cx);
         self.update_header(cx);
         self.tooltip(cx, ids!(web_tooltip)).hide(cx);
-        cx.hide_text_ime();
         self.redraw(cx);
     }
 
@@ -542,7 +630,7 @@ impl WebBrowser {
         tab.close(cx);
         if self.tabs.is_empty() {
             self.active_tab = None;
-            cx.action(WebBrowserAction::Close);
+            self.dismiss(cx);
         } else if let Some(active) = self.active_tab {
             // Closing a background tab must leave the current page selected.
             self.active_tab = Some(if index < active {
@@ -560,57 +648,113 @@ impl WebBrowser {
         self.redraw(cx);
     }
 
-    fn update_header(&mut self, cx: &mut Cx) {
-        let Some(tab) = self.active() else { return };
-        let url = tab.original_url.clone();
-        let title = tab.title();
-        let status = tab.status.clone();
-        let is_attachment = tab.preview.is_some();
-        let can_save = tab.save.is_some();
-        let is_web = url.is_some();
-        for path in [
-            ids!(web_back),
-            ids!(web_forward),
-            ids!(web_reopen),
-            ids!(web_external),
-        ] {
-            self.widget(cx, path).set_visible(cx, is_web);
-        }
-        self.widget(cx, ids!(web_save)).set_visible(cx, can_save);
-        self.label(cx, ids!(web_status)).set_visible(cx, false);
-        let Some(url) = url else {
-            if let Some(status) = status {
-                self.label(cx, ids!(web_status)).set_visible(cx, true);
-                self.label(cx, ids!(web_status)).set_text(cx, &status);
+    fn dismiss(&self, cx: &mut Cx) {
+        match self.host {
+            ReaderHost::Workspace | ReaderHost::Window | ReaderHost::Modal => {
+                cx.action(ReaderDismiss(self.widget_uid()));
             }
-            self.label(cx, ids!(web_title)).set_text(cx, &title);
-            self.label(cx, ids!(web_address))
-                .set_text(cx, crate::i18n::tr(if is_attachment { "File preview" } else { "Read full article" }));
-            return;
-        };
-        self.label(cx, ids!(web_title))
-            .set_text(cx, url.host_str().unwrap_or_default());
-        // The pinned Apple backend does not report subsequent navigations.
-        // Label this as the opened link, never as the current page's origin.
-        self.label(cx, ids!(web_address)).set_text(
-            cx,
-            &crate::i18n::format("Opened link: {0}", &[("0", url.to_string())]),
-        );
-        if let Some(status) = status {
-            self.label(cx, ids!(web_status)).set_visible(cx, true);
-            self.label(cx, ids!(web_status)).set_text(cx, &status);
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "windows")))]
-        {
-            self.label(cx, ids!(web_status)).set_visible(cx, true);
-            self.label(cx, ids!(web_status)).set_text(
-                cx,
-                crate::i18n::tr(
-                    "In-app browsing is unavailable on this platform. Use Open in browser.",
-                ),
-            );
+            ReaderHost::Call => {}
         }
     }
+
+    fn shows_tabs(&self) -> bool {
+        self.host != ReaderHost::Call && self.tabs.len() > 1
+    }
+
+    fn update_header(&mut self, cx: &mut Cx) {
+        let controls = self.host != ReaderHost::Call;
+        self.widget(cx, ids!(tab_strip)).set_visible(cx, self.shows_tabs());
+        self.widget(cx, ids!(toolbar)).set_visible(cx, controls);
+        self.widget(cx, ids!(web_rule)).set_visible(cx, controls);
+        self.widget(cx, ids!(web_close)).set_visible(cx, self.host == ReaderHost::Modal);
+        if let Some(mut toolbar) = self.view(cx, ids!(toolbar)).borrow_mut() {
+            toolbar.walk.height = Size::Fixed(if self.host == ReaderHost::Modal { 44. } else { 40. });
+        }
+        let Some(tab) = self.active() else { return };
+        let web = tab.original_url.is_some();
+        let current = tab.current_url();
+        let nav = &tab.navigation;
+        let status = if web && !NATIVE_BROWSER {
+            Some(crate::i18n::tr("In-app browsing is unavailable on this platform. Use Open in browser."))
+        } else {
+            tab.status.as_deref()
+        };
+        let loading = web && nav.loading && status.is_none();
+        let failed = status.is_some() && (web || tab.preview.is_some());
+        let external = controls && tab.export_url().is_some();
+        let back = web && nav.can_back;
+        let forward = web && nav.can_forward;
+        for (path, visible) in [
+            (ids!(web_back), back),
+            (ids!(back_disabled), web && !back),
+            (ids!(web_forward), forward),
+            (ids!(forward_disabled), web && !forward),
+            (ids!(web_reopen), web && !loading),
+            (ids!(web_stop), loading),
+            (ids!(web_progress), loading),
+            (ids!(address), web),
+            (ids!(web_title), !web),
+            (ids!(web_save), tab.save.is_some()),
+            (ids!(web_copy), current.is_some()),
+            (ids!(web_external), external),
+            (ids!(recovery), status.is_some()),
+            (ids!(web_status), status.is_some()),
+            (ids!(retry), failed),
+            (ids!(retry_external), failed && external),
+        ] {
+            let widget = self.widget(cx, path);
+            if !visible && widget.area() != Area::Empty && cx.has_key_focus(widget.area()) {
+                cx.set_key_focus(Area::Empty);
+            }
+            widget.set_visible(cx, visible);
+        }
+        if web {
+            let protocol = match current.as_ref().map(Url::scheme) {
+                Some("https") => "HTTPS",
+                Some("http") => crate::i18n::tr("HTTP (unencrypted)"),
+                _ if !nav.url.is_empty() => crate::i18n::tr("Unknown origin"),
+                _ => crate::i18n::tr("Connecting…"),
+            };
+            self.label(cx, ids!(web_scheme)).set_text(cx, protocol);
+            self.label(cx, ids!(web_address)).set_text(cx, &current.as_ref().map(host_label).unwrap_or_default());
+        } else {
+            self.label(cx, ids!(web_title)).set_text(cx, &shorten_title(&tab.title()));
+        }
+        if let Some(message) = status {
+            self.label(cx, ids!(web_status)).set_text(cx, message);
+            self.button(cx, ids!(retry)).set_text(cx, crate::i18n::tr("Reload"));
+            self.button(cx, ids!(retry_external)).set_text(cx, crate::i18n::tr(external_label()));
+        }
+    }
+
+    fn retry(&mut self, cx: &mut Cx) {
+        let Some(index) = self.active_tab else { return };
+        let tab = &mut self.tabs[index];
+        if tab.status.is_none() { return; }
+        tab.spawn(cx, self.session_account.as_ref());
+        self.update_header(cx);
+        self.redraw(cx);
+    }
+
+    fn reload_or_stop(&mut self, cx: &mut Cx) {
+        let Some(tab) = self.active().filter(|t| t.spawned && t.original_url.is_some()) else { return };
+        if tab.status.is_some() {
+            self.retry(cx);
+        } else if tab.navigation.loading {
+            cx.system_browser(tab.id).stop();
+        } else {
+            cx.system_browser(tab.id).reload();
+        }
+    }
+
+    fn history_back(&self, cx: &mut Cx) -> bool {
+        if let Some(tab) = self.active().filter(|tab| tab.navigation.can_back && tab.original_url.is_some()) {
+            cx.system_browser(tab.id).history_go(-1);
+            return true;
+        }
+        false
+    }
+
 }
 
 impl Widget for WebBrowser {
@@ -685,17 +829,18 @@ impl Widget for WebBrowser {
                 }
                 if let Some(navigation) = action.downcast_ref::<NativeSystemBrowserNavigation>() {
                     if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id.0 == navigation.browser_id) {
-                        if let Some(error) = &navigation.error {
-                            let message = if tab.preview.is_some() {
+                        if navigation.revision != 0 && navigation.revision <= tab.navigation.revision { continue; }
+                        tab.navigation = navigation.clone();
+                        if let Some(url) = tab.current_url() {
+                            tab.last_valid = Some(url);
+                        }
+                        tab.status = navigation.error.as_ref().map(|_| {
+                            crate::i18n::tr(if tab.preview.is_some() {
                                 "File preview unavailable. You can download the original from chat."
                             } else {
-                                log!("In-app browser failed: {}", error);
                                 "Unable to load this page in the app. Use Open in browser."
-                            };
-                            tab.status = Some(crate::i18n::tr(message).to_owned());
-                        } else if navigation.loading {
-                            tab.status = None;
-                        }
+                            }).to_owned()
+                        });
                         self.update_header(cx);
                         self.redraw(cx);
                     }
@@ -709,7 +854,7 @@ impl Widget for WebBrowser {
                 let Some(action) = action.as_widget_action() else {
                     continue;
                 };
-                if action.widget_uid != tab_bar.widget_uid() {
+                if !self.shows_tabs() || action.widget_uid != tab_bar.widget_uid() {
                     continue;
                 }
                 match action.cast() {
@@ -722,12 +867,17 @@ impl Widget for WebBrowser {
                     _ => {}
                 }
             }
+            if self.host_hidden || self.overlay_occluded { return; }
+            if self.button(cx, ids!(retry)).clicked(actions) { self.retry(cx); }
+            if self.host == ReaderHost::Call { return; }
             for (path, text) in [
                 (ids!(web_close), "Close"),
                 (ids!(web_back), "Back"),
                 (ids!(web_forward), "Forward"),
-                (ids!(web_reopen), "Reopen link"),
-                (ids!(web_external), "Open in browser"),
+                (ids!(web_reopen), "Reload"),
+                (ids!(web_stop), "Stop loading"),
+                (ids!(web_copy), "Copy link"),
+                (ids!(web_external), external_label()),
                 (ids!(web_save), "Save a copy"),
             ] {
                 let button = self.navigation_bar_button(cx, path);
@@ -751,55 +901,43 @@ impl Widget for WebBrowser {
                     }
                 }
             }
-            if self
-                .navigation_bar_button(cx, ids!(web_close))
-                .clicked(actions)
-            {
-                cx.action(WebBrowserAction::Close);
+            if self.host == ReaderHost::Modal && self.navigation_bar_button(cx, ids!(web_close)).clicked(actions) {
+                self.dismiss(cx);
             }
-            if self
-                .navigation_bar_button(cx, ids!(web_back))
-                .clicked(actions)
-            {
-                if let Some(id) = self.browser_id() {
-                    cx.system_browser(id).history_go(-1);
-                }
+            if self.navigation_bar_button(cx, ids!(web_back)).clicked(actions) {
+                self.history_back(cx);
             }
-            if self
-                .navigation_bar_button(cx, ids!(web_forward))
-                .clicked(actions)
+            if self.navigation_bar_button(cx, ids!(web_forward)).clicked(actions)
+                && let Some(tab) = self.active().filter(|t| t.navigation.can_forward && t.original_url.is_some())
             {
-                if let Some(id) = self.browser_id() {
-                    cx.system_browser(id).history_go(1);
-                }
+                cx.system_browser(tab.id).history_go(1);
             }
-            if self
-                .navigation_bar_button(cx, ids!(web_reopen))
-                .clicked(actions)
+            if self.navigation_bar_button(cx, ids!(web_reopen)).clicked(actions)
+                || self.navigation_bar_button(cx, ids!(web_stop)).clicked(actions)
             {
-                if let Some(tab) = self.active().filter(|tab| tab.spawned) {
-                    // Apple's backend ignores set_url when it equals the last
-                    // requested URL, even after a page navigates itself.
-                    let id = tab.id;
-                    let url = tab.original_url.clone();
-                    cx.system_browser(id).close();
-                    if let Some(url) = &url {
-                        Self::spawn_webview(cx, id, url, self.session_account.as_ref());
-                    }
-                    if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) { tab.status = None; }
-                    self.update_header(cx);
-                    self.redraw(cx);
-                }
+                self.reload_or_stop(cx);
             }
-            if self
-                .navigation_bar_button(cx, ids!(web_external))
-                .clicked(actions)
+            if self.navigation_bar_button(cx, ids!(web_copy)).clicked(actions)
+                && let Some(url) = self.active().and_then(WebTab::current_url)
             {
-                if let Some(tab) = self.active() {
-                    if let Some(url) = &tab.original_url {
-                        crate::utils::open_url_external(url.as_str());
-                    }
+                cx.copy_to_clipboard(url.as_str());
+                super::popup_list::enqueue_popup_notification(
+                    crate::i18n::tr("Link copied"), super::popup_list::PopupKind::Success, Some(1.5),
+                );
+            }
+            if (self.navigation_bar_button(cx, ids!(web_external)).clicked(actions)
+                || self.button(cx, ids!(retry_external)).clicked(actions))
+                && let Some(url) = self.active().and_then(WebTab::export_url)
+            {
+                // Capability URLs must not be printed to the application log.
+                #[cfg(not(target_env = "ohos"))]
+                if robius_open::Uri::new(url.as_str()).open().is_err() {
+                    super::popup_list::enqueue_popup_notification(
+                        crate::i18n::tr("Could not open browser"), super::popup_list::PopupKind::Error, Some(3.0),
+                    );
                 }
+                #[cfg(target_env = "ohos")]
+                crate::utils::open_url_external(url.as_str());
             }
             if self.navigation_bar_button(cx, ids!(web_save)).clicked(actions) {
                 if let Some(copy) = self.active().and_then(|tab| tab.save.clone()) {
@@ -807,21 +945,29 @@ impl Widget for WebBrowser {
                 }
             }
         }
-        if event.back_pressed()
+        if self.host == ReaderHost::Modal && !self.overlay_occluded && !self.host_hidden
+            && (event.back_pressed()
             || matches!(
                 event,
-                Event::KeyUp(KeyEvent {
+                Event::KeyDown(KeyEvent {
                     key_code: KeyCode::Escape,
                     ..
                 })
-            )
+            )) && !self.history_back(cx)
         {
-            cx.action(WebBrowserAction::Close);
+            self.dismiss(cx);
         }
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        let walk = crate::home::mobile::modal_walk(cx, walk, self.view.layout.padding.bottom);
+        if std::mem::take(&mut self.restore_after_theme) {
+            self.attach_document(cx);
+            self.update_header(cx);
+        }
+        self.ensure_active(cx);
+        let walk = if self.host == ReaderHost::Modal {
+            crate::home::mobile::modal_walk(cx, walk, self.view.layout.padding.bottom)
+        } else { walk };
         while let Some(item) = self.view.draw_walk(cx, scope, walk).step() {
             if let Some(mut bar) = item.as_tab_bar().borrow_mut() {
                 let walk = bar.walk(cx);
@@ -845,6 +991,43 @@ impl Widget for WebBrowser {
 }
 
 impl WebBrowserRef {
+    pub fn close_local(&self, cx: &mut Cx) {
+        if let Some(mut inner) = self.borrow_mut() { inner.close(cx); }
+    }
+
+    pub fn set_host(&self, cx: &mut Cx, host: ReaderHost) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.host = host;
+            if host != ReaderHost::Modal {
+                inner.view.layout.padding = Default::default();
+            }
+            inner.update_header(cx);
+        }
+    }
+
+    pub fn blur(&self, cx: &mut Cx) {
+        if let Some(id) = self.browser_id() { cx.system_browser(id).blur(); }
+    }
+
+    pub fn modal_back(&self, cx: &mut Cx, modal: ModalRef) {
+        if let Some(mut inner) = self.borrow_mut()
+            && inner.host == ReaderHost::Modal && !inner.history_back(cx)
+        {
+            inner.close(cx);
+            modal.close(cx);
+        }
+    }
+
+    pub fn display_title(&self) -> String {
+        let Some(inner) = self.borrow() else { return String::new() };
+        if inner.tabs.len() > 1 {
+            return format!("{} ({})", crate::i18n::tr("Web pages"), inner.tabs.len());
+        }
+        inner.active().map(|tab| shorten_title(&tab.title()))
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| crate::i18n::tr("Web pages").into())
+    }
+
     #[cfg(test)]
     pub(crate) fn overlay_occluded(&self) -> bool {
         self.borrow().is_some_and(|inner| inner.overlay_occluded)
@@ -866,7 +1049,9 @@ impl WebBrowserRef {
     /// Background dock tabs keep their browser session without covering the foreground tab.
     pub fn set_host_visible(&self, cx: &mut Cx, visible: bool) {
         if let Some(mut inner) = self.borrow_mut() {
+            if inner.host_hidden == !visible { return; }
             inner.host_hidden = !visible;
+            inner.redraw(cx);
             if !visible {
                 if let Some(id) = inner.browser_id() { cx.system_browser(id).detach(); }
             }
@@ -880,6 +1065,14 @@ impl WebBrowserRef {
         let Some(mut inner) = self.borrow_mut() else {
             return;
         };
+        if inner.host == ReaderHost::Call {
+            match action {
+                WebBrowserAction::Open(url) => inner.open(cx, url.clone()),
+                WebBrowserAction::Close => inner.close(cx),
+                _ => {}
+            }
+            return;
+        }
         if inner.tabs.is_empty()
             && !matches!(
                 action,
@@ -913,7 +1106,7 @@ impl WebBrowserRef {
                         None,
                     );
                     if inner.tabs.is_empty() {
-                        cx.action(WebBrowserAction::Close);
+                        inner.dismiss(cx);
                     }
                     return;
                 }
@@ -976,17 +1169,25 @@ impl WebBrowserRef {
     }
 }
 
-fn tab_label(url: &Url) -> String {
-    let path = url.path().trim_end_matches('/');
-    let label = format!("{}{}", url.host_str().unwrap_or("Web"), path);
-    shorten_title(&label)
+fn external_label() -> &'static str {
+    match crate::i18n::language() {
+        crate::i18n::Language::Chinese => "Open in system browser",
+        crate::i18n::Language::English => "Open in browser",
+    }
+}
+
+fn host_label(url: &Url) -> String {
+    url[url::Position::BeforeHost..url::Position::AfterPort].to_owned()
 }
 
 fn shorten_title(title: &str) -> String {
-    if title.chars().count() > 32 {
-        format!("{}…", title.chars().take(31).collect::<String>())
+    let clean: String = title.chars().filter(|c| !c.is_control()
+        && !matches!(*c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .skip_while(|c| c.is_whitespace()).take(33).collect();
+    if clean.chars().count() > 32 {
+        format!("{}…", clean.chars().take(31).collect::<String>())
     } else {
-        title.into()
+        clean.trim_end().to_owned()
     }
 }
 
@@ -1005,6 +1206,222 @@ mod session_tests {
             let value = script_eval!(vm, { mod.widgets.WebBrowser {} });
             WidgetRef::script_from_value(vm, value).as_web_browser()
         })
+    }
+
+    fn native(cx: &mut Cx, reader: &WebBrowserRef, layer: NativeLayerId, kind: NativeLayerEventKind) {
+        let actions = cx.capture_actions(|cx| {
+            crate::shared::system_browser::handle_event(cx, &Event::NativeLayer(NativeLayerEvent { layer, kind }));
+        });
+        reader.borrow_mut().unwrap().handle_event(cx, &Event::Actions(actions), &mut Scope::empty());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "windows"))]
+    #[test]
+    fn workspace_chrome_tracks_native_navigation_without_recreating_the_layer() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let reader = browser(&mut cx);
+        reader.set_host(&mut cx, ReaderHost::Workspace);
+        let open = |cx: &mut Cx, url: &str| {
+            reader.action(cx, ModalRef::default(), &WebBrowserAction::Open(url.parse().unwrap()));
+        };
+        open(&mut cx, "https://example.org/first");
+        open(&mut cx, "https://example.org/first");
+        assert_eq!(reader.tab_count(), 1);
+        assert_eq!(reader.display_title(), "example.org");
+        let id = reader.browser_id().unwrap();
+        let layer = cx.system_browser(id).layer_id().unwrap();
+        {
+            let inner = reader.borrow().unwrap();
+            assert!(!inner.widget(&cx, ids!(tab_strip)).visible());
+            assert!(!inner.widget(&cx, ids!(web_close)).visible());
+            assert!(!inner.widget(&cx, ids!(web_back)).visible());
+            assert!(inner.widget(&cx, ids!(web_progress)).visible());
+            assert!(!inner.widget(&cx, ids!(web_status)).visible());
+        }
+        let url = "https://origin.example:8443/a?q=2#one";
+        native(&mut cx, &reader, layer, NativeLayerEventKind::Url(url.into()));
+        native(&mut cx, &reader, layer, NativeLayerEventKind::Title("Shop\u{202e}\n 2".into()));
+        native(&mut cx, &reader, layer, NativeLayerEventKind::Nav { can_back: true, can_forward: false });
+        native(&mut cx, &reader, layer, NativeLayerEventKind::Loading(false));
+        assert_eq!(reader.display_title(), "Shop 2");
+        {
+            let mut inner = reader.borrow_mut().unwrap();
+            assert_eq!(inner.label(&cx, ids!(web_address)).text(), "origin.example:8443");
+            assert!(inner.widget(&cx, ids!(web_back)).visible());
+            assert!(!inner.widget(&cx, ids!(web_forward)).visible());
+            inner.reload_or_stop(&mut cx);
+        }
+        assert_eq!(cx.system_browser(id).layer_id(), Some(layer));
+        open(&mut cx, "https://origin.example:8443/a?q=2#two");
+        open(&mut cx, "https://origin.example:8443/a?q=3#one");
+        open(&mut cx, "https://origin.example/a?q=2#one");
+        open(&mut cx, url);
+        assert_eq!(reader.browser_id(), Some(id));
+        assert_eq!(reader.tab_count(), 4);
+        assert!(reader.borrow().unwrap().widget(&cx, ids!(tab_strip)).visible());
+        assert_eq!(reader.display_title(), format!("{} (4)", crate::i18n::tr("Web pages")));
+        native(&mut cx, &reader, layer, NativeLayerEventKind::Url("file:///tmp/private".into()));
+        assert!(reader.borrow().unwrap().active().unwrap().export_url().is_none());
+        native(&mut cx, &reader, layer, NativeLayerEventKind::Closed);
+        assert!(reader.borrow().unwrap().widget(&cx, ids!(retry)).visible());
+        reader.borrow_mut().unwrap().retry(&mut cx);
+        assert_ne!(cx.system_browser(id).layer_id(), Some(layer));
+        assert_eq!(cx.system_browser(id).snapshot().unwrap().requested_url, url);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "windows"))]
+    #[test]
+    fn workspace_at_sidebar_width_has_one_toolbar_and_no_hidden_tab_gap() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let reader = browser(&mut cx);
+        reader.set_host(&mut cx, ReaderHost::Workspace);
+        reader.action(&mut cx, ModalRef::default(), &WebBrowserAction::Open(
+            "https://example.org".parse().unwrap(),
+        ));
+        let layer = cx.system_browser(reader.browser_id().unwrap()).layer_id().unwrap();
+        native(&mut cx, &reader, layer, NativeLayerEventKind::Url(
+            "https://a-long-domain-name-that-will-be-truncated.example.org:8443/".into(),
+        ));
+        let mut inner = reader.borrow_mut().unwrap();
+        for width in [420., 440.] {
+            let size = dvec2(width, 600.);
+            let pass = DrawPass::new(&mut cx);
+            pass.set_size(&mut cx, size);
+            let mut list = DrawList2d::new(&mut cx);
+            let overlay = cx.with_vm(|vm| Overlay::script_new(vm));
+            cx.redraw_all();
+            let event = std::mem::take(&mut cx.new_draw_event);
+            {
+                let mut draw = CxDraw::new(&mut cx, &event);
+                let mut cx2d = Cx2d::new(&mut draw);
+                cx2d.begin_pass(&pass, None);
+                list.begin_always(&mut cx2d);
+                overlay.begin(&mut cx2d);
+                cx2d.begin_root_turtle(size, Layout::flow_overlay());
+                inner.draw_walk_all(&mut cx2d, &mut Scope::empty(), Walk {
+                    width: Size::Fixed(width), height: Size::Fixed(size.y), ..Default::default()
+                });
+                cx2d.end_pass_sized_turtle();
+                overlay.end(&mut cx2d);
+                list.end(&mut cx2d);
+                cx2d.end_pass(&pass);
+            }
+            let surface = inner.widget(&cx, ids!(web_surface)).area().rect(&cx);
+            assert!((surface.pos.y - 41.).abs() < 0.5, "{surface:?}");
+            let address = inner.widget(&cx, ids!(address)).area().rect(&cx);
+            let globe = inner.widget(&cx, ids!(web_external)).area().rect(&cx);
+            assert!(address.size.x > 200. && address.size.y == 30., "{address:?}");
+            assert!(globe.pos.x >= address.pos.x + address.size.x && globe.pos.x + globe.size.x <= width,
+                "{address:?} {globe:?}");
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "windows"))]
+    #[test]
+    fn call_replaces_one_layer_and_never_records_or_dismisses_a_reader() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let reader = browser(&mut cx);
+        reader.set_host(&mut cx, ReaderHost::Workspace);
+        reader.action(&mut cx, ModalRef::default(), &WebBrowserAction::Open("https://example.org/".parse().unwrap()));
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("reader_tabs.json");
+        reader.session().save_to(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let call = cx.with_vm(|vm| {
+            let value = script_eval!(vm, { mod.widgets.WebBrowser {} });
+            WidgetRef::script_from_value(vm, value).as_web_browser()
+        });
+        call.set_host(&mut cx, ReaderHost::Call);
+        let open = |cx: &mut Cx, address: &str| {
+            call.action(cx, ModalRef::default(), &WebBrowserAction::Open(address.parse().unwrap()));
+        };
+        open(&mut cx, "https://call.example/#voice");
+        let old = call.browser_id().unwrap();
+        open(&mut cx, "https://call.example/#voice");
+        assert_eq!(call.browser_id(), Some(old));
+        open(&mut cx, "https://call.example/#video");
+        assert!(cx.system_browser(old).snapshot().is_none());
+        assert_eq!(call.tab_count(), 1);
+        assert!(call.session().tabs.is_empty());
+        assert!(call.borrow().unwrap().session_account.is_none());
+        for path in [ids!(toolbar), ids!(tab_strip), ids!(web_rule)] {
+            assert!(!call.borrow().unwrap().widget(&cx, path).visible());
+        }
+        call.borrow().unwrap().persist(|session| session.save_to(&path)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let actions = cx.capture_actions(|cx| call.close_local(cx));
+        call.borrow().unwrap().persist(|session| session.save_to(&path)).unwrap();
+        assert!(!actions.iter().any(|a| a.is::<WebBrowserAction>() || a.is::<ReaderDismiss>()));
+        assert_eq!(call.tab_count(), 0);
+        call.action(&mut cx, ModalRef::default(), &WebBrowserAction::Restore {
+            account: None, session: reader.session(),
+        });
+        assert_eq!(call.tab_count(), 0);
+        assert_eq!(reader.tab_count(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn desktop_escape_and_theme_reapply_preserve_the_host_and_scoped_close() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let reader = browser(&mut cx);
+        reader.set_host(&mut cx, ReaderHost::Window);
+        reader.action(&mut cx, ModalRef::default(), &WebBrowserAction::Open("https://example.org/".parse().unwrap()));
+        let mut inner = reader.borrow_mut().unwrap();
+        cx.with_vm(|vm| {
+            let value = script_eval!(vm, { mod.widgets.WebBrowser {} });
+            inner.script_apply(vm, &Apply::ScriptReapply, &mut Scope::empty(), value);
+        });
+        let actions = cx.capture_actions(|cx| {
+            let key = KeyEvent { key_code: KeyCode::Escape, ..Default::default() };
+            inner.handle_event(cx, &Event::KeyDown(key.clone()), &mut Scope::empty());
+            inner.handle_event(cx, &Event::KeyUp(key), &mut Scope::empty());
+        });
+        assert!(!actions.iter().any(|a| a.is::<WebBrowserAction>() || a.is::<ReaderDismiss>()));
+        assert_eq!(inner.host, ReaderHost::Window);
+        assert_eq!(inner.view.layout.padding.top, 0.);
+        assert_eq!(inner.view.layout.padding.bottom, 0.);
+        assert!(!inner.widget(&cx, ids!(web_close)).visible());
+        let id = inner.tabs[0].id;
+        let actions = cx.capture_actions(|cx| inner.close_tab(cx, id));
+        assert!(actions.iter().any(|a| a.downcast_ref::<ReaderDismiss>().is_some_and(|d| d.0 == inner.widget_uid())));
+        assert!(!actions.iter().any(|a| a.is::<WebBrowserAction>()));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "windows"))]
+    #[test]
+    fn restored_pages_start_only_on_visible_selection() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let reader = browser(&mut cx);
+        reader.set_host(&mut cx, ReaderHost::Workspace);
+        reader.set_host_visible(&mut cx, false);
+        let mut inner = reader.borrow_mut().unwrap();
+        inner.restore(&mut cx, &ReaderSession {
+            active: 11,
+            tabs: (0..20).map(|i| ReaderTab::Web { url: format!("https://example.org/{i}") }).collect(),
+        });
+        assert_eq!(inner.active_tab, Some(11));
+        inner.ensure_active(&mut cx);
+        assert!(inner.tabs.iter().all(|t| t.cold && !t.spawned));
+        inner.host_hidden = false;
+        inner.overlay_occluded = true;
+        inner.ensure_active(&mut cx);
+        assert!(inner.browser_id().is_none());
+        inner.overlay_occluded = false;
+        inner.ensure_active(&mut cx);
+        assert_eq!(inner.tabs.iter().filter(|t| t.spawned).count(), 1);
+        assert!(inner.tabs[11].spawned);
+        inner.select_tab(&mut cx, 3);
+        inner.ensure_active(&mut cx);
+        assert_eq!(inner.tabs.iter().filter(|t| t.spawned).count(), 2);
+    }
+
+    #[test]
+    fn rejects_untrusted_external_schemes_and_control_characters() {
+        for url in ["file:///x", "javascript:alert(1)", "https:///x", "https://", "http://x\n.y"] {
+            assert!(http_url(url).is_none(), "{url:?}");
+        }
+        assert_eq!(host_label(&http_url("https://u@host.test:443/x").unwrap()), "host.test");
     }
 
     #[test]
@@ -1138,7 +1555,7 @@ mod session_tests {
             location: None,
             status: Some("Loading".into()),
             preview: None,
-            save: None,
+            ..Default::default()
         });
         inner.open(&mut cx, "https://example.org".parse().unwrap());
         let result = RestoredMarkdown {
