@@ -21,6 +21,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "import_ui.rs"]
+mod import_ui;
 #[path = "hub_start.rs"]
 mod hub_start;
 #[path = "execution_ui.rs"]
@@ -391,6 +393,22 @@ script_mod! {
             primary := RinxPrimaryButton {width: Fill height: 50 margin: 0 grab_key_focus: false text: #(crate::i18n::tr("Publish")) i18n_text: "Publish" draw_bg +: {border_radius: 12.0}}
         }
     }
+    let ImportCard = RoundedView {
+        width: Fill height: Fit flow: Down padding: 14 spacing: 10 show_bg: true
+        draw_bg +: {color: RINX_SURFACE border_color: RINX_BORDER border_size: 1 border_radius: RINX_RADIUS_MD}
+    }
+    let ImportHeading = RinxLabel {width: Fill flow: Flow.Right{wrap: true}
+        draw_text.text_style: theme.font_bold{font_size: (13 * mod.widgets.RINX_TEXT_SCALE)}}
+    let ImportHint = RinxHint {width: Fill flow: Flow.Right{wrap: true}}
+    let ImportInput = RinxInput {width: Fill height: mod.widgets.RINX_CONTROL_HEIGHT}
+    let ImportSegments = RoundedView {
+        width: Fill height: Fit flow: Right spacing: 3 padding: 3 show_bg: true
+        draw_bg +: {color: RINX_SURFACE border_color: RINX_BORDER border_size: 1 border_radius: RINX_RADIUS_MD}
+    }
+    let ImportSegment = RinxButton {width: Fill padding: 2 margin: 0
+        draw_bg +: {border_size: 0}
+        draw_text +: {text_style: theme.font_bold{font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}
+    }
     mod.widgets.MiniAppsPanel = #(MiniAppsPanel::register_widget(vm)) {
         modal_host: false
         width: Fill height: Fill flow: Overlay padding: 0
@@ -503,33 +521,125 @@ script_mod! {
             browse_hub := RinxButton {width: Fill text: "App Hub"}
             import_app := RinxButton {width: Fill text: #(crate::i18n::tr("Import an app")) i18n_text: "Import an app"}
         }
-        import_form := ScrollYView {visible: false width: Fill height: Fill flow: Down spacing: 8
-            bundle_path := View {width: Fill height: Fit
-                path := TextInput {width: Fill empty_text: "OctoSense bundle folder"}
+        import_form := View {visible: false width: Fill height: Fill flow: Down spacing: 12
+            import_title := RinxPageTitle {width: Fill}
+            import_tabs := ImportSegments {
+                local_tab := ImportSegment {text: #(crate::i18n::tr("Local import")) i18n_text: "Local import"}
+                ai_tab := ImportSegment {text: #(crate::i18n::tr("AI service")) i18n_text: "AI service"}
             }
-            room_access := View {width: Fill height: Fit flow: Down spacing: 6
-                room_picker := DropDown {width: Fill labels: ["No room access"] popup_menu +: {width: 280}}
-                room := TextInput {width: Fill empty_text: #(crate::i18n::tr("Room ID to allow (leave empty for no room access)")) i18n_empty_text: "Room ID to allow (leave empty for no room access)"}
-                room_hint := RinxHint {width: Fill flow: Flow.Right{wrap: true} text: #(crate::i18n::tr("Choose a joined room or space, or enter a Matrix room ID. Leaving this blank denies all Matrix room and space access.")) i18n_text: "Choose a joined room or space, or enter a Matrix room ID. Leaving this blank denies all Matrix room and space access."}
-            }
-            assistant_status := Label {width: Fill draw_text.color: mod.widgets.RINX_MUTED text: ""}
-            core := View {width: Fill height: Fit flow: Down spacing: 6
-                local_family := TextInput {width: Fill empty_text: "Assistant on this device: provider (e.g. deepseek)"}
-                local_model := TextInput {width: Fill empty_text: "Model"}
-                local_base_url := TextInput {width: Fill empty_text: "Base URL (optional)"}
-                local_key := TextInput {width: Fill is_password: true empty_text: "API key (kept in Rinx's own runtime)"}
-                local_buttons := View {width: Fill height: Fit spacing: 8
-                    use_local := RinxButton {text: "Use this device"}
-                    turn_off := RinxButton {text: "Turn assistant off"}
+            import_scroll := ScrollYView {width: Fill height: Fill flow: Down spacing: 12 padding: Inset{right: 4 bottom: 12}
+                local_page := View {width: Fill height: Fit flow: Down spacing: 12
+                    bundle_path := ImportCard {
+                        ImportHeading {text: #(crate::i18n::tr("1. Choose mini-app folder")) i18n_text: "1. Choose mini-app folder"}
+                        ImportHint {text: #(crate::i18n::tr("Select a local folder containing manifest.json and main.splash (or page.card).")) i18n_text: "Select a local folder containing manifest.json and main.splash (or page.card)."}
+                        View {width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+                            path := ImportInput {empty_text: #(crate::i18n::tr("Local mini-app folder path")) i18n_empty_text: "Local mini-app folder path"}
+                            browse_folder := RinxButton {text: #(crate::i18n::tr("Choose folder…")) i18n_text: "Choose folder…"}
+                        }
+                        buttons := View {width: Fill height: Fit
+                            review := RinxButton {width: Fill text: #(crate::i18n::tr("Inspect folder")) i18n_text: "Inspect folder"}
+                        }
+                        import_placeholder := ImportHint {text: #(crate::i18n::tr("Choose a folder to see the app, its permissions and how to run it.")) i18n_text: "Choose a folder to see the app, its permissions and how to run it."}
+                        import_feedback := ImportHint {visible: false draw_text +: {color: RINX_INK}}
+                    }
+                    permissions_card := ImportCard {visible: false
+                        ImportHeading {text: #(crate::i18n::tr("2. Review permissions & run")) i18n_text: "2. Review permissions & run"}
+                        View {width: Fill height: Fit flow: Right spacing: 10 align: Align{y: 0.5}
+                            RoundedView {width: 44 height: 44 align: Align{x: 0.5 y: 0.5}
+                                draw_bg +: {color: RINX_SELECTED border_radius: RINX_RADIUS_MD}
+                                Icon {icon_walk: Walk{width: 24 height: 24} draw_icon +: {svg: ICON_SQUARES color: RINX_ACCENT}}
+                            }
+                            View {width: Fill height: Fit flow: Down spacing: 3
+                                import_name := ImportHeading {}
+                                import_id := ImportHint {}
+                            }
+                        }
+                        SheetLine {margin: 0}
+                        ImportHeading {text: #(crate::i18n::tr("Requested permissions")) i18n_text: "Requested permissions"}
+                        import_permissions := RinxLabel {width: Fill flow: Flow.Right{wrap: true}}
+                        no_room_needed := ImportHint {text: #(crate::i18n::tr("This app does not need access to any chat rooms.")) i18n_text: "This app does not need access to any chat rooms."}
+                        room_access := View {visible: false width: Fill height: Fit flow: Down spacing: 8
+                            ImportHeading {text: #(crate::i18n::tr("Room or space access")) i18n_text: "Room or space access"}
+                            room_picker := DropDown {width: Fill labels: ["No room access"] popup_menu +: {width: 280}}
+                            room_hint := ImportHint {}
+                            manual_room_toggle := RinxButton {width: Fill text: #(crate::i18n::tr("Enter a room ID manually")) i18n_text: "Enter a room ID manually"}
+                            manual_room := View {visible: false width: Fill height: Fit
+                                room := ImportInput {empty_text: #(crate::i18n::tr("Room ID (e.g. !room:example.org)")) i18n_empty_text: "Room ID (e.g. !room:example.org)"}
+                            }
+                        }
+                        ai_invite := View {visible: false width: Fill height: Fit flow: Down spacing: 8
+                            ImportHint {text: #(crate::i18n::tr("This app uses Octos. AI features are unavailable while the service is off.")) i18n_text: "This app uses Octos. AI features are unavailable while the service is off."}
+                            setup_ai := RinxButton {width: Fill text: #(crate::i18n::tr("Set up AI service")) i18n_text: "Set up AI service"}
+                        }
+                        ImportHint {text: #(crate::i18n::tr("Only run apps you trust. These permissions apply until you close the app.")) i18n_text: "Only run apps you trust. These permissions apply until you close the app."}
+                        run_feedback := ImportHint {visible: false draw_text +: {color: RINX_INK}}
+                        View {width: Fill height: Fit flow: Right spacing: 8
+                            reread := RinxButton {text: #(crate::i18n::tr("Read again")) i18n_text: "Read again"}
+                            run := RinxPrimaryButton {width: Fill text: #(crate::i18n::tr("Import & run")) i18n_text: "Import & run"}
+                        }
+                    }
+                    saved_card := ImportCard {visible: false
+                        ImportHeading {text: #(crate::i18n::tr("Imported local apps")) i18n_text: "Imported local apps"}
+                        saved_apps := FlatList {
+                            width: Fill height: Fit flow: Down spacing: 12
+                            scroll_bars: ScrollBars {show_scroll_x: false show_scroll_y: false}
+                            Entry := View {width: Fill height: Fit flow: Down spacing: 6
+                                SheetLine {margin: 0}
+                                saved_name := ImportHeading {}
+                                saved_meta := ImportHint {}
+                                saved_path := ImportHint {}
+                                View {width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 6
+                                    saved_open := RinxPrimaryButton {text: #(crate::i18n::tr("Open")) i18n_text: "Open"}
+                                    saved_configure := RinxButton {text: #(crate::i18n::tr("Reconfigure")) i18n_text: "Reconfigure"}
+                                    saved_remove := RinxButton {text: #(crate::i18n::tr("Remove")) i18n_text: "Remove"}
+                                }
+                            }
+                        }
+                    }
                 }
-                endpoint := TextInput {width: Fill empty_text: "Octos server URL"}
-                profile := TextInput {width: Fill empty_text: "Octos profile"}
-                token := TextInput {width: Fill is_password: true empty_text: "Octos access token"}
-                connect := RinxButton {text: "Connect Octos"}
-            }
-            buttons := View {width: Fill height: Fit spacing: 8
-                review := RinxButton {text: "Review bundle"}
-                run := RinxButton {text: #(crate::i18n::tr("Run")) i18n_text: "Run"}
+                core := View {visible: false width: Fill height: Fit flow: Down spacing: 12
+                    ImportCard {
+                        ImportHeading {text: #(crate::i18n::tr("Mini-app AI service (Octos)")) i18n_text: "Mini-app AI service (Octos)"}
+                        ImportHint {text: #(crate::i18n::tr("Provides AI chat and reasoning for apps that declare octos.* capabilities. Other mini apps and the built-in Agent workspace need no setup here.")) i18n_text: "Provides AI chat and reasoning for apps that declare octos.* capabilities. Other mini apps and the built-in Agent workspace need no setup here."}
+                        assistant_status := RinxLabel {width: Fill flow: Flow.Right{wrap: true}}
+                    }
+                    ImportCard {
+                        ImportHeading {text: #(crate::i18n::tr("Service mode")) i18n_text: "Service mode"}
+                        ImportSegments {
+                            mode_off := ImportSegment {text: #(crate::i18n::tr("Off")) i18n_text: "Off"}
+                            mode_local := ImportSegment {text: #(crate::i18n::tr("Local model")) i18n_text: "Local model"}
+                            mode_remote := ImportSegment {text: #(crate::i18n::tr("Octos server")) i18n_text: "Octos server"}
+                        }
+                        ai_unavailable := ImportHint {visible: false}
+                        local_fields := View {width: Fill height: Fit flow: Down spacing: 8
+                            ImportHint {text: #(crate::i18n::tr("Use your saved provider or enter a provider and model below.")) i18n_text: "Use your saved provider or enter a provider and model below."}
+                            RinxLabel {text: #(crate::i18n::tr("Model provider")) i18n_text: "Model provider"}
+                            local_family := ImportInput {empty_text: #(crate::i18n::tr("e.g. deepseek")) i18n_empty_text: "e.g. deepseek"}
+                            RinxLabel {text: #(crate::i18n::tr("Model")) i18n_text: "Model"}
+                            local_model := ImportInput {empty_text: #(crate::i18n::tr("Model name")) i18n_empty_text: "Model name"}
+                            RinxLabel {text: #(crate::i18n::tr("Base URL (optional)")) i18n_text: "Base URL (optional)"}
+                            local_base_url := ImportInput {empty_text: #(crate::i18n::tr("Use provider default")) i18n_empty_text: "Use provider default"}
+                            RinxLabel {text: #(crate::i18n::tr("API key")) i18n_text: "API key"}
+                            local_key := ImportInput {is_password: true empty_text: #(crate::i18n::tr("Provider API key")) i18n_empty_text: "Provider API key"}
+                        }
+                        local_buttons := View {width: Fill height: Fit flow: Down spacing: 8
+                            use_local := RinxPrimaryButton {width: Fill text: #(crate::i18n::tr("Use this device")) i18n_text: "Use this device"}
+                            off_hint := ImportHint {text: #(crate::i18n::tr("Turning this off disables Octos features for all mini apps.")) i18n_text: "Turning this off disables Octos features for all mini apps."}
+                            turn_off := RinxButton {width: Fill text: #(crate::i18n::tr("Turn off AI service")) i18n_text: "Turn off AI service"}
+                        }
+                        remote_fields := View {width: Fill height: Fit flow: Down spacing: 8
+                            RinxLabel {text: #(crate::i18n::tr("Octos server URL")) i18n_text: "Octos server URL"}
+                            endpoint := ImportInput {empty_text: #(crate::i18n::tr("wss://example.org")) i18n_empty_text: "wss://example.org"}
+                            RinxLabel {text: #(crate::i18n::tr("Server profile")) i18n_text: "Server profile"}
+                            profile := ImportInput {empty_text: #(crate::i18n::tr("Profile name")) i18n_empty_text: "Profile name"}
+                            RinxLabel {text: #(crate::i18n::tr("Access token")) i18n_text: "Access token"}
+                            token := ImportInput {is_password: true empty_text: #(crate::i18n::tr("Enter server access token")) i18n_empty_text: "Enter server access token"}
+                            ImportHint {text: #(crate::i18n::tr("The token is kept in memory. Enter it again after restarting.")) i18n_text: "The token is kept in memory. Enter it again after restarting."}
+                            connect := RinxPrimaryButton {width: Fill text: #(crate::i18n::tr("Connect to Octos")) i18n_text: "Connect to Octos"}
+                        }
+                        ai_feedback := ImportHint {visible: false draw_text +: {color: RINX_INK}}
+                    }
+                }
             }
         }
         about_view := ScrollYView {
@@ -1019,6 +1129,8 @@ pub struct MiniAppsPanel {
     #[rust]
     import_focus: crate::home::mobile::FormFocus,
     #[rust]
+    import_ui: import_ui::ImportState,
+    #[rust]
     open: bool,
     #[rust]
     showing_catalog: bool,
@@ -1329,6 +1441,7 @@ impl ScriptHook for MiniAppsPanel {
             && self.package.as_ref().is_some_and(|p| !p.script);
         self.theme_revision = revision;
         self.header_cache = None;
+        self.import_ui.invalidate_style();
         if self.open {
             let cx = vm.cx_mut();
             let show_header = self.shows_header();
@@ -1351,7 +1464,7 @@ impl ScriptHook for MiniAppsPanel {
                 return;
             }
             let app = !self.showing_hub && !self.showing_catalog;
-            self.view.view(cx, ids!(app_content)).set_visible(cx, app && self.project_room_reply.is_none());
+            self.sync_canvas(cx);
             self.view.view(cx, ids!(project_room_picker)).set_visible(cx, self.project_room_reply.is_some());
             if self.project_room_reply.is_some() {
                 let dropdown = self.view.drop_down(cx, ids!(project_room_picker.rooms));
@@ -1362,7 +1475,7 @@ impl ScriptHook for MiniAppsPanel {
                 dropdown.set_selected_item(cx, selected);
                 self.present_selected_room(cx, selected);
             }
-            self.view.view(cx, ids!(import_form)).set_visible(cx, app && self.lease.is_none());
+            self.view.view(cx, ids!(import_form)).set_visible(cx, app && self.lease.is_none() && !self.startup_failed && !self.has_native_prompt());
             if !self.is_builtin_panel() { self.sync_import_room_picker(cx); }
             self.notice(cx, &self.notice_text.clone());
             self.present_review_controls(cx);
@@ -1374,7 +1487,6 @@ impl ScriptHook for MiniAppsPanel {
             self.present_grant_confirmation(cx);
             self.present_adoption_confirmation(cx);
             self.present_reauthentication(cx);
-            self.show_assistant_status(cx);
         }
     }
 }
@@ -1442,12 +1554,7 @@ impl MiniAppsPanel {
         if !self.more_open {
             return;
         }
-        let on_import = !self.showing_catalog
-            && !self.showing_hub
-            && self.package.is_none()
-            && self.opening.is_none()
-            && self.hub_start.is_none()
-            && !self.direct_agent;
+        let on_import = self.view.widget(cx, ids!(import_form)).visible();
         let title = self.current_header_title(cx);
         let subtitle = if let Some(package) = &self.package {
             format!("v{}", package.manifest.version)
@@ -1471,7 +1578,9 @@ impl MiniAppsPanel {
         self.view.widget(cx, ids!(more_icon_default)).set_visible(cx, !is_agent && !is_pulse && !is_hub);
         self.view.label(cx, ids!(more_app_name)).set_text(cx, &title);
         self.view.label(cx, ids!(more_app_subtitle)).set_text(cx, &subtitle);
-        let reload_label = if self.package.is_some() || self.opening.is_some() {
+        let reload_label = if on_import {
+            crate::i18n::tr("Refresh list")
+        } else if self.package.is_some() || self.opening.is_some() {
             crate::i18n::tr("Reload mini app")
         } else {
             crate::i18n::tr("Refresh list")
@@ -1543,6 +1652,11 @@ impl MiniAppsPanel {
         } else if self.showing_catalog {
             self.sync_imported_apps(true);
             self.view.redraw(cx);
+        } else if self.view.widget(cx, ids!(import_form)).visible() {
+            // Refreshing an import preview must never grant permissions or launch it.
+            self.sync_imported_apps(true);
+            self.refresh_import_rooms(cx);
+            self.present_import(cx);
         } else if self.is_builtin_panel() {
             self.stop(cx);
             self.restart_builtin_panel(cx);
@@ -1632,7 +1746,7 @@ impl MiniAppsPanel {
                 self.show_hub_loading(cx);
                 self.advance_hub_start(cx);
             } else {
-                self.view.view(cx, ids!(app_content)).set_visible(cx, self.lease.is_some());
+                self.sync_canvas(cx);
                 self.notify_script_visibility(cx, self.script_visible);
                 self.notice(cx, &self.notice_text.clone());
                 self.reply_redraw = cx.new_next_frame();
@@ -1678,12 +1792,15 @@ impl MiniAppsPanel {
         self.view.view(cx, ids!(header)).set_visible(cx, show_header);
         self.showing_catalog = false;
         self.view.view(cx, ids!(catalog)).set_visible(cx, false);
-        self.view.view(cx, ids!(import_form)).set_visible(cx, true);
-        self.view.view(cx, ids!(app_content)).set_visible(cx, true);
+        self.sync_canvas(cx);
+        self.view.view(cx, ids!(import_form)).set_visible(cx, self.lease.is_none());
+        if self.lease.is_some() { return; }
+        self.sync_imported_apps(true);
+        self.reset_import(cx);
+        self.notice(cx, "");
         let imported = self.package.as_ref().and_then(Package::builtin_id).is_none();
         self.view.view(cx, ids!(bundle_path)).set_visible(cx, imported);
         self.refresh_import_rooms(cx);
-        self.show_assistant_status(cx);
         self.present_review_controls(cx);
     }
     fn set_import_rooms(&mut self, cx: &mut Cx, rooms: Vec<(String, String)>) {
@@ -1704,6 +1821,7 @@ impl MiniAppsPanel {
         } else if let Some(index) = self.import_rooms.iter().position(|(_, id)| id == current) {
             index + 1
         } else {
+            self.import_ui.manual = true;
             labels.push(format!("{}: {current}", crate::i18n::tr("Custom room ID")));
             labels.len() - 1
         };
@@ -1719,6 +1837,7 @@ impl MiniAppsPanel {
             self.view.text_input(cx, ids!(import_form.room)).set_text(cx, &room_id);
             self.sync_import_room_picker(cx);
         }
+        self.refresh_review_room(cx);
     }
     fn sync_imported_apps(&mut self, force: bool) {
         let owner = crate::sliding_sync::current_user_id().map(|u| u.to_string());
@@ -1768,10 +1887,7 @@ impl MiniAppsPanel {
             .text_input(cx, ids!(import_form.room))
             .set_text(cx, entry.room.as_deref().unwrap_or(""));
         self.sync_import_room_picker(cx);
-        self.notice(
-            cx,
-            crate::i18n::tr("Review the bundle to update its permissions or room access."),
-        );
+        self.inspect_folder(cx);
         Ok(())
     }
     fn remove_imported(&mut self, cx: &mut Cx, id: &str) -> Result<(), String> {
@@ -1912,7 +2028,9 @@ impl MiniAppsPanel {
         self.approvals.clear();
         self.view.view(cx, ids!(approval)).set_visible(cx, false);
         if self.parked.is_none() { super::sandbox::release_isolate(&self.view.splash(cx, ids!(card)), cx); }
-        self.view.view(cx, ids!(import_form)).set_visible(cx, true);
+        self.clear_import_secrets(cx);
+        self.sync_canvas(cx);
+        self.view.view(cx, ids!(import_form)).set_visible(cx, !self.showing_hub && !self.showing_catalog);
         self.publish_to_assistant();
     }
     /// What the assistant's `status` and `open_mini_app` see of this screen.
@@ -2076,7 +2194,7 @@ impl MiniAppsPanel {
         }
         self.present_provider_confirmation(cx);
         self.show_approval(cx);
-        self.view.view(cx, ids!(app_content)).set_visible(cx, true);
+        self.sync_canvas(cx);
         self.view.redraw(cx);
         true
     }
@@ -2189,7 +2307,7 @@ impl MiniAppsPanel {
         if let Some(h) = &host { h.invalidate_write(service); }
         self.present_provider_confirmation(cx);
         self.show_approval(cx);
-        self.view.view(cx, ids!(app_content)).set_visible(cx, true);
+        self.sync_canvas(cx);
         let failure = if pending.consent.expired() { Some("provider_confirmation_expired") }
             else if !approved { Some(pending.consent.cancelled()) }
             else if self.pending.len() >= 16 { Some("management_capacity") }
@@ -2229,18 +2347,9 @@ impl MiniAppsPanel {
             // The page shows the reason itself.
             self.view.widget(cx, ids!(notice)).set_visible(cx, false);
         }
-        // TextInput has no visibility property. Hide its containing View so
-        // unrelated room grants cannot appear in Palpo's host consent screen.
-        self.view.view(cx, ids!(import_form.room_access)).set_visible(cx, !palpo);
-        self.view.label(cx, ids!(import_form.assistant_status)).set_visible(cx, !palpo);
-        self.view.view(cx, ids!(import_form.core)).set_visible(cx, !palpo && !crate::octos_service::is_hosted());
-        self.view.button(cx, ids!(import_form.buttons.review)).set_visible(cx, !palpo);
-    }
-    fn show_assistant_status(&mut self, cx: &mut Cx) {
-        let status = crate::octos_service::status();
-        self.view
-            .label(cx, ids!(import_form.assistant_status))
-            .set_text(cx, &status);
+        if !reviewing && self.view.widget(cx, ids!(import_form)).visible() {
+            self.present_import(cx);
+        }
     }
     /// An explicit remote server (standalone only; hosted Rinx uses
     /// OctoSense's AI settings and offers no endpoint or key form).
@@ -2256,7 +2365,6 @@ impl MiniAppsPanel {
             let token = self.view.text_input(cx, ids!(import_form.core.token)).text();
             crate::octos_service::use_remote(&endpoint, &profile, &token)?;
             self.view.text_input(cx, ids!(import_form.core.token)).set_text(cx, "");
-            self.show_assistant_status(cx);
             Ok(())
         }
         #[cfg(not(feature = "octos-remote"))]
@@ -2280,7 +2388,6 @@ impl MiniAppsPanel {
                 crate::octos_service::configure_local_provider(&family, &model, &base, &key)?;
             }
             self.view.text_input(cx, ids!(import_form.core.local_key)).set_text(cx, "");
-            self.show_assistant_status(cx);
             Ok(())
         }
         #[cfg(not(feature = "octos-local"))]
@@ -2289,17 +2396,30 @@ impl MiniAppsPanel {
     fn review(&mut self, cx: &mut Cx) -> Result<(), String> {
         let builtin = self.package.as_ref().and_then(Package::builtin_id);
         self.stop(cx);
-        if builtin.is_none() { self.package = None; }
+        if builtin.is_none() {
+            self.package = None;
+            self.review_notice.clear();
+            self.reviewed_room.clear();
+            self.publish_to_assistant();
+        }
         let snapshots = crate::app_data_dir().to_owned().join("miniapps/imports");
         let package = if let Some(id) = builtin {
             Package::load_builtin(id, &snapshots)?
         } else {
             let path = self.view.text_input(cx, ids!(path)).text();
-            Package::load_in(&PathBuf::from(path.trim()), &snapshots)?
+            Package::load_in(import_ui::folder(&path)?, &snapshots)?
         };
         self.review_package(cx, package)
     }
     fn review_package(&mut self, cx: &mut Cx, package: Package) -> Result<(), String> {
+        self.package = Some(package);
+        self.notice(cx, "");
+        self.sync_review(cx)?;
+        self.present_review_controls(cx);
+        Ok(())
+    }
+    fn sync_review(&mut self, cx: &mut Cx) -> Result<(), String> {
+        let package = self.package.as_ref().ok_or("Review a bundle first")?;
         let room = self.view.text_input(cx, ids!(import_form.room)).text();
         let room = room.trim();
         if !room.is_empty() {
@@ -2343,15 +2463,17 @@ impl MiniAppsPanel {
             // Nothing to review: built-in apps start immediately.
             self.review_notice.clear();
         }
-        let notice = self.review_notice.clone();
-        self.notice(cx, &notice);
         self.reviewed_room = room.to_string();
-        self.package = Some(package);
-        self.present_review_controls(cx);
         self.publish_to_assistant();
         Ok(())
     }
     fn run(&mut self, cx: &mut Cx) -> Result<(), String> {
+        if self.lease.is_none() && self.view.widget(cx, ids!(import_form)).visible()
+            && self.package.as_ref().is_some_and(|p| !p.is_verified() && p.builtin_id().is_none())
+            && self.view.text_input(cx, ids!(import_form.room)).text().trim() != self.reviewed_room
+        {
+            self.sync_review(cx)?;
+        }
         let owner_approvals = self.owner_approvals.take();
         let saved_import_id = self.launching_saved_import.take();
         self.sweep_parked(cx, Instant::now());
@@ -2523,7 +2645,7 @@ impl MiniAppsPanel {
         self.view.mini_app_library(cx, ids!(library)).deactivate(cx);
         self.view.widget(cx, ids!(library)).set_visible(cx, false);
         self.view.view(cx, ids!(header)).set_visible(cx, show_header);
-        self.view.view(cx, ids!(app_content)).set_visible(cx, true);
+        self.sync_canvas(cx);
         self.view.view(cx, ids!(import_form)).set_visible(cx, false);
         self.view.view(cx, ids!(hagency_review)).set_visible(cx, false);
         self.view.view(cx, ids!(catalog)).set_visible(cx, false);
@@ -2631,7 +2753,7 @@ impl MiniAppsPanel {
         self.project_rooms.clear();
         self.close_sheet_dropdowns(cx);
         self.view.view(cx, ids!(project_room_picker)).set_visible(cx, false);
-        self.view.view(cx, ids!(app_content)).set_visible(cx, true);
+        self.sync_canvas(cx);
         splash_host_respond(cx, heap, id, Ok(&value.to_string()));
         self.view.redraw(cx);
     }
@@ -3309,6 +3431,7 @@ impl Widget for MiniAppsPanel {
             let rect = self.view.widget(cx, ids!(app_content)).area().clipped_rect(cx);
             self.track_interaction(cx, event, rect);
         }
+        if matches!(event, Event::Signal) { self.pump_import(cx); }
         self.advance_opening(cx, event);
         // Desktop focus is routed by the exact mini-app window host. On mobile
         // the retained panel follows the application's foreground lifecycle.
@@ -3424,7 +3547,6 @@ impl Widget for MiniAppsPanel {
                     }
                     self.return_to_hub = from_hub;
                     self.show_import(cx);
-                    self.notice(cx, "Import an OctoSense bundle to review its services.");
                 }
                 return;
             }
@@ -3569,7 +3691,7 @@ impl Widget for MiniAppsPanel {
             }
             if self.view.button(cx, ids!(import_app)).clicked(actions) {
                 self.show_import(cx);
-                self.notice(cx, "Import an OctoSense bundle to review its services.");
+                return;
             }
             let list = self.view.portal_list(cx, ids!(catalog_list));
             for (index, item) in list.items_with_actions(actions) {
@@ -3587,16 +3709,16 @@ impl Widget for MiniAppsPanel {
                         if item.button(cx, ids!(actions.launch)).clicked(actions) {
                             if let Err(e) = self.open_imported(cx, &id) && !self.startup_failed {
                                 self.show_catalog(cx);
-                                self.notice(cx, &e);
+                                self.notice(cx, import_ui::friendly_error(&e));
                             }
                             return;
                         }
                         if item.button(cx, ids!(actions.configure)).clicked(actions) {
-                            if let Err(e) = self.configure_imported(cx, &id) { self.notice(cx, &e); }
+                            if let Err(e) = self.configure_imported(cx, &id) { self.notice(cx, import_ui::friendly_error(&e)); }
                             return;
                         }
                         if item.button(cx, ids!(actions.remove)).clicked(actions) {
-                            if let Err(e) = self.remove_imported(cx, &id) { self.notice(cx, &e); }
+                            if let Err(e) = self.remove_imported(cx, &id) { self.notice(cx, import_ui::friendly_error(&e)); }
                             return;
                         }
                     }
@@ -3632,37 +3754,17 @@ impl Widget for MiniAppsPanel {
                     self.show_approval(cx);
                 }
             }
-            if !self.showing_catalog && !self.showing_hub && self.lease.is_none() {
-                if let Some(index) = self.view.drop_down(cx, ids!(import_form.room_picker)).selected(actions) {
-                    self.select_import_room(cx, index);
-                }
-                if self.view.text_input(cx, ids!(import_form.room)).changed(actions).is_some() {
-                    self.sync_import_room_picker(cx);
-                }
+            if self.view.widget(cx, ids!(import_form)).visible() && self.lease.is_none()
+                && self.hub_start.is_none() && self.opening.is_none() && !self.startup_failed {
+                self.import_actions(cx, actions);
             }
-            let result = if self
-                .view
-                .button(cx, ids!(import_form.core.connect))
-                .clicked(actions)
-            {
-                self.connect(cx)
-            } else if self.view.button(cx, ids!(import_form.core.local_buttons.use_local)).clicked(actions) {
-                self.use_local(cx)
-            } else if self.view.button(cx, ids!(import_form.core.local_buttons.turn_off)).clicked(actions) {
-                let result = crate::octos_service::turn_off();
-                self.show_assistant_status(cx);
-                result
-            } else if self.view.button(cx, ids!(review)).clicked(actions) {
-                self.review(cx)
-            } else if self.view.button(cx, ids!(hagency_run)).clicked(actions) {
+            let result = if self.view.button(cx, ids!(hagency_run)).clicked(actions) {
                 if self.is_builtin_panel() || self.direct_agent {
                     self.restart_builtin_panel(cx);
                     Ok(())
                 } else {
                     self.run(cx)
                 }
-            } else if self.view.button(cx, ids!(run)).clicked(actions) {
-                self.run(cx)
             } else {
                 Ok(())
             };
@@ -3736,8 +3838,13 @@ impl Widget for MiniAppsPanel {
         } else {
             walk
         };
+        if self.view.widget(cx, ids!(import_form)).visible() {
+            self.style_import(cx);
+        }
         while let Some(item) = self.view.draw_walk(cx, scope, walk).step() {
-            if let Some(mut list) = item.borrow_mut::<PortalList>() {
+            if let Some(mut list) = item.borrow_mut::<FlatList>() {
+                self.draw_saved_apps(cx, &mut list);
+            } else if let Some(mut list) = item.borrow_mut::<PortalList>() {
                 let apps = crate::system_apps::apps();
                 let desktop = crate::home::home_screen::effective_is_desktop(cx);
                 self.sync_imported_apps(false);
@@ -3819,7 +3926,7 @@ impl Widget for MiniAppsPanel {
             }
             return DrawStep::done();
         }
-        let form = self.view.view(cx, ids!(import_form));
+        let form = self.view.view(cx, ids!(import_scroll));
         self.import_focus.reveal(cx, form, &[
             id!(path), id!(room), id!(local_family), id!(local_model),
             id!(local_base_url), id!(local_key), id!(endpoint), id!(profile), id!(token),
@@ -4035,10 +4142,6 @@ impl MiniAppsPanelRef {
                         inner.restart_builtin_panel(cx);
                     } else {
                         inner.show_import(cx);
-                        let notice = inner.review_notice.clone();
-                        inner.notice(cx, &notice);
-                        inner.show_assistant_status(cx);
-                        inner.present_review_controls(cx);
                     }
                     modal.open(cx);
                 }
@@ -4253,6 +4356,9 @@ mod tests {
         });
         panel.open = true;
         panel.show_import(&mut cx);
+        assert!(panel.view.widget(&cx, ids!(import_form)).visible());
+        assert!(!panel.view.widget(&cx, ids!(app_content)).visible());
+        assert!(!panel.view.widget(&cx, ids!(permissions_card)).visible());
         panel.set_import_rooms(
             &mut cx,
             vec![
@@ -4270,6 +4376,13 @@ mod tests {
         assert!(panel.review_notice.contains("Allowed room: None\n"));
         assert!(!panel.review_notice.contains("all Matrix room and space access will be denied"));
 
+        assert!(panel.view.widget(&cx, ids!(permissions_card)).visible());
+        assert!(panel.view.widget(&cx, ids!(no_room_needed)).visible());
+        assert!(!panel.view.widget(&cx, ids!(room_access)).visible());
+        assert!(!panel.view.widget(&cx, ids!(notice)).visible());
+        assert!(panel.view.label(&cx, ids!(import_permissions)).text().contains("matrix.profile"));
+        assert!(panel.view.label(&cx, ids!(import_name)).text().contains("v1.0.0"));
+
         // Bundle declaring Matrix room/space capabilities warns clearly when room is empty.
         let mut room_bundle = Package::load_in(&path, &snapshots).expect("example bundle");
         room_bundle.manifest.capabilities.push("matrix.rooms_list".into());
@@ -4279,7 +4392,11 @@ mod tests {
         assert!(panel.review_notice.contains("Allowed room: None (all Matrix room and space access will be denied)"));
         assert!(panel.review_notice.contains("Warning: This bundle requests Matrix room/space services"));
 
-        // Selecting a joined room from the dropdown populates `import_form.room` and clears the warning on review.
+        assert!(panel.view.widget(&cx, ids!(room_access)).visible());
+        assert!(!panel.view.widget(&cx, ids!(manual_room)).visible());
+        assert!(!panel.view.widget(&cx, ids!(no_room_needed)).visible());
+
+        // A picker change updates the reviewed grant without reading the folder again.
         let picker = panel.view.drop_down(&cx, ids!(import_form.room_picker));
         let select_room = cx.capture_actions(|cx| {
             cx.widget_action(picker.widget_uid(), DropDownAction::Select(1));
@@ -4287,6 +4404,9 @@ mod tests {
         panel.handle_event(&mut cx, &Event::Actions(select_room), &mut Scope::empty());
         assert_eq!(panel.view.text_input(&cx, ids!(import_form.room)).text(), "!obs:example.org");
         assert_eq!(picker.selected_item(), 1);
+        assert_eq!(panel.reviewed_room, "!obs:example.org");
+        assert!(panel.review_notice.contains("Allowed room: !obs:example.org"));
+        assert!(!panel.review_notice.contains("Warning:"));
 
         let mut room_bundle = Package::load_in(&path, &snapshots).expect("example bundle");
         room_bundle.manifest.capabilities.push("matrix.rooms_list".into());
@@ -4298,6 +4418,9 @@ mod tests {
         // Reapplying theme preserves the room picker labels and selection.
         cx.with_vm(|vm| panel.script_apply(vm, &Apply::Rebake, &mut Scope::empty(), value));
         assert_eq!(picker.selected_item(), 1);
+        assert!(panel.view.widget(&cx, ids!(import_form)).visible());
+        assert!(!panel.view.widget(&cx, ids!(app_content)).visible());
+        assert!(panel.view.widget(&cx, ids!(permissions_card)).visible());
         assert_eq!(picker.selected_label(), "Observatory (!obs:example.org)");
 
         // Selecting a Space also populates its ID.
@@ -4315,6 +4438,8 @@ mod tests {
         });
         panel.handle_event(&mut cx, &Event::Actions(typed), &mut Scope::empty());
         assert_eq!(picker.selected_label(), "Custom room ID: !custom:example.org");
+        assert!(panel.view.widget(&cx, ids!(manual_room)).visible());
+        assert_eq!(panel.reviewed_room, "!custom:example.org");
 
         // Choosing "No room access" clears the input back to empty.
         let clear_room = cx.capture_actions(|cx| {
@@ -4379,6 +4504,35 @@ mod tests {
         assert!(panel.catalog_rows.contains(&CatalogRow::ImportedHeader));
         assert!(panel.catalog_rows.contains(&CatalogRow::Imported("space-pulse".into())));
 
+        let saved = panel.imported_apps.clone();
+        panel.show_import(&mut cx);
+        panel.imported_apps = saved;
+        panel.present_import(&mut cx);
+        assert!(panel.view.widget(&cx, ids!(saved_card)).visible());
+        let size = dvec2(360., 760.);
+        let pass = DrawPass::new(&mut cx);
+        pass.set_size(&mut cx, size);
+        let mut list = DrawList2d::new(&mut cx);
+        {
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(&mut cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(size, Layout::flow_overlay());
+            panel.draw_all(&mut cx2d, &mut Scope::empty());
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        }
+        let saved = panel.view.flat_list(&cx, ids!(saved_apps));
+        let row = saved.borrow().unwrap().items.get(&LiveId::from_str("space-pulse")).unwrap().widget.clone();
+        assert_eq!(row.label(&cx, ids!(saved_path)).text(), "/tmp/space-pulse");
+        assert!(row.label(&cx, ids!(saved_meta)).text().contains("!obs:example.org"));
+        for id in [id!(saved_open), id!(saved_configure), id!(saved_remove)] {
+            let rect = row.widget(&cx, &[id]).area().rect(&cx);
+            assert!(rect.size.x > 0. && rect.pos.x + rect.size.x <= size.x, "{rect:?}");
+        }
         panel.configure_imported(&mut cx, "space-pulse").expect("configure saved import");
         assert!(!panel.showing_catalog);
         assert_eq!(panel.view.text_input(&cx, ids!(import_form.path)).text(), "/tmp/space-pulse");

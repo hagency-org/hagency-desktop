@@ -15,7 +15,7 @@ use makepad_widgets::{*, next_frame_gate::NextFrameGates};
 use super::ui::{MiniAppsAction, MiniAppsPanelRef, MiniAppsPanelWidgetExt};
 use crate::hagency::ui::{HagencyAction, HagencyPanelWidgetExt};
 use crate::hagency::owner_dashboard::OwnerDashboardHostWidgetExt;
-use crate::shared::web_browser::{WebBrowserAction, WebBrowserRef, WebBrowserWidgetRefExt};
+use crate::shared::web_browser::{ReaderDismiss, WebBrowserAction, WebBrowserRef, WebBrowserWidgetRefExt};
 use crate::article_app::{ArticleAction, ArticlePanelWidgetRefExt};
 use crate::profile::{profile_side_panel::ProfileSidePanelWidgetRefExt, user_profile::UserProfilePaneInfo};
 use super::native_panels::{native_template, native_title};
@@ -160,17 +160,7 @@ impl Widget for MiniAppsSurface {
             self.agent_surface = false;
             self.update_page(cx);
         }
-        for action in emitted {
-            if action.downcast_ref::<ShowHosting>().is_some() {
-                self.show_hosting(cx);
-            }
-            let close = match self.native.as_ref().map(|(kind, _)| kind) {
-                Some(SurfaceKey::Reader) => matches!(action.downcast_ref(), Some(WebBrowserAction::Close)),
-                Some(SurfaceKey::Articles) => matches!(action.downcast_ref(), Some(ArticleAction::Close)),
-                _ => false,
-            };
-            if close { cx.action(MiniAppsAction::Close); } else { cx.extend_actions(vec![action]); }
-        }
+        self.forward_panel_actions(cx, emitted);
         if let Event::Actions(actions) = event
             && self.view.navigation_bar_button(cx, ids!(management_navigation.apps)).clicked(actions)
         {
@@ -278,8 +268,8 @@ impl MiniAppsSurface {
     }
 
     fn title(&self, cx: &mut Cx) -> String {
-        if let Some((key, _)) = &self.native {
-            return native_title(key).to_owned();
+        if let Some((key, panel)) = &self.native {
+            return native_title(key, panel);
         }
         if self.agent_surface && self.management_page.is_none() { return crate::i18n::tr("Agent").into(); }
         match self.management_page {
@@ -340,6 +330,21 @@ impl MiniAppsSurface {
         self.update_page(cx);
     }
 
+    fn forward_panel_actions(&mut self, cx: &mut Cx, emitted: ActionsBuf) {
+        for action in emitted {
+            if action.downcast_ref::<ShowHosting>().is_some() {
+                self.show_hosting(cx);
+            }
+            let close = match &self.native {
+                Some((SurfaceKey::Reader, panel)) => action.downcast_ref::<ReaderDismiss>()
+                    .is_some_and(|dismiss| dismiss.0 == panel.widget_uid()),
+                Some((SurfaceKey::Articles, _)) => matches!(action.downcast_ref(), Some(ArticleAction::Close)),
+                _ => false,
+            };
+            if close { cx.action(MiniAppsAction::Close); } else { cx.extend_actions(vec![action]); }
+        }
+    }
+
     fn native_panel(&mut self, cx: &mut Cx, key: SurfaceKey) -> (WidgetRef, bool) {
         if let Some((existing, panel)) = &self.native {
             if *existing == key { return (panel.clone(), false); }
@@ -352,6 +357,9 @@ impl MiniAppsSurface {
             slot.children = vec![(id!(panel), panel.clone())].into();
             cx.widget_tree_mark_dirty(slot.widget_uid());
         }
+        if key == SurfaceKey::Reader {
+            panel.as_web_browser().set_host(cx, crate::shared::web_browser::ReaderHost::Workspace);
+        }
         self.native = Some((key, panel.clone()));
         self.management_page = None;
         self.update_page(cx);
@@ -360,7 +368,8 @@ impl MiniAppsSurface {
 
     fn web_action(&mut self, cx: &mut Cx, action: &WebBrowserAction) {
         let (panel, _) = self.native_panel(cx, SurfaceKey::Reader);
-        panel.as_web_browser().action(cx, ModalRef::default(), action);
+        let emitted = cx.capture_actions(|cx| panel.as_web_browser().action(cx, ModalRef::default(), action));
+        self.forward_panel_actions(cx, emitted);
         self.update_page(cx);
     }
 

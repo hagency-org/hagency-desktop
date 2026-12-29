@@ -32,7 +32,8 @@ use crate::{
     }
 };
 use crate::shared::file_upload_modal::{FileUploadModalWidgetRefExt, FileUploadModalAction};
-use crate::shared::web_browser::{WebBrowserAction, WebBrowserWidgetRefExt};
+use crate::home::call_window::CallMiniPanelWidgetRefExt;
+use crate::shared::web_browser::{ReaderDismiss, WebBrowserAction, WebBrowserWidgetRefExt};
 use crate::shared::web_browser_window::WebBrowserWindowHostWidgetRefExt;
 #[cfg(feature = "agent_chat")]
 use crate::agent_chat::ops::ui::{AgentOpsAction, AgentOpsPanelWidgetRefExt};
@@ -407,6 +408,14 @@ mod account_overlay {
                 }
                 web_browser_slot := LazyModalSlot {
                     template: Modal {can_dismiss: false content := WebBrowser {}}
+                }
+                call_slot := LazyModalSlot {
+                    template: Modal {
+                        can_dismiss: false
+                        content := CallMiniPanel {
+                            padding: Inset{top: mod.widgets.SAFE_INSET_PAD_TOP bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM}
+                        }
+                    }
                 }
                 
                 // The popup that lets the user select users to mention, rooms to link,
@@ -1132,6 +1141,19 @@ impl MatchEvent for App {
                 }
                 continue;
             }
+            if let Some(dismiss) = action.downcast_ref::<ReaderDismiss>() {
+                if self.hosted_windows.iter().any(|(kind, panel)| *kind == HostedWindow::WebBrowser
+                    && panel.widget_uid() == dismiss.0)
+                {
+                    self.close_hosted_window(cx, HostedWindow::WebBrowser, true);
+                } else if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(web_browser_modal)) {
+                    let browser = self.ui.web_browser(cx, ids!(web_browser_modal.content));
+                    if browser.widget_uid() == dismiss.0 {
+                        browser.action(cx, modal, &WebBrowserAction::Close);
+                    }
+                }
+                continue;
+            }
             if let Some(action) = action.downcast_ref::<WebBrowserAction>() {
                 if !action.allowed() { continue; }
                 if matches!(action, WebBrowserAction::Close) {
@@ -1334,20 +1356,22 @@ impl MatchEvent for App {
             }
             if let Some(action) = action.downcast_ref::<crate::home::call_window::CallWindowAction>() {
                 if matches!(action, crate::home::call_window::CallWindowAction::HangUp) {
-                    self.call_window_host(cx).close(cx);
+                    self.close_call(cx);
                 } else if self.docks_mini_apps() && crate::home::home_screen::effective_is_desktop(cx) {
                     self.call_window_host(cx).action(cx, action);
                 } else if let crate::home::call_window::CallWindowAction::Join {
-                    call_url,
-                    with_video,
-                    ..
-                } = action
-                    && let Ok(parsed) = url::Url::parse(
-                        &crate::home::call_window::with_video_intent_param(call_url, *with_video),
-                    )
-                {
-                    let modal = self.ensure_overlay_modal(cx, id!(web_browser_modal));
-                    self.ui.web_browser(cx, ids!(web_browser_modal.content)).action(cx, modal, &WebBrowserAction::Open(parsed));
+                    room_id, room_name, call_url, with_video,
+                } = action {
+                    // Phones have no secondary window. Keep call credentials
+                    // and the native layer out of the ordinary reader there too.
+                    let modal = self.ensure_overlay_modal(cx, id!(call_modal));
+                    self.ui.call_mini_panel(cx, ids!(call_modal.content)).start_session(
+                        cx, crate::home::call_window::ActiveCallSession::new(
+                            room_id.clone(), room_name.clone(), call_url, *with_video,
+                        ),
+                    );
+                    modal.open(cx);
+                    self.sync_native_browser_overlays(cx);
                 }
             }
             if let Some(nav) = action.downcast_ref::<NavigationBarAction>() {
@@ -2107,6 +2131,7 @@ impl App {
             id if id == id!(image_viewer_modal) => Some(ids!(image_viewer_slot)),
             id if id == id!(theme_studio_modal) => Some(ids!(theme_studio_slot)),
             id if id == id!(web_browser_modal) => Some(ids!(web_browser_slot)),
+            id if id == id!(call_modal) => Some(ids!(call_slot)),
             id if id == id!(moderation_modal) => Some(ids!(moderation_slot)),
             id if id == id!(reaction_picker_modal) => Some(ids!(reaction_picker_slot)),
             id if id == id!(invite_confirmation_modal) => Some(ids!(invite_confirmation_slot)),
@@ -2278,7 +2303,7 @@ impl App {
     fn sync_native_browser_overlays(&self, cx: &mut Cx) {
         let occluded = [
             id!(file_upload_modal), id!(octoscript_apps_modal), id!(hagency_management_modal),
-            id!(reaction_picker_modal), id!(moderation_modal),
+            id!(reaction_picker_modal), id!(moderation_modal), id!(call_modal),
         ]
         .into_iter()
         .any(|id| self.overlay_modal_if_instantiated(cx, id).is_some_and(|m| m.is_open()));
@@ -2447,7 +2472,7 @@ impl App {
         }
         self.space_management_window_host(cx).close(cx);
         self.settings_window_host(cx).close(cx);
-        self.call_window_host(cx).close(cx);
+        self.close_call(cx);
         // The New room form holds the old account's draft and request id.
         if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(new_room_modal)) {
             crate::home::new_room_dialog::NewRoomDialogWidgetRefExt::new_room_dialog(&self.ui, cx, ids!(new_room_modal.content)).action(cx, modal, &crate::home::new_room_dialog::NewRoomAction::Close);
@@ -2856,9 +2881,13 @@ impl AppMain for App {
                     self.ui.space_management_panel(cx, ids!(space_management_modal.content)).action(cx, modal, &SpaceManagementAction::Close);
                     return;
                 }
-                if self.overlay_modal_if_instantiated(cx, id!(web_browser_modal)).is_some_and(|m| m.is_open()) {
+                if self.overlay_modal_if_instantiated(cx, id!(call_modal)).is_some_and(|m| m.is_open()) {
                     event.back_pressed();
-                    self.close_web_browser(cx);
+                    return;
+                }
+                if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(web_browser_modal)).filter(|m| m.is_open()) {
+                    event.back_pressed();
+                    self.ui.web_browser(cx, ids!(web_browser_modal.content)).modal_back(cx, modal);
                     return;
                 }
             }
@@ -3026,6 +3055,9 @@ impl App {
                 };
                 WidgetRef::script_from_value(vm, template)
             });
+            if window == HostedWindow::WebBrowser {
+                panel.as_web_browser().set_host(cx, crate::shared::web_browser::ReaderHost::Window);
+            }
             let title = crate::i18n::tr(match window {
                 HostedWindow::Moments => "Moments",
                 HostedWindow::Article => "Article editor",
@@ -3112,7 +3144,7 @@ impl App {
             let value = match kind {
                 HostedWindow::Moments => script_eval!(vm, {mod.widgets.MomentsPanel {}}),
                 HostedWindow::Article => script_eval!(vm, {mod.widgets.ArticlePanel {}}),
-                HostedWindow::WebBrowser => script_eval!(vm, {mod.widgets.WebBrowser {}}),
+                HostedWindow::WebBrowser => script_eval!(vm, {mod.widgets.WebBrowser {padding: 0}}),
                 HostedWindow::MiniApps => script_eval!(vm, {mod.widgets.MiniAppsPanel {}}),
             };
             panel.script_apply(vm, &Apply::ScriptReapply, &mut Scope::empty(), value);
@@ -3302,7 +3334,7 @@ impl App {
                     self.article_window_host(cx).close(cx);
                     self.space_management_window_host(cx).close(cx);
                     self.settings_window_host(cx).close(cx);
-                    self.call_window_host(cx).close(cx);
+                    self.close_call(cx);
                     self.close_web_browser(cx);
                     self.close_mini_apps(cx);
                 }
@@ -3314,7 +3346,7 @@ impl App {
                     self.article_window_host(cx).close(cx);
                     self.space_management_window_host(cx).close(cx);
                     self.settings_window_host(cx).close(cx);
-                    self.call_window_host(cx).close(cx);
+                    self.close_call(cx);
                     self.close_web_browser(cx);
                     self.close_mini_apps(cx);
                 }
@@ -3358,6 +3390,15 @@ impl App {
     fn settings_window_host(&self, cx: &mut Cx) -> crate::settings::window::SettingsWindowHostRef {
         use crate::settings::window::SettingsWindowHostWidgetRefExt;
         self.ui.widget(cx, ids!(settings_window_host)).as_settings_window_host()
+    }
+
+    fn close_call(&self, cx: &mut Cx) {
+        self.call_window_host(cx).close(cx);
+        if let Some(modal) = self.overlay_modal_if_instantiated(cx, id!(call_modal)) {
+            self.ui.call_mini_panel(cx, ids!(call_modal.content)).stop_session(cx);
+            modal.close(cx);
+            self.sync_native_browser_overlays(cx);
+        }
     }
 
     fn call_window_host(&self, cx: &mut Cx) -> crate::home::call_window::CallWindowHostRef {
@@ -4751,6 +4792,36 @@ mod back_navigation_tests {
         app.waiting_to_navigate_to_room = Some((BasicRoomDetails::RoomId(unrelated.clone()), None));
         app.cancel_signup_navigation();
         assert_eq!(app.waiting_to_navigate_to_room.as_ref().unwrap().0.room_id(), unrelated.room_id());
+    }
+
+    #[test]
+    fn web_browser_mobile_call_keeps_the_reader_and_its_history_separate() {
+        use crate::home::call_window::CallWindowAction;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut app = embedded_app(&mut cx);
+        let modal = app.ensure_overlay_modal(&mut cx, id!(web_browser_modal));
+        let reader = app.ui.web_browser(&cx, ids!(web_browser_modal.content));
+        reader.action(&mut cx, modal.clone(), &WebBrowserAction::Open("https://example.org".parse().unwrap()));
+        let original = reader.browser_id();
+        for with_video in [false, true] {
+            let join = CallWindowAction::Join {
+                room_id: "!room:example.org".try_into().unwrap(),
+                room_name: "Test".into(),
+                call_url: "https://call.example.org/#room".into(),
+                with_video,
+            };
+            app.handle_actions(&mut cx, &[Box::new(join)]);
+            let call = app.ui.web_browser(&cx, ids!(call_modal.content.call_browser));
+            assert_eq!(call.tab_count(), 1);
+            assert!(call.session().tabs.is_empty());
+            assert!(reader.overlay_occluded());
+        }
+        app.handle_actions(&mut cx, &[Box::new(CallWindowAction::HangUp)]);
+        assert!(modal.is_open());
+        assert!(!reader.overlay_occluded());
+        assert_eq!(reader.browser_id(), original);
+        assert_eq!(reader.session().tabs.len(), 1);
+        assert_eq!(app.ui.web_browser(&cx, ids!(call_modal.content.call_browser)).tab_count(), 0);
     }
 
     #[test]

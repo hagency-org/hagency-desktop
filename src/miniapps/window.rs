@@ -138,7 +138,9 @@ impl Widget for MiniAppsWindowHost {
         let closed = matches!(event, Event::WindowClosed(e) if Some(e.window_id) == window_id);
         let visibility = script_visibility_signal(event, window_id, was_focused, self.focused, closed);
         if let Some(visible) = visibility {
-            self.workspace(cx).set_host_visible(cx, visible);
+            self.workspace(cx).set_scripts_active(cx, visible);
+            if !visible { self.workspace(cx).reader(cx).blur(cx); }
+            if closed { self.workspace(cx).set_host_visible(cx, false); }
         }
         crate::shared::secondary_window::handle_event(cx, &window, event, scope, window_id);
         // A tab can close itself without closing its neighbours.
@@ -188,7 +190,7 @@ impl MiniAppsWindowHost {
     pub fn adopt_workspace(&mut self, cx: &mut Cx, workspace: MiniAppsWorkspace) {
         self.ensure_window(cx);
         self.workspace(cx).restore_workspace(cx, workspace);
-        self.workspace(cx).set_host_visible(cx, self.focused);
+        self.workspace(cx).set_host_visible(cx, true);
         if let Some(window) = &self.window {
             window.redraw(cx);
         }
@@ -217,7 +219,8 @@ impl MiniAppsWindowHost {
             self.closing = false;
             self.focused = false;
             self.workspace(cx).prepare_window(cx);
-            self.workspace(cx).set_host_visible(cx, false);
+            self.workspace(cx).set_scripts_active(cx, false);
+            self.workspace(cx).set_host_visible(cx, true);
             cx.widget_tree_mark_dirty(self.uid);
         } else {
             // Reusing the mini-app window should bring it back in front of the chat.
