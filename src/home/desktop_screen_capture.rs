@@ -2,6 +2,9 @@
 //! The application-only source retains its last frame between presentations.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[cfg(any(target_os = "macos", test))]
+mod audio;
+
 use crate::i18n::tr;
 use hagency_meet_ui::ScreenShareQualityTier;
 use hagency_rtc::DecodedVideoFrame;
@@ -458,6 +461,8 @@ struct Readback {
 
 pub(super) struct Stream {
     pub(super) target: TargetKind,
+    #[cfg(target_os = "macos")]
+    audio: Option<audio::Capture>,
     profile: ScreenCaptureProfile,
     readback_tier: ScreenShareQualityTier,
     readback: Arc<Readback>,
@@ -469,6 +474,8 @@ pub(super) struct Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        drop(self.audio.take());
         {
             let _guard = self.readback.slot.lock().unwrap_or_else(|e| e.into_inner());
             self.running.store(false, Ordering::Release);
@@ -481,6 +488,24 @@ impl Drop for Stream {
 }
 
 impl Stream {
+    #[cfg(target_os = "macos")]
+    pub(super) fn set_audio_enabled(
+        &mut self,
+        enabled: bool,
+        bridge: &Arc<hagency_rtc::media::MediaBridge>,
+    ) {
+        if !enabled {
+            self.audio = None;
+        } else if self.audio.is_none() {
+            self.audio = audio::Capture::start(self.target, bridge.clone());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn audio_active(&self) -> bool {
+        self.audio.as_ref().is_some_and(audio::Capture::active)
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) fn is_app_window(&self) -> bool {
         self.sink.is_some()
@@ -533,6 +558,8 @@ impl Stream {
         let waiting_for_redraw = Arc::new(AtomicBool::new(false));
         let mut stream = Self {
             target,
+            #[cfg(target_os = "macos")]
+            audio: None,
             profile: profile.clone(),
             readback_tier: profile.tier(),
             readback: latest.clone(),

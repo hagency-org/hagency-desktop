@@ -581,6 +581,10 @@ impl Widget for CallWindowHost {
 }
 
 impl CallWindowHostRef {
+    pub(crate) fn is_open(&self) -> bool {
+        self.borrow().is_some_and(|h| h.visible_call().is_some() || h.dialog.is_some())
+    }
+
     pub(crate) fn window_widget(&self) -> Option<WidgetRef> {
         self.borrow()?.window.clone()
     }

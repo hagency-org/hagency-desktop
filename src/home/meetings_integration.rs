@@ -744,7 +744,9 @@ fn clean_meeting(mut info: MeetingInfo, pass: Option<&str>) -> MeetingInfo {
     } else {
         None
     };
-    info.join_url = hagency_meet_proto::strip_pwd_from_join_url(&info.join_url);
+    // Never publish the resolved edge (potentially a raw address) to attendees.
+    let base = call_link::override_base().unwrap_or_else(|| DEFAULT_FALLBACK_CALL_BASE.to_owned());
+    info.join_url = format!("{base}/j/{}", info.meeting_code);
     info.deep_link_url = hagency_meet_proto::strip_pwd_from_join_url(&info.deep_link_url);
     info.pwd_token = None;
     info
@@ -1134,10 +1136,11 @@ fn share(
         notice("Meeting invitation could not be sent", PopupKind::Error);
         return;
     };
-    let Some(content) = MatrixMeetingInviteContent::from_meeting(meeting) else {
+    let Some(mut content) = MatrixMeetingInviteContent::from_meeting(meeting) else {
         notice("Meeting invitation could not be sent", PopupKind::Error);
         return;
     };
+    content.body = text;
     let epoch = account_session::epoch();
     account_session::spawn(async move {
         if epoch != account_session::epoch() {
@@ -1775,6 +1778,7 @@ impl Coordinator {
             }
         } else if let Some(mut dialog) = join.borrow_mut::<JoinMeetingDialogView>() {
             dialog.prepare(cx, &display_name(), share);
+            dialog.set_screen_share_audio(cx, self.media.share_audio);
             #[cfg(any(
                 target_os = "macos",
                 target_os = "windows",
@@ -1885,7 +1889,10 @@ impl Coordinator {
                 );
             }
         }
-        self.agenda = meetings;
+        self.agenda = meetings
+            .into_iter()
+            .map(|meeting| clean_meeting(meeting, None))
+            .collect();
         if let Some(mut hub) = ui
             .widget(cx, ids!(meeting_hub))
             .borrow_mut::<MeetingHubView>()
@@ -2208,6 +2215,9 @@ impl Coordinator {
         self.pip_view = None;
         self.entered_passcode = None;
         self.media.connect_audio = true;
+        self.media.set_share_audio(false);
+        self.sync_screen_audio(cx, true);
+        self.media.share_audio = true;
         self.reset_controls();
         if self.surface.take().is_none() {
             return;
@@ -2338,6 +2348,7 @@ impl Coordinator {
 
     fn sync_stage_controls(&self, cx: &mut Cx, stage: &mut MeetingStageView) {
         stage.set_personal_agents(cx, self.personal_agents.clone());
+        stage.set_screen_share_audio(cx, self.media.share_audio, self.media.screen_audio_active);
         self.sync_whisper(cx, stage);
         stage.set_local_role(cx, self.local_role);
         stage.set_host_passcode(
@@ -2666,7 +2677,22 @@ impl Coordinator {
         }
     }
 
+    fn sync_screen_audio(&mut self, cx: &mut Cx, force: bool) {
+        let active = self.media.screen_audio_live();
+        if !force && active == self.media.screen_audio_active {
+            return;
+        }
+        self.media.screen_audio_active = active;
+        if let Some(rtc) = &self.rtc {
+            rtc.set_screen_audio_enabled(active);
+        }
+        if let Some(mut stage) = self.stage(cx).borrow_mut::<MeetingStageView>() {
+            stage.set_screen_share_audio(cx, self.media.share_audio, active);
+        }
+    }
+
     fn media_state(&mut self, cx: &mut Cx) {
+        self.sync_screen_audio(cx, false);
         let [mic, camera, share] = if let Some(state) = self.media.mobile_state {
             // A native stop acknowledgement may trail a host revocation.
             [
@@ -3363,6 +3389,15 @@ impl Coordinator {
                     self.media_state(cx);
                 }
                 RefreshScreenShareSources if self.connected && DESKTOP => refresh_picker = true,
+                SetScreenShareAudio(enabled) => {
+                    self.media.set_share_audio(enabled);
+                    self.sync_screen_audio(cx, true);
+                }
+                SetLandscapeFullscreen(enabled) => {
+                    if let Some(mut stage) = self.stage(cx).borrow_mut::<MeetingStageView>() {
+                        stage.set_landscape_fullscreen(cx, enabled);
+                    }
+                }
                 SetScreenShareQuality(mode) if self.connected && DESKTOP => {
                     self.set_screen_share_quality(mode);
                     self.sync_share_quality(cx);
@@ -4033,6 +4068,7 @@ impl Coordinator {
             return;
         };
         self.check_capture_failures(cx, ui);
+        self.sync_screen_audio(cx, false);
         let stage_ref = page.widget(cx, ids!(stage));
         let mini_ref = self.mini(cx);
         let stream = self.media.capture.as_mut().and_then(|c| c.stream.as_mut());
@@ -5102,6 +5138,8 @@ struct Devices {
     publishing: Arc<AtomicBool>,
     window_id: Option<usize>,
     selected_source: Option<TargetKind>,
+    share_audio: bool,
+    screen_audio_active: bool,
     quality: ScreenQualityController,
     camera_capture: Option<Capture>,
     capture: Option<Capture>,
@@ -5152,6 +5190,8 @@ impl Default for Devices {
             publishing: Default::default(),
             window_id: Default::default(),
             selected_source: Default::default(),
+            share_audio: true,
+            screen_audio_active: false,
             quality: Default::default(),
             camera_capture: Default::default(),
             capture: Default::default(),
@@ -5758,6 +5798,9 @@ impl Devices {
             };
         }
         self.flags = flags;
+        if flags[2] && !prev[2] {
+            self.set_share_audio(self.share_audio);
+        }
         if DESKTOP {
             self.mic_enabled.store(flags[0], Ordering::Release);
             if !flags[0] {
@@ -5768,6 +5811,29 @@ impl Devices {
             }
         }
     }
+    fn set_share_audio(&mut self, enabled: bool) {
+        self.share_audio = enabled;
+        #[cfg(target_os = "macos")]
+        if let Some(stream) = self.capture.as_mut().and_then(|c| c.stream.as_mut()) {
+            stream.set_audio_enabled(enabled && self.flags[2], &self.bridge);
+        }
+    }
+
+    fn screen_audio_live(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.share_audio
+                && self.flags[2]
+                && self.capture.as_ref()
+                    .and_then(|c| c.stream.as_ref())
+                    .is_some_and(|s| s.audio_active())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
     fn on_connected(&mut self) {
         self.bridge.audio.clear_mic();
         self.publishing.store(true, Ordering::Release);
@@ -7450,6 +7516,18 @@ mod tests {
     }
 
     #[test]
+    fn screen_audio_is_opt_out_and_never_reports_live_without_a_source() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (mut c, _rx) = stage_coordinator(&mut cx);
+        assert!(c.media.share_audio);
+        for enabled in [false, true, false] {
+            meeting_action(&mut cx, &mut c, MeetUiAction::SetScreenShareAudio(enabled));
+            assert_eq!(c.media.share_audio, enabled);
+            assert!(!c.media.screen_audio_active);
+        }
+    }
+
+    #[test]
     fn returning_host_recovers_private_pin_without_putting_it_in_matrix() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let (mut c, _rx) = stage_coordinator(&mut cx);
@@ -7465,12 +7543,20 @@ mod tests {
         c.remember_meeting(&info);
         info.host_passcode = None;
         info.passcode = None;
+        c.apply_agenda(&mut cx, &WidgetRef::default(), DEFAULT_FALLBACK_CALL_BASE, vec![info.clone()]);
+        assert_eq!(c.agenda[0].passcode.as_deref(), Some("001234"));
+        assert!(c.agenda[0].host_passcode.is_none());
         let clean = c.joined_meeting(info);
         let invite = MatrixMeetingInviteContent::from_meeting(&clean).unwrap();
         assert_eq!(invite.passcode.as_deref(), Some("001234"));
         assert!(clean.host_passcode.is_none());
         assert!(!serde_json::to_string(&invite).unwrap().contains("991100"));
-        assert!(!invitation(&clean).contains("991100"));
+        let text = invitation(&clean);
+        assert!(!text.contains("991100"));
+        assert!(text.contains("会议密码：001234") && text.contains("Passcode: 001234"));
+        assert!(text.contains(&invite.join_url));
+        let base = call_link::override_base().unwrap_or_else(|| "https://meeting.hagency.org".to_owned());
+        assert_eq!(invite.join_url, format!("{base}/j/{}", code.digits()));
         let mut me = participant("me");
         c.connected_controls(&clean, &me);
         assert_eq!(c.entered_host_passcode.as_deref(), Some("991100"));
@@ -7713,6 +7799,14 @@ mod tests {
         intent.admit(&meeting, ParticipantRole::Host);
         assert_eq!(known_passcode(&intent.code).as_deref(), Some("123456"));
         assert_eq!(intent.pass.as_deref(), Some("123456"));
+        // Welcome is redacted, then a fresh roster arrives.
+        let mut c = Coordinator { entered_passcode: intent.pass.clone(), ..Default::default() };
+        c.meeting = Some(c.joined_meeting(meeting.clone()));
+        c.update_roster(vec![participant("me")]);
+        let live = c.meeting.as_ref().unwrap();
+        assert!(invitation(live).contains("会议密码：123456"));
+        assert!(invitation(live).contains("Passcode: 123456"));
+        assert_eq!(MatrixMeetingInviteContent::from_meeting(live).unwrap().passcode, intent.pass);
         meeting.has_passcode = false;
         intent.admit(&meeting, ParticipantRole::Guest);
         assert!(intent.pass.is_none() && known_passcode(&intent.code).is_none());

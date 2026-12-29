@@ -3340,12 +3340,14 @@ impl App {
     }
 
     /// Raises `main_window` when opening a main-window overlay modal while a
-    /// secondary native window (`Settings`, `Rooms and spaces`) is open,
+    /// secondary native window (settings, spaces or a meeting) is open,
     /// so confirmations and dialogs are never hidden behind the secondary window.
     fn raise_main_window_if_secondary_open(&self, cx: &mut Cx) {
+        use crate::home::call_window::CallWindowHostWidgetRefExt;
         if !self.embedded
             && (self.settings_window_host(cx).is_open()
-                || self.space_management_window_host(cx).is_open())
+                || self.space_management_window_host(cx).is_open()
+                || self.ui.widget(cx, ids!(call_window_host)).as_call_window_host().is_open())
         {
             self.ui.window(cx, ids!(main_window)).set_visible(cx, true);
         }

@@ -24,11 +24,11 @@ ignored = [
 ]
 
 [dependencies]
-hagency-meet-proto = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "6cab776c5c3e23d3839192337f804b674b3f5a8a" }
-hagency-rtc = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "6cab776c5c3e23d3839192337f804b674b3f5a8a" }
-hagency-rtc-mobile = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "6cab776c5c3e23d3839192337f804b674b3f5a8a" }
-hagency-meet-ui = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "6cab776c5c3e23d3839192337f804b674b3f5a8a" }
-hagency-meet-agent = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "6cab776c5c3e23d3839192337f804b674b3f5a8a" }
+hagency-meet-proto = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "7df42504906092cac06b8834f234cd2cfbdee67c" }
+hagency-rtc = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "7df42504906092cac06b8834f234cd2cfbdee67c" }
+hagency-rtc-mobile = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "7df42504906092cac06b8834f234cd2cfbdee67c" }
+hagency-meet-ui = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "7df42504906092cac06b8834f234cd2cfbdee67c" }
+hagency-meet-agent = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "7df42504906092cac06b8834f234cd2cfbdee67c" }
 hagency-platform = { path = "crates/hagency-client/native/hagency-platform" }
 matrix-sdk-store-encryption = "=0.19.1"
 matrix-sdk-sqlite = { version = "=0.19.1", default-features = false, features = ["crypto-store"] }
@@ -359,9 +359,9 @@ matrix-sdk-ui = { git = "https://github.com/matrix-org/matrix-rust-sdk.git", rev
 # Octos' existing OpenHarmony ioctl ABI correction for rustyline's nix 0.29.
 nix = { git = "https://github.com/octos-org/octos.git", rev = "deb433e9a452c03d8fe7f4f6a26b42785c47ced7" }
 # Makepad relax JIT std/macro compatibility patches for str0m WebRTC dependencies.
-sctp-proto = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "6cab776c5c3e23d3839192337f804b674b3f5a8a" }
-dimpl = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "6cab776c5c3e23d3839192337f804b674b3f5a8a" }
-combine = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "6cab776c5c3e23d3839192337f804b674b3f5a8a" }
+sctp-proto = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "7df42504906092cac06b8834f234cd2cfbdee67c" }
+dimpl = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "7df42504906092cac06b8834f234cd2cfbdee67c" }
+combine = { git = "https://github.com/tyreseluo/hagency-meeting.git", rev = "7df42504906092cac06b8834f234cd2cfbdee67c" }
 # Pending additive App Hub contract release; see vendor/octosense-app-contract/RINX-PATCH.md.
 octosense-app-contract = { path = "vendor/octosense-app-contract" }
 ## This is required to avoid a version conflict on the libsqlite3-sys crate,
@@ -629,11 +629,13 @@ used_underscore_binding = "allow"
 # runner is built from the same tree. See .jit/NOTES.md.
 [patch."https://www.github.com/OctoSense-org/makepad.git"]
 makepad-script = { path = ".sources/makepad/platform/script" }
+makepad-script-compute = { path = ".sources/makepad/platform/script/compute" }
 makepad-widgets = { path = ".sources/makepad/widgets" }
 makepad-code-editor = { path = ".sources/makepad/code_editor" }
 makepad-app-module = { path = ".sources/makepad/libs/app_module" }
 makepad-studio-protocol = { path = ".sources/makepad/platform/studio" }
 makepad-network = { path = ".sources/makepad/platform/network" }
+makepad-wm-api = { path = ".sources/makepad/libs/wm_api" }
 makepad-ai-services = { path = ".sources/makepad/libs/ai/services" }
 makepad-strict-json = { path = ".sources/makepad/libs/strict_json" }
 makepad-markdown = { path = ".sources/makepad/compat/makepad-markdown" }
@@ -641,11 +643,13 @@ makepad-markdown-widgets = { path = ".sources/makepad/compat/makepad-markdown-wi
 
 [patch."https://github.com/OctoSense-org/makepad.git"]
 makepad-script = { path = ".sources/makepad/platform/script" }
+makepad-script-compute = { path = ".sources/makepad/platform/script/compute" }
 makepad-widgets = { path = ".sources/makepad/widgets" }
 makepad-code-editor = { path = ".sources/makepad/code_editor" }
 makepad-app-module = { path = ".sources/makepad/libs/app_module" }
 makepad-studio-protocol = { path = ".sources/makepad/platform/studio" }
 makepad-network = { path = ".sources/makepad/platform/network" }
+makepad-wm-api = { path = ".sources/makepad/libs/wm_api" }
 makepad-ai-services = { path = ".sources/makepad/libs/ai/services" }
 makepad-strict-json = { path = ".sources/makepad/libs/strict_json" }
 makepad-markdown = { path = ".sources/makepad/compat/makepad-markdown" }
@@ -653,11 +657,13 @@ makepad-markdown-widgets = { path = ".sources/makepad/compat/makepad-markdown-wi
 
 [patch."https://github.com/OctoSense-org/makepad"]
 makepad-script = { path = ".sources/makepad/platform/script" }
+makepad-script-compute = { path = ".sources/makepad/platform/script/compute" }
 makepad-widgets = { path = ".sources/makepad/widgets" }
 makepad-code-editor = { path = ".sources/makepad/code_editor" }
 makepad-app-module = { path = ".sources/makepad/libs/app_module" }
 makepad-studio-protocol = { path = ".sources/makepad/platform/studio" }
 makepad-network = { path = ".sources/makepad/platform/network" }
+makepad-wm-api = { path = ".sources/makepad/libs/wm_api" }
 makepad-ai-services = { path = ".sources/makepad/libs/ai/services" }
 makepad-strict-json = { path = ".sources/makepad/libs/strict_json" }
 makepad-markdown = { path = ".sources/makepad/compat/makepad-markdown" }

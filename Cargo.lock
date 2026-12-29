@@ -1985,7 +1985,7 @@ dependencies = [
 [[package]]
 name = "combine"
 version = "4.6.7"
-source = "git+https://github.com/tyreseluo/hagency-meeting.git?rev=6cab776c5c3e23d3839192337f804b674b3f5a8a#6cab776c5c3e23d3839192337f804b674b3f5a8a"
+source = "git+https://github.com/tyreseluo/hagency-meeting.git?rev=7df42504906092cac06b8834f234cd2cfbdee67c#7df42504906092cac06b8834f234cd2cfbdee67c"
 dependencies = [
  "bytes",
  "memchr 2.8.3",
@@ -2931,7 +2931,7 @@ dependencies = [
 [[package]]
 name = "dimpl"
 version = "0.9.0"
-source = "git+https://github.com/tyreseluo/hagency-meeting.git?rev=6cab776c5c3e23d3839192337f804b674b3f5a8a#6cab776c5c3e23d3839192337f804b674b3f5a8a"
+source = "git+https://github.com/tyreseluo/hagency-meeting.git?rev=7df42504906092cac06b8834f234cd2cfbdee67c#7df42504906092cac06b8834f234cd2cfbdee67c"
 dependencies = [
  "aes 0.9.3",
  "arrayvec",
@@ -2949,7 +2949,7 @@ dependencies = [
  "spki 0.8.1",
  "subtle",
  "time",
- "x509-cert 0.3.2 (git+https://github.com/tyreseluo/hagency-meeting.git?rev=6cab776c5c3e23d3839192337f804b674b3f5a8a)",
+ "x509-cert 0.3.2 (git+https://github.com/tyreseluo/hagency-meeting.git?rev=7df42504906092cac06b8834f234cd2cfbdee67c)",
 ]
 
 [[package]]
@@ -3607,57 +3607,6 @@ dependencies = [
  "futures-core",
  "futures-sink",
  "spin",
-]
-
-[[package]]
-name = "fluxrtc-agent"
-version = "0.1.0"
-source = "git+https://github.com/tyreseluo/fluxrtc.git?rev=5d9b30ebbe939d8750de044a12ea0607e8418131#5d9b30ebbe939d8750de044a12ea0607e8418131"
-dependencies = [
- "crossbeam-queue",
- "fluxrtc-proto",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "fluxrtc-client"
-version = "0.1.0"
-source = "git+https://github.com/tyreseluo/fluxrtc.git?rev=5d9b30ebbe939d8750de044a12ea0607e8418131#5d9b30ebbe939d8750de044a12ea0607e8418131"
-dependencies = [
- "arc-swap",
- "combine",
- "crossbeam-queue",
- "fluxrtc-proto",
- "futures-util",
- "nanoaudio-g722",
- "reqwest 0.12.28",
- "rind-rustls",
- "rind-str0m",
- "rustls",
- "serde",
- "serde_json",
- "str0m",
- "tokio",
- "tokio-tungstenite 0.29.0",
- "tracing",
- "webpki-roots 1.0.9",
-]
-
-[[package]]
-name = "fluxrtc-proto"
-version = "0.1.0"
-source = "git+https://github.com/tyreseluo/fluxrtc.git?rev=5d9b30ebbe939d8750de044a12ea0607e8418131#5d9b30ebbe939d8750de044a12ea0607e8418131"
-dependencies = [
- "base64 0.22.1",
- "hmac 0.12.1",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
 ]
 
 [[package]]
@@ -5023,11 +4972,11 @@ dependencies = [
 [[package]]
 name = "hagency-meet-agent"
 version = "0.1.0"
-source = "git+https://github.com/tyreseluo/hagency-meeting.git?rev=6cab776c5c3e23d3839192337f804b674b3f5a8a#6cab776c5c3e23d3839192337f804b674b3f5a8a"
+source = "git+https://github.com/tyreseluo/hagency-meeting.git?rev=7df42504906092cac06b8834f234cd2cfbdee67c#7df42504906092cac06b8834f234cd2cfbdee67c"
 dependencies = [
- "fluxrtc-agent",
- "fluxrtc-proto",
  "hagency-meet-proto",
+ "hvox-agent",
+ "hvox-proto",
  "rand 0.8.5",
  "serde",
  "serde_json",
@@ -5036,7 +4985,7 @@ dependencies = [
 [[package]]
 name = "hagency-meet-proto"
 version = "0.1.0"
-source = "git+https://github.com/tyreseluo/hagency-meeting.git?rev=6cab776c5c3e23d3839192337f804b674b3f5a8a#6cab776c5c3e23d3839192337f804b674b3f5a8a"
+source = "git+https://github.com/tyreseluo/hagency-meeting.git?rev=7df42504906092cac06b8834f234cd2cfbdee67c#7df42504906092cac06b8834f234cd2cfbdee67c"
 dependencies = [
  "base64 0.22.1",
  "hmac 0.12.1",
@@ -5053,7 +5002,7 @@ dependencies = [
 [[package]]
 name = "hagency-meet-ui"
 version = "0.1.0"
-source = "git+https://github.com/tyreseluo/hagency-meeting.git?rev=6cab776c5c3e23d3839192337f804b674b3f5a8a#6cab776c5c3e23d3839192337f804b674b3f5a8a"
+source = "git+https://github.com/tyreseluo/hagency-meeting.git?rev=7df42504906092cac06b8834f234cd2cfbdee67c#7df42504906092cac06b8834f234cd2cfbdee67c"
 dependencies = [
  "hagency-meet-proto",
  "hagency-rtc",
@@ -5105,15 +5054,15 @@ dependencies = [
 [[package]]
 name = "hagency-rtc"
 version = "0.1.0"
-source = "git+https://github.com/tyreseluo/hagency-meeting.git?rev=6cab776c5c3e23d3839192337f804b674b3f5a8a#6cab776c5c3e23d3839192337f804b674b3f5a8a"
+source = "git+https://github.com/tyreseluo/hagency-meeting.git?rev=7df42504906092cac06b8834f234cd2cfbdee67c#7df42504906092cac06b8834f234cd2cfbdee67c"
 dependencies = [
  "arc-swap",
  "combine",
  "crossbeam-queue",
- "fluxrtc-client",
- "fluxrtc-proto",
  "futures-util",
  "hagency-meet-proto",
+ "hvox-client",
+ "hvox-proto",
  "nanoaudio-g722",
  "reqwest 0.12.28",
  "rind-rustls",
@@ -5131,7 +5080,7 @@ dependencies = [
 [[package]]
 name = "hagency-rtc-mobile"
 version = "0.1.0"
-source = "git+https://github.com/tyreseluo/hagency-meeting.git?rev=6cab776c5c3e23d3839192337f804b674b3f5a8a#6cab776c5c3e23d3839192337f804b674b3f5a8a"
+source = "git+https://github.com/tyreseluo/hagency-meeting.git?rev=7df42504906092cac06b8834f234cd2cfbdee67c#7df42504906092cac06b8834f234cd2cfbdee67c"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -5582,6 +5531,57 @@ name = "httpdate"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
+
+[[package]]
+name = "hvox-agent"
+version = "0.1.0"
+source = "git+https://github.com/tyreseluo/hvox.git?rev=5fa2e658cf76656490bc0f12ba5fa2d0cf358bf2#5fa2e658cf76656490bc0f12ba5fa2d0cf358bf2"
+dependencies = [
+ "crossbeam-queue",
+ "hvox-proto",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "hvox-client"
+version = "0.1.0"
+source = "git+https://github.com/tyreseluo/hvox.git?rev=5fa2e658cf76656490bc0f12ba5fa2d0cf358bf2#5fa2e658cf76656490bc0f12ba5fa2d0cf358bf2"
+dependencies = [
+ "arc-swap",
+ "combine",
+ "crossbeam-queue",
+ "futures-util",
+ "hvox-proto",
+ "nanoaudio-g722",
+ "reqwest 0.12.28",
+ "rind-rustls",
+ "rind-str0m",
+ "rustls",
+ "serde",
+ "serde_json",
+ "str0m",
+ "tokio",
+ "tokio-tungstenite 0.29.0",
+ "tracing",
+ "webpki-roots 1.0.9",
+]
+
+[[package]]
+name = "hvox-proto"
+version = "0.1.0"
+source = "git+https://github.com/tyreseluo/hvox.git?rev=5fa2e658cf76656490bc0f12ba5fa2d0cf358bf2#5fa2e658cf76656490bc0f12ba5fa2d0cf358bf2"
+dependencies = [
+ "base64 0.22.1",
+ "hmac 0.12.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+]
 
 [[package]]
 name = "hybrid-array"
@@ -11940,7 +11940,7 @@ dependencies = [
 [[package]]
 name = "sctp-proto"
 version = "0.10.9"
-source = "git+https://github.com/tyreseluo/hagency-meeting.git?rev=6cab776c5c3e23d3839192337f804b674b3f5a8a#6cab776c5c3e23d3839192337f804b674b3f5a8a"
+source = "git+https://github.com/tyreseluo/hagency-meeting.git?rev=7df42504906092cac06b8834f234cd2cfbdee67c#7df42504906092cac06b8834f234cd2cfbdee67c"
 dependencies = [
  "bytes",
  "crc",
@@ -15825,7 +15825,7 @@ dependencies = [
 [[package]]
 name = "x509-cert"
 version = "0.3.2"
-source = "git+https://github.com/tyreseluo/hagency-meeting.git?rev=6cab776c5c3e23d3839192337f804b674b3f5a8a#6cab776c5c3e23d3839192337f804b674b3f5a8a"
+source = "git+https://github.com/tyreseluo/hagency-meeting.git?rev=7df42504906092cac06b8834f234cd2cfbdee67c#7df42504906092cac06b8834f234cd2cfbdee67c"
 dependencies = [
  "const-oid 0.10.1",
  "der 0.8.3",
@@ -16398,3 +16398,19 @@ dependencies = [
  "syn 3.0.3",
  "winnow 1.0.1",
 ]
+
+[[patch.unused]]
+name = "makepad-script-compute"
+version = "1.0.0"
+
+[[patch.unused]]
+name = "makepad-wm-api"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "makepad-script-compute"
+version = "1.0.0"
+
+[[patch.unused]]
+name = "makepad-wm-api"
+version = "0.1.0"
