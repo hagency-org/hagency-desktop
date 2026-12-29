@@ -162,23 +162,6 @@ pub fn parse_well_known_call_base(json: &serde_json::Value) -> Option<String> {
     call_base_from(Some(&meet.base_url))
 }
 
-/// Extracts a clean validated base URL from either a base URL or a legacy
-/// `<base>/room/#?roomId=...` call URL until the native CallWindowHost lands.
-pub fn call_base_from_room_url(raw_url: &str) -> Option<String> {
-    let mut parsed = url::Url::parse(raw_url.trim()).ok()?;
-    parsed.set_query(None);
-    parsed.set_fragment(None);
-    let stripped = parsed
-        .path()
-        .trim_end_matches('/')
-        .strip_suffix("/room")
-        .map(str::to_owned);
-    if let Some(stripped) = stripped {
-        parsed.set_path(&stripped);
-    }
-    call_base_from(Some(parsed.as_str()))
-}
-
 /// Fetches `/.well-known/matrix/client` from the signed-in client's homeserver
 /// (with bounded body size and timeout) and extracts a validated Hagency Meet base URL.
 pub async fn fetch_well_known_call_base(client: &matrix_sdk::Client) -> Option<String> {

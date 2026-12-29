@@ -1572,6 +1572,11 @@ script_mod! {
             ImageMessage := mod.widgets.ImageMessage {}
             CondensedImageMessage := mod.widgets.CondensedImageMessage {}
             PollCard := mod.widgets.PollCard {}
+            MeetingInvite := mod.widgets.View {
+                width: Fill height: Fit
+                padding: Inset{left: 48 right: 16 top: 4 bottom: 4}
+                meeting_card := mod.widgets.TimelineMeetingCard {width: Fill{max: 380.0}}
+            }
             SmallStateEvent := mod.widgets.SmallStateEvent {}
             MobileStateEvent := mod.widgets.MobileStateEvent {}
             Empty := mod.widgets.Empty {}
@@ -3107,6 +3112,21 @@ impl Widget for RoomScreen {
                         profile_drawn: tl_state.profile_drawn_since_last_update.contains(&tl_idx),
                     };
                     let (item, item_new_draw_status) = match timeline_item.kind() {
+                        TimelineItemKind::Event(event_tl_item)
+                            if let Some(invite) = super::meetings_integration::timeline_invite(event_tl_item) =>
+                        {
+                            let card = list.item(cx, item_id, id!(MeetingInvite));
+                            let inner = card.widget(cx, ids!(meeting_card));
+                            if !item_drawn_status.content_drawn
+                                && let Some(mut view) = inner.borrow_mut::<hagency_meet_ui::TimelineMeetingCard>()
+                            {
+                                view.set_invite(cx, &invite);
+                            }
+                            super::meetings_integration::sync_live_card(
+                                cx, &inner, &invite.meeting_code, !item_drawn_status.content_drawn,
+                            );
+                            (card, ItemDrawnStatus::both_drawn())
+                        }
                         TimelineItemKind::Event(event_tl_item) => match event_tl_item.content() {
                             TimelineItemContent::MsgLike(msg_like_content) => {
                                 if (tl_state.kind.thread_root_event_id().is_none()

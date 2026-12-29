@@ -9,11 +9,11 @@
 //! [`NavigationBarButton`](crate::shared::navigation_bar_button::NavigationBarButton)
 //! base widget, which provides hover and "selected" background animations.
 //!
-//! Mobile uses five persistent roots: Chats, Agents, Contacts, Discover, and Me.
+//! Mobile uses six persistent roots: Chats, Agents, Meetings, Contacts, Discover, and Me.
 //! Room navigation pushes above these roots and preserves the selected tab.
 //!
 //! The order in Desktop view (vertically from top to bottom) is:
-//! 1. Chats (all rooms) and Agents, the two primary items
+//! 1. Chats (all rooms), Agents and Meetings
 //! 2. (empty space) — or, while "More" is open, the SpacesBar followed by
 //!    Contacts, Moments, Mini apps and File Transfer (see `navigation_tab_bar_more`)
 //! 3. More
@@ -116,6 +116,8 @@ impl Widget for NavigationTabBar {
             for (id, tab) in [
                 (ids!(chats_tab), SelectedTab::Home),
                 (ids!(agents_tab), SelectedTab::Agents),
+                (ids!(meetings_tab), SelectedTab::Meetings),
+                (ids!(meetings_button), SelectedTab::Meetings),
                 (ids!(contacts_tab), SelectedTab::Contacts),
                 (ids!(discover_tab), SelectedTab::Discover),
                 (ids!(me_tab), SelectedTab::Me),
@@ -176,6 +178,16 @@ impl Widget for NavigationTabBar {
         // has not been styled yet.
         if tab_changed || variant_changed || mobile_needs_palette {
             self.apply_selected_tab(cx, None);
+            let meetings = self.selected_tab == SelectedTab::Meetings;
+            self.view.navigation_bar_button(cx, ids!(meetings_button)).set_selected(cx, meetings);
+            let mobile = self.view.navigation_bar_button(cx, ids!(meetings_tab));
+            if !mobile.is_empty() {
+                mobile.set_selected(cx, meetings);
+                let color = if meetings { self.appearance.accent } else { self.appearance.ink };
+                let mut icon = self.view.icon(cx, ids!(meetings_tab.icon));
+                script_apply_eval!(cx, icon, {draw_icon +: {color: #(color)}});
+                self.view.label(cx, ids!(meetings_tab.label)).set_text_color(cx, color);
+            }
             self.applied_tab_after_draw = Some(self.selected_tab.clone());
         }
         self.apply_approval_alert(cx);
@@ -184,9 +196,10 @@ impl Widget for NavigationTabBar {
         let lang = crate::i18n::language();
         if self.applied_tooltips_lang != Some(lang) {
             self.applied_tooltips_lang = Some(lang);
-            let primary: [(&[LiveId; 1], &str); 3] = [
+            let primary: [(&[LiveId; 1], &str); 4] = [
                 (ids!(home_button), "Chats"),
                 (ids!(agent_button), "Agents"),
+                (ids!(meetings_button), "Meetings"),
                 (ids!(more_button), "More"),
             ];
             for (id, english) in primary.into_iter().chain(more::MORE_ITEMS) {
@@ -206,6 +219,7 @@ pub enum SelectedTab {
     #[default]
     Home,
     Agents,
+    Meetings,
     Contacts,
     Discover,
     Me,
@@ -292,4 +306,61 @@ pub enum NavigationBarAction {
     ToggleSpacesBar,
     /// Collapse or expand the entire desktop left sidebar (navigation rail + rooms list).
     SetSidebarCollapsed(bool),
+}
+
+#[test]
+fn meetings_integration_primary_targets_follow_agents_and_open_the_hub() {
+    use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+    use crate::shared::navigation_bar_button::NavigationBarButtonAction;
+    for mobile in [false, true] {
+        let size = if mobile { dvec2(390., 844.) } else { dvec2(1280., 520.) };
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.display_context.screen_size = size;
+        let mut bar = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, {mod.widgets.NavigationTabBar {}});
+            NavigationTabBar::script_from_value(vm, value)
+        });
+        if mobile {
+            bar.apply_view_mode(ViewModeOverride::ForceNarrow);
+        }
+        let pass = DrawPass::new(&mut cx);
+        pass.set_size(&mut cx, size);
+        let mut list = DrawList2d::new(&mut cx);
+        let event = DrawEvent { redraw_all: true, ..Default::default() };
+        {
+            let mut draw = CxDraw::new(&mut cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(size, if mobile { Layout::flow_down() } else { Layout::flow_right() });
+            bar.draw_walk_all(&mut cx2d, &mut Scope::empty(), Walk {
+                width: Size::Fixed(if mobile { size.x } else { 76. }),
+                height: if mobile { Size::fit() } else { Size::Fixed(size.y) },
+                ..Default::default()
+            });
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        }
+        let (agents, meetings) = if mobile {
+            (ids!(agents_tab), ids!(meetings_tab))
+        } else {
+            (ids!(agent_button), ids!(meetings_button))
+        };
+        let previous = bar.view.widget(&cx, agents).area().rect(&cx);
+        let target = bar.view.widget(&cx, meetings).area().rect(&cx);
+        assert!(target.size.y >= 43.5 && target.size.x >= 60., "{target:?}");
+        if mobile {
+            assert!(target.pos.x >= previous.pos.x + previous.size.x - 0.5);
+        } else {
+            assert!(target.pos.y >= previous.pos.y + previous.size.y - 0.5);
+        }
+        let uid = bar.view.navigation_bar_button(&mut cx, meetings).widget_uid();
+        let click = cx.capture_actions(|cx| cx.widget_action(uid, NavigationBarButtonAction::Clicked));
+        let actions = cx.capture_actions(|cx| bar.handle_event(cx, &Event::Actions(click), &mut Scope::empty()));
+        assert!(actions.iter().any(|a| matches!(a.downcast_ref(),
+            Some(NavigationBarAction::GoToTab(SelectedTab::Meetings)))));
+    }
 }

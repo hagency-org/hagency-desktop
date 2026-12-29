@@ -109,7 +109,6 @@ pub(crate) fn parse(url: &str) -> Option<Result<Link, String>> {
     })())
 }
 /// A request to display the meeting lobby. Only the server can authenticate credentials.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, PartialEq, Eq)]
 pub struct MeetDeepLinkRequested {
     pub meeting_code: String,
@@ -130,7 +129,6 @@ impl fmt::Debug for MeetDeepLinkRequested {
 static PENDING_MEET: Mutex<Option<MeetDeepLinkRequested>> = Mutex::new(None);
 
 /// Consume once when the UI is ready, including on cold launch before a Cx exists.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn take_pending_meet_deep_link() -> Option<MeetDeepLinkRequested> {
     PENDING_MEET
         .lock()
