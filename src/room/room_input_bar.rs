@@ -3506,6 +3506,7 @@ mod composer_send_tests {
                                 ),
                             ),
                             files: Vec::new(),
+                            ..Default::default()
                         },
                     ),
                 },
@@ -3606,6 +3607,7 @@ mod composer_send_tests {
                                 ),
                             ),
                             files: Vec::new(),
+                            ..Default::default()
                         },
                     ),
                 },
@@ -3637,6 +3639,7 @@ mod composer_send_tests {
                             text: Some("hello".into()),
                             image: None,
                             files: Vec::new(),
+                            ..Default::default()
                         },
                     ),
                 },
@@ -3731,6 +3734,7 @@ mod composer_send_tests {
                             ),
                         ),
                         files: Vec::new(),
+                        ..Default::default()
                     },
                 ),
             },

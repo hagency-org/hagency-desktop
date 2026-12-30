@@ -932,7 +932,7 @@ mod discover_tests {
 
         let draw_both = |cx: &mut Cx, entry: &mut RoomsListEntryContent, hub: &mut MobileHub| -> (Vec4f, Vec4f) {
             let size = dvec2(390.0, 700.0);
-            let mut run_one = |cx: &mut Cx, draw_fn: &mut dyn FnMut(&mut Cx2d)| -> (DrawPass, DrawList2d) {
+            let run_one = |cx: &mut Cx, draw_fn: &mut dyn FnMut(&mut Cx2d)| -> (DrawPass, DrawList2d) {
                 cx.redraw_all();
                 let pass = DrawPass::new(cx);
                 pass.set_size(cx, size);

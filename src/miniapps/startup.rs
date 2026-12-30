@@ -354,7 +354,7 @@ mod tests {
             let (mut cx, _panel, _tmp) = fixture();
             crate::i18n::set_language(&mut cx, lang);
             let diagnostics =
-                makepad_widgets::splash::validate_splash_body_with_host_io(&mut cx, &pkg.source);
+                makepad_widgets::splash::validate_splash_body(&mut cx, &pkg.source, false);
             assert!(
                 diagnostics.is_empty(),
                 "Space Pulse v2 validation failed in {lang:?}: {diagnostics:?}"

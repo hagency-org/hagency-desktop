@@ -471,7 +471,7 @@ mod tests {
         for style in [DesktopStyle::Ios, DesktopStyle::Android] {
             for width in [235.0, 170.0] {
                 let mut cx = Cx::new(Box::new(|_, _| {}));
-                let mut card = cx.with_vm(|vm| {
+                let card = cx.with_vm(|vm| {
                     desktop_style::install(vm, crate::theme::Selection::default().stylesheet(style));
                     makepad_widgets::script_mod(vm);
                     crate::app::register_widgets(vm);
