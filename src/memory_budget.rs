@@ -370,8 +370,8 @@ fn texture_gpu_bytes(cx: &mut Cx, texture: &Texture) -> u64 {
 fn release_texture_now(cx: &mut Cx, texture: Texture) {
     texture.release(cx);
     match texture.get_format(cx) {
-        TextureFormat::VecBGRAu8_32 { data, .. }
-        | TextureFormat::VecMipBGRAu8_32 { data, .. } => *data = None,
+        TextureFormat::VecBGRAu8_32 { data, .. } => *data = None,
+        TextureFormat::VecMipBGRAu8_32 { data, .. } => *data = None,
         _ => {}
     }
 }
@@ -2162,7 +2162,11 @@ mod completion_tests {
             assert_eq!(texture.discards_cpu_after_upload(&cx), desktop && !animated);
             let rebound = texture.clone();
             match texture.get_format(&mut cx) {
-                TextureFormat::VecBGRAu8_32 { data, .. } | TextureFormat::VecMipBGRAu8_32 { data, .. } => {
+                TextureFormat::VecBGRAu8_32 { data, .. } => {
+                    assert!(data.is_some(), "submission must still see upload data");
+                    if desktop && !animated { *data = None; } // simulate the HAL post-submit step
+                }
+                TextureFormat::VecMipBGRAu8_32 { data, .. } => {
                     assert!(data.is_some(), "submission must still see upload data");
                     if desktop && !animated { *data = None; } // simulate the HAL post-submit step
                 }

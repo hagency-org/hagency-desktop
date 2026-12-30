@@ -891,7 +891,8 @@ impl ImageViewer {
             if let Some(texture) = self.texture.take() {
                 texture.release(cx);
                 match texture.get_format(cx) {
-                    TextureFormat::VecBGRAu8_32 {data, ..} | TextureFormat::VecMipBGRAu8_32 {data, ..} => *data = None,
+                    TextureFormat::VecBGRAu8_32 {data, ..} => *data = None,
+                    TextureFormat::VecMipBGRAu8_32 {data, ..} => *data = None,
                     _ => {}
                 }
             }
