@@ -54,7 +54,7 @@ let collect=fn(value){
     }
 }
 let has=fn(text){for value in texts {if value == text {return true}} return false}
-let button=fn(id){let found=nil for key value in buttons {if key == id {found=value}} return found}
+let button=fn(id){let found=nil for key value in buttons {if key.to_string() == id {found=value}} return found}
 H.ready=true H.entry_role="owner" H.busy=false H.command=nil H.notice=""
 H.page="execution_policy" H.policy_resource="resource" H.policy_engagement="engagement" H.policy_after="" H.policy_list=nil H.policy_detail=nil H.policy_draft=nil H.policy_mode="detail" H.ack=nil H.needs_signin=false
 A.open_resource=fn(id){H.page="resource_detail" H.resource_id=id}

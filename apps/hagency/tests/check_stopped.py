@@ -41,7 +41,7 @@ let collect=fn(value){
     }
 }
 let has=fn(text){for value in texts {if value == text {return true}} return false}
-let button=fn(id){let found=nil for key value in buttons {if key == id {found=value}} return found}
+let button=fn(id){let found=nil for key value in buttons {if key.to_string() == id {found=value}} return found}
 '''
 fixture='''
 H.page="stopped_task" H.stopped_resource="resource" H.stopped_engagement="engagement" H.stopped_dispatch="dispatch" H.stopped_workspace="" H.stopped_after="" H.stopped_offset=0 H.stopped_detail=nil H.stopped_review=nil H.stopped_result=nil H.stopped_list=nil H.stopped_mode="inspect" H.stopped_action="" H.stopped_note="" H.stopped_instruction="" H.stopped_check="" H.stopped_extra="" H.ack=nil

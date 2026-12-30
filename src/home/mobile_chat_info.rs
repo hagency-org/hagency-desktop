@@ -4008,6 +4008,7 @@ mod information_target_tests {
                     info.handle_event(cx, event, &mut Scope::empty());
                 }
             }));
+            cx.mark_started();
             let mut info = cx.with_vm(|vm| {
                 makepad_widgets::script_mod(vm);
                 crate::app::register_widgets(vm);

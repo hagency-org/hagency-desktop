@@ -28,7 +28,7 @@ let collect=fn(value){
     for i key child in value {let k=key.to_string() if k!="" && k!="0" && child.is_object() {found[k]=child} collect(child)}
 }
 let has=fn(text){for value in texts {if value == text {return true}} return false}
-let widget=fn(id){let out=nil for key value in found {if key == id {out=value}} return out}
+let widget=fn(id){let out=nil for key value in found {if key.to_string() == id {out=value}} return out}
 let render=fn(){texts=[] found={} collect(View{@@SECTION@@}) collect(View{@@BAR@@})}
 '''
 OBSERVED = '''H.resource_detail={protocol:"hagency-management-v1" observedAtMs:1000 choices:[] editing:{allowed:false reason:"contribution_history_not_proven"} resource:{id:"resource_1" framework:"codex" model:"Model with a long descriptive name" reasoning:"high" capabilities:["coding","documentation"] published:false budget:{remainingTokens:nil pool:{ceiling:5000 period:"monthly" committed:300}} usage:{spent:nil spend_period_key:nil}}}'''

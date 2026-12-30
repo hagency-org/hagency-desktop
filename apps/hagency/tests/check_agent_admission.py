@@ -42,7 +42,7 @@ let collect=fn(value){
     }
 }
 let has=fn(text){for value in texts {if value == text {return true}} return false}
-let button=fn(id){let found=nil for key value in buttons {if key == id {found=value}} return found}
+let button=fn(id){let found=nil for key value in buttons {if key.to_string() == id {found=value}} return found}
 let readiness={projectId:"project" projectName:"Project Alpha" managerMxid:"@manager:test" administratorMxid:"@manager:test" canViewRequests:true canRequest:true blockingReason:nil requestContext:{setupId:"setup" setupRevision:3 setupBindingRevision:2 authorityRevision:4 allocationId:"allocation" allocationRevision:5 allocationReceiptDigest:"digest" requestedTokenLimit:700 nativeAvailableTokens:nil periodKey:"2026-10" periodStartMs:1 periodEndMs:2 capabilities:["coding","documentation"] toolModes:["none"]}}
 let agent={id:"request" projectId:"project" projectName:"Project Alpha" managerMxid:"@manager:test" administratorMxid:"@manager:test" definition:{name:"Writer" capability:"documentation" description:"Draft articles" toolMode:"none"} requestedTokens:100 periodKey:"2026-10" state:"pending_approval" revision:6 authorityRevision:4 canApprove:false canReject:false canCancel:true blockingReason:nil executionAvailable:false}
 '''
@@ -97,7 +97,7 @@ let collect=fn(value){
     }
 }
 let has=fn(text){for value in texts {if value == text {return true}} return false}
-let button=fn(id){let found=nil for key value in buttons {if key == id {found=value}} return found}
+let button=fn(id){let found=nil for key value in buttons {if key.to_string() == id {found=value}} return found}
 let readiness={projectId:"project" projectName:"Project Alpha" managerMxid:"@manager:test" administratorMxid:"@manager:test" canViewRequests:true canRequest:true blockingReason:nil requestContext:{setupId:"setup" setupRevision:3 setupBindingRevision:2 authorityRevision:4 allocationId:"allocation" allocationRevision:5 allocationReceiptDigest:"digest" requestedTokenLimit:700 nativeAvailableTokens:nil periodKey:"2026-10" periodStartMs:1 periodEndMs:2 capabilities:["coding","documentation"] toolModes:["none"]}}
 let agent={id:"request" projectId:"project" projectName:"Project Alpha" managerMxid:"@manager:test" administratorMxid:"@manager:test" definition:{name:"Writer" capability:"documentation" description:"Draft articles" toolMode:"none"} requestedTokens:100 periodKey:"2026-10" state:"pending_approval" revision:6 authorityRevision:4 canApprove:false canReject:false canCancel:true blockingReason:nil executionAvailable:false}
 '''

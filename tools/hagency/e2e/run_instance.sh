@@ -17,7 +17,7 @@ if [ "${2:-}" != keep ]; then rm -rf "$DIR"; fi
 mkdir -p "$DIR/data" "$DIR/daemon"; chmod 700 "$DIR"
 rm -f "$DIR/authorization-url"
 cd "$APP"
-export MAKEPAD_RUN_ALLOW_C=1 MAKEPAD_RUN_TRUST_PROC_MACROS=1 RUST_MIN_STACK=16777216
+export RELAX_TRUST_PROC_MACROS=1 RUST_MIN_STACK=16777216
 export MAKEPAD_HIDE_WINDOWS=1 MAKEPAD_NO_FOCUS=1
 export HAGENCY_DESKTOP_DATA_DIR="$DIR/data" HAGENCY_OWNER_DAEMON_HOME="$DIR/daemon"
 export HAGENCY_NATIVE_CREDENTIAL_IO=development-files HAGENCY_INSTRUMENT_LOGIN_URL="$DIR/authorization-url"

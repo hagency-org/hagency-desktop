@@ -58,7 +58,7 @@ enum Observed {
 fn action_context() -> (Cx, Arc<StdMutex<Vec<Observed>>>) {
     let captured = Arc::new(StdMutex::new(Vec::new()));
     let output = captured.clone();
-    let cx = Cx::new(Box::new(move |_, event| {
+    let mut cx = Cx::new(Box::new(move |_, event| {
         if let Event::Actions(actions) = event {
             for action in actions.iter() {
                 let value = match action.downcast_ref::<LogoutAction>() {
@@ -81,6 +81,7 @@ fn action_context() -> (Cx, Arc<StdMutex<Vec<Observed>>>) {
             }
         }
     }));
+    cx.mark_started();
     (cx, captured)
 }
 

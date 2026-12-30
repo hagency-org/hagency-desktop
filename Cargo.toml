@@ -224,6 +224,8 @@ webpki-root-certs = "1"
 # AWS-LC has no pregenerated ABI bindings for OpenHarmony.
 [target.'cfg(target_env = "ohos")'.dependencies]
 aws-lc-rs = { version = "1.13", features = ["bindgen"] }
+# Chain rinx's #[napi] exports (napi_register_module_v1) into libmakepad.so's N-API module.
+makepad-hal = { path = ".sources/makepad/platform/hal", features = ["ohos-napi-exports"] }
 napi-derive-ohos = "0.0.9"
 napi-ohos = "0.1.3"
 

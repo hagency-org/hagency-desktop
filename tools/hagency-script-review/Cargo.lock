@@ -14,10 +14,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "makepad-alloc-phase"
-version = "1.0.0"
-
-[[package]]
 name = "makepad-error-log"
 version = "1.0.0"
 dependencies = [
@@ -43,7 +39,8 @@ name = "makepad-live-id"
 version = "1.0.0"
 dependencies = [
  "makepad-live-id-macros",
- "makepad-relax-api",
+ "makepad-thread-local",
+ "relax-api",
 ]
 
 [[package]]
@@ -100,32 +97,6 @@ name = "makepad-regex"
 version = "0.1.0"
 
 [[package]]
-name = "makepad-relax"
-version = "1.0.0"
-
-[[package]]
-name = "makepad-relax-api"
-version = "1.0.0"
-dependencies = [
- "makepad-alloc-phase",
- "makepad-relax-api-macro",
-]
-
-[[package]]
-name = "makepad-relax-api-macro"
-version = "1.0.0"
-dependencies = [
- "makepad-relax-api-macro-impl",
-]
-
-[[package]]
-name = "makepad-relax-api-macro-impl"
-version = "1.0.0"
-dependencies = [
- "makepad-micro-proc-macro",
-]
-
-[[package]]
 name = "makepad-script"
 version = "1.0.0"
 dependencies = [
@@ -135,10 +106,12 @@ dependencies = [
  "makepad-live-id",
  "makepad-math",
  "makepad-regex",
- "makepad-relax",
- "makepad-relax-api",
  "makepad-script-derive",
  "makepad-shader",
+ "makepad-stack-budget",
+ "makepad-thread-local",
+ "relax-api",
+ "relax-attr",
 ]
 
 [[package]]
@@ -161,5 +134,47 @@ name = "makepad-shader"
 version = "1.0.0"
 dependencies = [
  "makepad-live-id",
- "makepad-relax-api",
+ "relax-api",
 ]
+
+[[package]]
+name = "makepad-stack-budget"
+version = "0.1.0"
+
+[[package]]
+name = "makepad-thread-local"
+version = "1.0.0"
+
+[[package]]
+name = "relax-api"
+version = "1.0.0"
+dependencies = [
+ "makepad-thread-local",
+ "relax-api-macro",
+ "relax-api-phase",
+]
+
+[[package]]
+name = "relax-api-macro"
+version = "1.0.0"
+dependencies = [
+ "relax-api-macro-impl",
+]
+
+[[package]]
+name = "relax-api-macro-impl"
+version = "1.0.0"
+dependencies = [
+ "makepad-micro-proc-macro",
+]
+
+[[package]]
+name = "relax-api-phase"
+version = "1.0.0"
+dependencies = [
+ "makepad-thread-local",
+]
+
+[[package]]
+name = "relax-attr"
+version = "1.0.0"

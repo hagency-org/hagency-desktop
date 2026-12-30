@@ -70,11 +70,11 @@ itself and refuses a program whose makepad tree differs, so rebuild it whenever 
 
 ## Run
 
-    export MAKEPAD_RUN_ALLOW_C=1 MAKEPAD_RUN_TRUST_PROC_MACROS=1
+    export RELAX_TRUST_PROC_MACROS=1
     .sources/makepad/target/release/makepad run --allow-c rinx
 
-- `MAKEPAD_RUN_ALLOW_C=1` / `--allow-c`: dependencies with C or Swift build steps link natively.
-- `MAKEPAD_RUN_TRUST_PROC_MACROS=1`: third-party proc macros run unsandboxed, as cargo runs them.
+- `--allow-c`: dependencies with C or Swift build steps link natively (`MAKEPAD_RUN_ALLOW_C` is ignored).
+- `RELAX_TRUST_PROC_MACROS=1`: third-party proc macros and build scripts run unsandboxed, as cargo runs them.
 - A development run should not share state with an installed Hagency Desktop. Give it its own
   `HAGENCY_DESKTOP_DATA_DIR` and `HAGENCY_OWNER_DAEMON_HOME`, and do not use hosting Setup from
   it: Setup replaces the owner-daemon LaunchAgent, which on a machine with the installed app is
@@ -199,8 +199,8 @@ The owner daemon (`rinx daemon run`: it holds the owner database and runs the Ag
 under the runner like the window does:
 
     cargo build --bin hagency          # once: a native binary for the helper processes
-    export MAKEPAD_RUN_ALLOW_C=1 MAKEPAD_RUN_TRUST_PROC_MACROS=1 RUST_MIN_STACK=16777216
-    export HAGENCY_NATIVE_HELPER=$PWD/target/debug/hagency MAKEPAD_RUN_INSPECT=0
+    export RELAX_TRUST_PROC_MACROS=1 RUST_MIN_STACK=16777216
+    export HAGENCY_NATIVE_HELPER=$PWD/target/debug/hagency RELAX_INSPECT=0
     ulimit -n 10240
     run=".sources/makepad/target/release/makepad run --no-live --allow-c rinx
          --features development-native-helper --"
@@ -214,7 +214,7 @@ under the runner like the window does:
   the helper from `HAGENCY_NATIVE_HELPER` instead, an absolute path to a native build of this
   program (a cargo build of this folder, or an installed app of the same line). Without the
   feature the variable is never read; distributed builds are made without it.
-- `MAKEPAD_RUN_INSPECT=0` switches the runner's debug socket off. That socket accepts changes
+- `RELAX_INSPECT=0` switches the runner's debug socket off. That socket accepts changes
   to running code (`eval`, a probe with `mutate=1`), and the sandbox of a shared run does not
   keep a process from local sockets. A daemon that serves other people's runs must not have it.
 - `--no-live` switches hot reload off. For a daemon that serves real Agents, run it from a

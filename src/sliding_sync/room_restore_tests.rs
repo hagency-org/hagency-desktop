@@ -43,6 +43,7 @@ impl Fixture {
         let mut cx = Cx::new(Box::new(move |cx, event| {
             events.borrow().handle_event(cx, event, &mut Scope::empty());
         }));
+        cx.mark_started();
         let screen = cx.with_vm(|vm| {
             makepad_widgets::script_mod(vm);
             crate::app::register_widgets(vm);

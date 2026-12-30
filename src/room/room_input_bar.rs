@@ -3159,6 +3159,7 @@ mod composer_send_tests {
             } else {
                 VirtualKeyboardEvent::WillHide {time: 0.0, height, duration: 0.0, ease: Ease::Linear}
             };
+            cx.keyboard.note_virtual_keyboard_event(&keyboard);
             body.handle_event(&mut cx, &Event::VirtualKeyboard(keyboard), &mut Scope::empty());
             cx.redraw_all();
             {
@@ -3506,6 +3507,7 @@ mod composer_send_tests {
                                 ),
                             ),
                             files: Vec::new(),
+                            ..Default::default()
                         },
                     ),
                 },
@@ -3606,6 +3608,7 @@ mod composer_send_tests {
                                 ),
                             ),
                             files: Vec::new(),
+                            ..Default::default()
                         },
                     ),
                 },
@@ -3637,6 +3640,7 @@ mod composer_send_tests {
                             text: Some("hello".into()),
                             image: None,
                             files: Vec::new(),
+                            ..Default::default()
                         },
                     ),
                 },
@@ -3731,6 +3735,7 @@ mod composer_send_tests {
                             ),
                         ),
                         files: Vec::new(),
+                        ..Default::default()
                     },
                 ),
             },

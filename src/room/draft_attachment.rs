@@ -670,6 +670,7 @@ mod tests {
             text: Some(png_path_str.clone()),
             image: Some(ClipboardImage::Png(Arc::new(vec![137, 80, 78, 71]))),
             files: Vec::new(),
+            ..Default::default()
         };
         assert!(matches!(
             extract_clipboard_image_sources(&png_with_text),
@@ -689,6 +690,7 @@ mod tests {
                 url: webp_url,
                 path: webp_path_str,
             }],
+            ..Default::default()
         };
         assert!(matches!(
             extract_clipboard_image_sources(&files_with_text),
@@ -701,6 +703,7 @@ mod tests {
             text: Some("hello world".into()),
             image: None,
             files: Vec::new(),
+            ..Default::default()
         };
         assert!(extract_clipboard_image_sources(&pure_text).is_none());
 
@@ -710,6 +713,7 @@ mod tests {
             text: Some(png_path_str),
             image: None,
             files: Vec::new(),
+            ..Default::default()
         };
         assert!(extract_clipboard_image_sources(&plain_path).is_none());
     }
@@ -732,6 +736,7 @@ mod tests {
             text: Some("Screenshot 01.png".into()),
             image: Some(ClipboardImage::Png(Arc::new(icon.into_inner()))),
             files: vec![file(&dir.path().join("missing.png")), file(&shot)],
+            ..Default::default()
         };
         let source = extract_clipboard_image_sources(&content).unwrap();
         assert!(matches!(&source, ClipboardImageSource::Paths(paths)

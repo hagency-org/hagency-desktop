@@ -703,8 +703,8 @@ fn alert_card_buttons_compile_flat_shader_and_bind_corner_radii() {
         let value = vm.eval(script! {use mod.prelude.widgets.* use mod.widgets.* RinxKeyButton{text: "Base"}});
         let widget = WidgetRef::script_from_value(vm, value);
         widget
-            .borrow::<crate::miniapps::design::MiniAppButton>()
-            .and_then(|b| b.draw_bg.draw_vars.draw_shader_id)
+            .borrow_mut::<crate::miniapps::design::MiniAppButton>()
+            .and_then(|mut b| b.draw_bg.draw_vars.shader_id_in(vm))
             .expect("base RinxKeyButton shader compiled")
     });
     assert_eq!(shader_error::take(), None, "unexpected shader error during fixture setup");
