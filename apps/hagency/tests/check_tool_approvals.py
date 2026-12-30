@@ -51,7 +51,7 @@ let collect=fn(value){
     }
 }
 let has=fn(text){for value in texts {if value == text {return true}} return false}
-let button=fn(id){let found=nil for key value in buttons {if key == id {found=value}} return found}
+let button=fn(id){let found=nil for key value in buttons {if key.to_string() == id {found=value}} return found}
 '''
 fixture='''
 H.page="tool_grants" H.tool_resource="resource" H.tool_engagement="engagement" H.tool_after="" H.tool_kind="rules" H.tool_page=nil H.tool_draft=nil H.tool_result=nil H.needs_signin=false H.ack=nil H.tool_selected=nil H.tool_request_id=""

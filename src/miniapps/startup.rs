@@ -384,6 +384,7 @@ mod tests {
         settings.grant_space_pulse_host();
         std::fs::create_dir_all(&settings.jail_root).unwrap();
         crate::miniapps::sandbox::apply(&card, &mut cx, &settings);
+        card.set_host_tag(&mut cx, Some(crate::system_apps::SPACE_PULSE_ID.to_owned()));
 
         let probe_suffix = r##"
 let test_space_pulse_v2_inner = fn() {
@@ -873,6 +874,7 @@ let probe_parse_clipped_v2 = fn() {
         let (mut cx, mut panel, _directory) = fixture();
         panel.lease = Some(lease());
         let card = panel.view.splash(&cx, ids!(card));
+        card.set_host_tag(&mut cx, Some("hagency-test".to_owned()));
         card.set_host_caps(&mut cx, vec!["fixture.pending".into()]);
         panel.install_script_source(&mut cx, r#"
 width: Fill height: Fill flow: Down spacing: 16
@@ -924,17 +926,17 @@ host.request("fixture.pending", {}, fn(result){ ui.content.reply.set_text("origi
         panel.refresh_script_language(&mut cx, crate::i18n::Language::Chinese);
         panel.refresh_script_language(&mut cx, crate::i18n::Language::Chinese);
         cx.handle_script_tasks(); // JIT PORT: upstream drains script tasks through Cx
-        assert_eq!(card.borrow().unwrap().view.label(&cx, ids!(content.status)).text(), "zh-CN:1");
+        assert_eq!(card.label(&cx, ids!(content.status)).text(), "zh-CN:1");
         assert_eq!(card.isolate_heap_key(&mut cx), Some(heap));
         assert_eq!(draft.widget_uid(), draft_uid);
         assert_eq!(draft.text(), "User draft 中文 {count}");
         assert!(take_splash_host_requests_for(&[heap]).is_empty());
         splash_host_respond(&mut cx, heap, original[0].req_id, Ok("{}"));
         cx.handle_script_tasks(); // JIT PORT: upstream drains script tasks through Cx
-        assert_eq!(card.borrow().unwrap().view.label(&cx, ids!(content.reply)).text(), "original reply");
+        assert_eq!(card.label(&cx, ids!(content.reply)).text(), "original reply");
         panel.refresh_script_language(&mut cx, crate::i18n::Language::English);
         cx.handle_script_tasks(); // JIT PORT: upstream drains script tasks through Cx
-        assert_eq!(card.borrow().unwrap().view.label(&cx, ids!(content.status)).text(), "en:2");
+        assert_eq!(card.label(&cx, ids!(content.status)).text(), "en:2");
         assert_eq!(draft.text(), "User draft 中文 {count}");
         assert!(take_splash_host_requests_for(&[heap]).is_empty());
         card.set_text(&mut cx, "");
@@ -1026,6 +1028,7 @@ let on_app_locale_changed = fn(locale){
         let (mut cx, mut panel, _directory) = fixture();
         panel.lease = Some(lease());
         let card = panel.view.splash(&cx, ids!(card));
+        card.set_host_tag(&mut cx, Some("hagency-test".to_owned()));
         card.set_host_caps(&mut cx, vec!["fixture.pending".into()]);
         panel.install_script_source(&mut cx, r#"
 width: Fill height: Fill flow: Down
@@ -1061,14 +1064,14 @@ host.request("fixture.pending",{},fn(result){ui.content.reply.set_text("original
         panel.notify_script_visibility(&mut cx,false);
         panel.notify_script_visibility(&mut cx,true);
         cx.handle_script_tasks(); // JIT PORT: upstream drains script tasks through Cx
-        assert_eq!(card.borrow().unwrap().view.label(&cx,ids!(content.status)).text(),"visible:2");
+        assert_eq!(card.label(&cx, ids!(content.status)).text(), "visible:2");
         assert_eq!(card.isolate_heap_key(&mut cx),Some(heap));
         assert_eq!(draft.widget_uid(),uid);
         assert_eq!(draft.text(),"retained typed 中文");
         assert!(take_splash_host_requests_for(&[heap]).is_empty(),"visibility cannot replay startup");
         splash_host_respond(&mut cx,heap,pending[0].req_id,Ok("{}"));
         cx.handle_script_tasks(); // JIT PORT: upstream drains script tasks through Cx
-        assert_eq!(card.borrow().unwrap().view.label(&cx,ids!(content.reply)).text(),"original reply");
+        assert_eq!(card.label(&cx, ids!(content.reply)).text(), "original reply");
         card.set_text(&mut cx,"");
     }
 
@@ -1378,6 +1381,7 @@ let follow_up = fn(tag){fs.write("result", state.workspace + ":" + tag)}
         let card = panel.view.splash(&cx, ids!(card));
         card.set_sandbox_dir(&mut cx, Some(directory.path().join("sandbox")));
         card.set_storage_quota(&mut cx, Some(1024 * 1024));
+        card.set_host_tag(&mut cx, Some("hagency-test".to_owned()));
         card.set_host_caps(&mut cx, manifest.capabilities.clone());
         card.set_policy(&mut cx, Some(vec![]), Some(50_000_000));
         card.set_time_budget(&mut cx, Some(SYSTEM_APP_TIME_BUDGET));
@@ -1402,6 +1406,7 @@ let follow_up = fn(tag){fs.write("result", state.workspace + ":" + tag)}
         });
         card.set_sandbox_dir(&mut cx, Some(directory.path().join("sandbox")));
         card.set_storage_quota(&mut cx, Some(1024 * 1024));
+        card.set_host_tag(&mut cx, Some("hagency-test".to_owned()));
         card.set_host_caps(&mut cx, manifest.capabilities);
         card.set_policy(&mut cx, Some(vec![]), Some(50_000_000));
         card.set_time_budget(&mut cx, Some(SYSTEM_APP_TIME_BUDGET));
@@ -1672,6 +1677,7 @@ let cf_assert_ready_and_noop_timer = fn(){{
             });
             card.set_sandbox_dir(&mut cx, Some(directory.path().join(format!("sb-{cn}"))));
             card.set_storage_quota(&mut cx, Some(1024 * 1024));
+            card.set_host_tag(&mut cx, Some("hagency-test".to_owned()));
             card.set_host_caps(&mut cx, manifest.capabilities.clone());
             card.set_policy(&mut cx, Some(vec![]), Some(50_000_000));
             card.set_time_budget(&mut cx, Some(SYSTEM_APP_TIME_BUDGET));

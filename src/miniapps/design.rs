@@ -703,6 +703,7 @@ impl Widget for MiniAppPullDown {
 }
 script_mod! {
         use mod.prelude.widgets.*
+        use mod.res.crate_resource
         mod.widgets.RinxAmountSlider =set_type_default() do #(MiniAppAmountSlider::register_widget(vm)) {
             // The whole chain, nearest first; see RinxKeyButton below.
             ..mod.widgets.Slider,

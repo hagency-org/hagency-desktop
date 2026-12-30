@@ -124,6 +124,8 @@ for page in ["execution_policy","personal_agent"] {
  for lang in ['en','zh-CN']:
   for name,test in CASES.items():
    path=a.output/f'{lang}-{name}.splash';path.write_text(fixture(source+'\nmod.web_actions=A\n',lang)+SETUP+test+'\ntrue\n')
-   r=subprocess.run([str(a.vm.resolve()),'eval',str(path)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True);path.with_suffix('.log').write_text(r.stdout);results.append({'language':lang,'case':name,'passed':r.returncode==0})
+   r=subprocess.run([str(a.vm.resolve()),'eval',str(path)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True);path.with_suffix('.log').write_text(r.stdout)
+   if r.returncode!=0:print(f'FAIL {lang}-{name}:\n{r.stdout}',flush=True)
+   results.append({'language':lang,'case':name,'passed':r.returncode==0})
  (a.output/'report.json').write_text(json.dumps({'checks':results},indent=2)+'\n');print(json.dumps({'passed':sum(r['passed'] for r in results),'total':len(results),'failed':[r['case'] for r in results if not r['passed']]}));raise SystemExit(not all(r['passed'] for r in results))
 if __name__=='__main__':main()

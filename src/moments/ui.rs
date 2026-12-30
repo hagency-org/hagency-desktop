@@ -2098,6 +2098,7 @@ mod navigation_tests {
             } else {
                 VirtualKeyboardEvent::WillHide {time: 0.0, height, duration: 0.0, ease: Ease::Linear}
             };
+            cx.keyboard.note_virtual_keyboard_event(&vk);
             root.handle_event(&mut cx, &Event::VirtualKeyboard(vk), &mut Scope::empty());
             {
                 let event = DrawEvent {redraw_all: true, ..DrawEvent::default()};

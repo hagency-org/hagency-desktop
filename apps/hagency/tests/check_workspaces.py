@@ -54,7 +54,7 @@ let collect=fn(value){
     }
 }
 let has=fn(text){for value in texts {if value == text {return true}} return false}
-let button=fn(id){let found=nil for key value in buttons {if key == id {found=value}} return found}
+let button=fn(id){let found=nil for key value in buttons {if key.to_string() == id {found=value}} return found}
 '''
 fixture = '''
 H.page="workspace" H.workspace_resource="resource" H.workspace_id="workspace" H.workspace_after="" H.workspace_list=nil H.workspace_detail=nil H.workspace_review=nil H.workspace_mode="detail" H.workspace_files=nil H.ack=nil H.needs_signin=false

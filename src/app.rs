@@ -4058,6 +4058,7 @@ mod session_state_tests {
                     }
                 }
             }));
+            cx.mark_started();
             let mut app = super::back_navigation_tests::embedded_app(&mut cx);
             let mut alice_state = AppState::default();
             alice_state.app_prefs.send_on_enter = false;

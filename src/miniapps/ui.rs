@@ -4139,8 +4139,7 @@ mod agent_entry_tests {
         assert!(!cx.script_data.timers.timers.iter().any(|t| t.callback.heap_key() == heap));
         assert!(card.call_script_fn_with_strings(&mut cx, id!(probe), &[""]));
         let requests = take_splash_host_requests_for(&[heap]);
-        assert_eq!(requests.len(), 1);
-        assert!(requests[0].app_tag.is_empty());
+        assert!(requests.is_empty(), "revoking the host tag must block host.request while parked");
         let fresh = issue(2);
         assert!(parked.resume(&mut cx, &card, &fresh, "digest"));
         assert_eq!(card.isolate_heap_key(&mut cx), Some(heap));

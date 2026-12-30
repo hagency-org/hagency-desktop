@@ -530,6 +530,8 @@ def main():
         path.write_text(fixture(source + checks, language))
         result = subprocess.run([str(args.vm.resolve()), "root", str(path)], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         path.with_suffix(".log").write_text(result.stdout)
+        if result.returncode != 0:
+            print(f"FAIL {language}:\n{result.stdout}", flush=True)
         results.append({"language": language, "passed": result.returncode == 0})
     (args.output / "report.json").write_text(json.dumps(results, indent=2) + "\n")
     print(json.dumps(results))

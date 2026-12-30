@@ -21,7 +21,7 @@ A.submit=fn(service,args){H.calls.push({service:service args:args})}
 A.acknowledge=fn(id){H.ack=id}
 host.request=fn(service,args,done){H.calls.push({service:service args:args}) H.host_callback=done}
 let buttons={}
-let button=fn(id){for key value in buttons {if key==id{return value}} return nil}
+let button=fn(id){for key value in buttons {if key.to_string()==id{return value}} return nil}
 let collect=fn(value){if !value.is_object(){return} for i key child in value {buttons[key.to_string()]=child collect(child)}}
 '''
 
