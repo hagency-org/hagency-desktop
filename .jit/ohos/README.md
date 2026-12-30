@@ -21,13 +21,13 @@ The standalone Makepad shell owns N-API registration. Package the library as
 `#[napi]` functions. Call `rinxInitOhosEnv` before `start`. The optional Want
 launch parameters are ignored unless explicitly enabled at compile time.
 
-The preparation script reads the Desktop pin and overlays the GLES HAL, drawing
-code and matching libraries from OctoSense-org/makepad's `mate/ohos-hal` commit
-`7c349c6e2aacf258b52b032d5932b92cac7d7d25`. This keeps the Desktop fork's
-Markdown, Splash and editor APIs. Re-run preparation after dependency changes.
-The generated `.sources/makepad-ohos` and `.sources/ohos-deps` are disposable.
-Use the OHOS config only for the device target. The usual desktop command
-continues to resolve the original sources and lockfile.
+The pinned `.sources/makepad` checkout natively includes the OpenHarmony GLES
+HAL, GLSL `unpack*2x16` polyfills, launch-parameter opt-in gate, and optional
+`makepad-hal/ohos-napi-exports` chaining. The preparation script stages only the
+patched third-party dependency overlays under `.sources/ohos-deps` (disposable).
+Re-run preparation after dependency changes. Use the OHOS config only for the
+device target. The usual desktop command continues to resolve the original
+sources and lockfile.
 
 Robius location, URI launching, saving and sharing remain unsupported on this
 target. ArkTS handles mobile OAuth and private export separately. Fontique

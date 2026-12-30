@@ -86,6 +86,13 @@ name = "foldhash"
 version = "0.2.0"
 
 [[package]]
+name = "font-types"
+version = "0.12.7"
+dependencies = [
+ "bytemuck",
+]
+
+[[package]]
 name = "fxhash"
 version = "0.2.1"
 dependencies = [
@@ -126,6 +133,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "harfrust"
+version = "0.13.3"
+dependencies = [
+ "bitflags",
+ "bytemuck",
+ "once_cell",
+ "read-fonts",
+ "smallvec",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -146,7 +164,7 @@ name = "makepad-alloc-epoch"
 version = "1.0.0"
 
 [[package]]
-name = "makepad-alloc-phase"
+name = "makepad-alloc-guard"
 version = "1.0.0"
 
 [[package]]
@@ -183,10 +201,19 @@ name = "makepad-byteorder-lite"
 version = "0.1.0"
 
 [[package]]
+name = "makepad-civil-time"
+version = "0.1.0"
+
+[[package]]
+name = "makepad-core-util"
+version = "0.1.0"
+
+[[package]]
 name = "makepad-cpu-budget"
 version = "1.0.0"
 dependencies = [
- "makepad-relax-api",
+ "makepad-thread-local",
+ "relax-api",
 ]
 
 [[package]]
@@ -221,18 +248,15 @@ name = "makepad-draw"
 version = "2.0.0"
 dependencies = [
  "fxhash",
+ "harfrust",
  "makepad-font-core",
- "makepad-gif",
+ "makepad-image-decode",
  "makepad-live-id",
  "makepad-math",
  "makepad-platform",
  "makepad-svg",
- "makepad-webp",
- "makepad-zune-bmp",
  "makepad-zune-jpeg",
  "makepad-zune-png",
- "makepad-zune-qoi",
- "rustybuzz",
  "ttf-parser",
  "unicode-bidi",
  "unicode-script",
@@ -254,7 +278,7 @@ version = "0.1.0"
 name = "makepad-filesystem-watcher"
 version = "0.1.0"
 dependencies = [
- "makepad-git",
+ "makepad-git-oid",
  "makepad-windows-sys",
 ]
 
@@ -264,9 +288,10 @@ version = "1.0.0"
 dependencies = [
  "ab_glyph_rasterizer",
  "fxhash",
+ "harfrust",
  "makepad-shared-bytes",
  "makepad-zune-png",
- "rustybuzz",
+ "relax-attr",
  "sdfer",
  "ttf-parser",
  "unicode-script",
@@ -284,11 +309,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "makepad-git"
+name = "makepad-git-oid"
 version = "0.1.0"
-dependencies = [
- "makepad-fast-inflate",
-]
 
 [[package]]
 name = "makepad-gizmo"
@@ -309,21 +331,25 @@ dependencies = [
  "makepad-a11y",
  "makepad-apple-sys",
  "makepad-atspi",
+ "makepad-core-util",
  "makepad-cpu-budget",
  "makepad-dbus-wire",
  "makepad-font-core",
  "makepad-gpu-trace",
  "makepad-jni-sys",
  "makepad-key-code",
+ "makepad-lock-free",
  "makepad-math",
  "makepad-micro-serde",
  "makepad-objc-sys",
- "makepad-relax-api",
- "makepad-remote",
+ "makepad-remote-core",
+ "makepad-shader",
  "makepad-studio-protocol",
+ "makepad-thread-local",
  "makepad-vulkan",
  "makepad-windows-sys",
  "makepad-zune-jpeg",
+ "relax-api",
  "wayland-client",
  "wayland-protocols",
 ]
@@ -333,6 +359,18 @@ name = "makepad-html"
 version = "1.0.0"
 dependencies = [
  "makepad-live-id",
+]
+
+[[package]]
+name = "makepad-image-decode"
+version = "0.1.0"
+dependencies = [
+ "makepad-gif",
+ "makepad-webp",
+ "makepad-zune-bmp",
+ "makepad-zune-jpeg",
+ "makepad-zune-png",
+ "makepad-zune-qoi",
 ]
 
 [[package]]
@@ -362,7 +400,8 @@ name = "makepad-live-id"
 version = "1.0.0"
 dependencies = [
  "makepad-live-id-macros",
- "makepad-relax-api",
+ "makepad-thread-local",
+ "relax-api",
 ]
 
 [[package]]
@@ -385,6 +424,10 @@ version = "0.1.0"
 dependencies = [
  "makepad-filesystem-watcher",
 ]
+
+[[package]]
+name = "makepad-lock-free"
+version = "0.1.0"
 
 [[package]]
 name = "makepad-math"
@@ -422,19 +465,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "makepad-mp4-index"
+version = "0.1.0"
+
+[[package]]
 name = "makepad-network"
 version = "1.0.0"
 dependencies = [
  "makepad-apple-sys",
+ "makepad-base64",
+ "makepad-civil-time",
+ "makepad-core-util",
  "makepad-error-log",
  "makepad-live-id",
  "makepad-micro-serde",
+ "makepad-network-api",
+ "makepad-os-net",
+ "makepad-thread-local",
  "makepad-windows-sys",
+]
+
+[[package]]
+name = "makepad-network-api"
+version = "1.0.0"
+dependencies = [
+ "makepad-error-log",
+ "makepad-live-id",
+ "makepad-micro-serde",
 ]
 
 [[package]]
 name = "makepad-objc-sys"
 version = "1.0.0"
+
+[[package]]
+name = "makepad-os-abi"
+version = "0.1.0"
+
+[[package]]
+name = "makepad-os-net"
+version = "0.1.0"
+
+[[package]]
+name = "makepad-os-video-codec"
+version = "0.1.0"
 
 [[package]]
 name = "makepad-platform"
@@ -444,8 +518,10 @@ dependencies = [
  "foldhash",
  "makepad-a11y",
  "makepad-alloc-epoch",
+ "makepad-alloc-guard",
  "makepad-android-state",
  "makepad-apple-sys",
+ "makepad-core-util",
  "makepad-cpu-budget",
  "makepad-futures",
  "makepad-gpu-trace",
@@ -453,11 +529,13 @@ dependencies = [
  "makepad-jni-sys",
  "makepad-key-code",
  "makepad-live-reload-core",
+ "makepad-lock-free",
+ "makepad-micro-serde",
  "makepad-network",
  "makepad-objc-sys",
+ "makepad-os-abi",
  "makepad-platform-video",
  "makepad-prof-stream",
- "makepad-relax",
  "makepad-remote",
  "makepad-script",
  "makepad-script-census",
@@ -466,13 +544,15 @@ dependencies = [
  "makepad-stack",
  "makepad-studio-protocol",
  "makepad-tsdf",
+ "makepad-tween",
  "makepad-vulkan",
  "makepad-wasm-bridge",
  "makepad-web-manifest",
  "makepad-windows-sys",
  "makepad-zune-jpeg",
  "makepad-zune-png",
- "smallvec 1.15.1",
+ "relax-attr",
+ "smallvec",
 ]
 
 [[package]]
@@ -481,7 +561,9 @@ version = "1.0.0"
 dependencies = [
  "makepad-apple-sys",
  "makepad-hal",
+ "makepad-mp4-index",
  "makepad-objc-sys",
+ "makepad-os-video-codec",
  "makepad-windows-sys",
 ]
 
@@ -498,38 +580,25 @@ name = "makepad-regex"
 version = "0.1.0"
 
 [[package]]
-name = "makepad-relax"
-version = "1.0.0"
-
-[[package]]
-name = "makepad-relax-api"
-version = "1.0.0"
-dependencies = [
- "makepad-alloc-phase",
- "makepad-relax-api-macro",
-]
-
-[[package]]
-name = "makepad-relax-api-macro"
-version = "1.0.0"
-dependencies = [
- "makepad-relax-api-macro-impl",
-]
-
-[[package]]
-name = "makepad-relax-api-macro-impl"
-version = "1.0.0"
-dependencies = [
- "makepad-micro-proc-macro",
-]
-
-[[package]]
 name = "makepad-remote"
 version = "0.1.0"
 dependencies = [
+ "makepad-base64",
+ "makepad-core-util",
  "makepad-network",
+ "makepad-remote-core",
  "makepad-strict-json",
+ "makepad-thread-local",
  "makepad-toml-parser",
+ "makepad-windows-sys",
+]
+
+[[package]]
+name = "makepad-remote-core"
+version = "0.1.0"
+dependencies = [
+ "makepad-core-util",
+ "makepad-thread-local",
  "makepad-windows-sys",
 ]
 
@@ -543,18 +612,20 @@ dependencies = [
  "makepad-live-id",
  "makepad-math",
  "makepad-regex",
- "makepad-relax",
- "makepad-relax-api",
  "makepad-script-derive",
  "makepad-shader",
+ "makepad-stack-budget",
+ "makepad-thread-local",
+ "relax-api",
+ "relax-attr",
 ]
 
 [[package]]
 name = "makepad-script-census"
 version = "1.0.0"
 dependencies = [
- "makepad-relax-api",
  "makepad-script",
+ "relax-api",
 ]
 
 [[package]]
@@ -577,9 +648,10 @@ name = "makepad-script-std"
 version = "1.0.0"
 dependencies = [
  "makepad-live-id",
- "makepad-network",
- "makepad-relax-api",
+ "makepad-network-api",
  "makepad-script",
+ "makepad-thread-local",
+ "relax-api",
 ]
 
 [[package]]
@@ -587,7 +659,7 @@ name = "makepad-shader"
 version = "1.0.0"
 dependencies = [
  "makepad-live-id",
- "makepad-relax-api",
+ "relax-api",
 ]
 
 [[package]]
@@ -597,6 +669,10 @@ version = "1.0.0"
 [[package]]
 name = "makepad-stack"
 version = "1.0.0"
+
+[[package]]
+name = "makepad-stack-budget"
+version = "0.1.0"
 
 [[package]]
 name = "makepad-strict-json"
@@ -616,10 +692,10 @@ dependencies = [
 [[package]]
 name = "makepad-svg"
 version = "1.0.0"
-dependencies = [
- "makepad-html",
- "makepad-live-id",
-]
+
+[[package]]
+name = "makepad-thread-local"
+version = "1.0.0"
 
 [[package]]
 name = "makepad-toml-parser"
@@ -700,6 +776,8 @@ dependencies = [
  "makepad-derive-widget",
  "makepad-draw",
  "makepad-jobs",
+ "makepad-remote",
+ "makepad-stack-budget",
  "makepad-tween",
  "serde_json",
  "ttf-parser",
@@ -768,6 +846,7 @@ name = "makepad-widgets-rich-text"
 version = "2.0.0"
 dependencies = [
  "makepad-base64",
+ "makepad-core-util",
  "makepad-html",
  "makepad-latex-math",
  "makepad-widgets-core",
@@ -841,6 +920,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "once_cell"
+version = "1.21.3"
+
+[[package]]
 name = "pkg-config"
 version = "0.3.32"
 
@@ -872,19 +955,47 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustybuzz"
-version = "0.18.0"
+name = "read-fonts"
+version = "0.43.3"
 dependencies = [
- "bitflags",
  "bytemuck",
- "makepad-error-log",
- "smallvec 1.15.1",
- "ttf-parser",
- "unicode-bidi-mirroring",
- "unicode-ccc",
- "unicode-properties",
- "unicode-script",
+ "font-types",
+ "once_cell",
 ]
+
+[[package]]
+name = "relax-api"
+version = "1.0.0"
+dependencies = [
+ "makepad-thread-local",
+ "relax-api-macro",
+ "relax-api-phase",
+]
+
+[[package]]
+name = "relax-api-macro"
+version = "1.0.0"
+dependencies = [
+ "relax-api-macro-impl",
+]
+
+[[package]]
+name = "relax-api-macro-impl"
+version = "1.0.0"
+dependencies = [
+ "makepad-micro-proc-macro",
+]
+
+[[package]]
+name = "relax-api-phase"
+version = "1.0.0"
+dependencies = [
+ "makepad-thread-local",
+]
+
+[[package]]
+name = "relax-attr"
+version = "1.0.0"
 
 [[package]]
 name = "scoped-tls"
@@ -957,12 +1068,6 @@ name = "smallvec"
 version = "1.15.1"
 
 [[package]]
-name = "smallvec"
-version = "1.16.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0d5d4b1981b8bbbb7aed204cae5726d683d5d6ac7e74ec54122ea28f315e7c8"
-
-[[package]]
 name = "syn"
 version = "3.0.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1012,22 +1117,10 @@ name = "unicode-bidi"
 version = "0.3.18"
 
 [[package]]
-name = "unicode-bidi-mirroring"
-version = "0.3.0"
-
-[[package]]
-name = "unicode-ccc"
-version = "0.3.0"
-
-[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
-
-[[package]]
-name = "unicode-properties"
-version = "0.1.4"
 
 [[package]]
 name = "unicode-script"
@@ -1055,7 +1148,7 @@ version = "0.3.12"
 dependencies = [
  "downcast-rs",
  "scoped-tls",
- "smallvec 1.16.4",
+ "smallvec",
  "wayland-sys",
 ]
 

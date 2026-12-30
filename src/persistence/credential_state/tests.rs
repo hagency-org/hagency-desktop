@@ -5,11 +5,13 @@ use std::collections::BTreeMap;
 
 /// How long a test waits for the copy of itself it started in a child
 /// process. A native test binary starts in a moment; under the Makepad JIT
-/// (which sets `MAKEPAD_RUN_LOADER` for the programs it runs) the child is a
-/// whole JIT process that loads the crate before it runs, which can take
-/// minutes on a cold cache.
+/// (which sets `RELAX_LOADER`, previously `MAKEPAD_RUN_LOADER`, for the
+/// programs it runs) the child is a whole JIT process that loads the crate
+/// before it runs, which can take minutes on a cold cache.
 pub(crate) fn child_test_deadline() -> std::time::Duration {
-    if std::env::var_os("MAKEPAD_RUN_LOADER").is_some() {
+    if std::env::var_os("RELAX_LOADER").is_some()
+        || std::env::var_os("MAKEPAD_RUN_LOADER").is_some()
+    {
         std::time::Duration::from_secs(15 * 60)
     } else {
         std::time::Duration::from_secs(60)
