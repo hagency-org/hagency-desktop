@@ -1,6 +1,6 @@
 //! ADR 0010 host adapter. Scripts choose an operation, never an origin or token.
 use matrix_sdk::reqwest::{self, Url};
-use rinx_miniapp_core::{Lease, bounded_reply, parse_arguments};
+use rinx_miniapp_core::{Lease, bounded_reply};
 use serde_json::{Value, json};
 use std::{
     sync::Arc,
@@ -159,60 +159,69 @@ impl PalpoHost {
         {
             return Err("This Palpo app or operation is not supported".into());
         }
-        parse_arguments(&args.to_string())?;
+        rinx_miniapp_core::validate_arguments(&args)?;
         // No package-supplied endpoint. HTTP is allowed only for local SDK test
         // servers, matching Rinx's local development homeserver support.
         let endpoint = endpoint(homeserver)?;
-        let mut session = self.session.lock().await;
-        lease.authorize(account, service, None)?;
-        let origin = endpoint.as_str().to_owned();
-        let host_token_digest = blake3::hash(matrix_token.as_bytes());
-        if session.as_ref().is_some_and(|s| {
-            Instant::now() >= s.expires
-                || s.account != account
-                || s.origin != origin
-                || s.host_token_digest != host_token_digest
-        }) {
-            *session = None;
-        }
-        if service == "palpo.session.disconnect" {
-            if let Some(previous) = session.take() {
-                let _ = self
-                    .post(&endpoint, "disconnect", &previous.token, &json!({}))
-                    .await;
+        let session_token = {
+            let mut session = self.session.lock().await;
+            lease.authorize(account, service, None)?;
+            let origin = endpoint.as_str().to_owned();
+            let host_token_digest = blake3::hash(matrix_token.as_bytes());
+            if session.as_ref().is_some_and(|s| {
+                Instant::now() >= s.expires
+                    || s.account != account
+                    || s.origin != origin
+                    || s.host_token_digest != host_token_digest
+            }) {
+                *session = None;
             }
-            lease.check(account)?;
-            return Ok(json!({"disconnected": true}));
-        }
-        if session.is_none() {
-            let opened = self.post(&endpoint, "session", matrix_token, &json!({
-                "appId": lease.identity().app, "bundleDigest": self.digest,
-                "services": lease.services().iter().filter(|s| s.as_str() != "palpo.projects.select_room" && octosense_app_contract::palpo::SERVICES.contains(&s.as_str())).collect::<Vec<_>>()
-            })).await?;
-            lease.check(account)?;
-            if opened["userId"].as_str() != Some(account) || opened["version"] != 1 {
-                return Err("Palpo returned a different account or protocol version".into());
+            if service == "palpo.session.disconnect" {
+                let previous = session.take();
+                drop(session);
+                if let Some(previous) = previous {
+                    let _ = self
+                        .post(&endpoint, "disconnect", &previous.token, &json!({}))
+                        .await;
+                }
+                lease.check(account)?;
+                return Ok(json!({"disconnected": true}));
             }
-            let token = opened["sessionToken"]
-                .as_str()
-                .filter(|s| !s.is_empty() && s.len() <= 256)
-                .ok_or("Palpo did not issue an app session")?
-                .to_owned();
-            // Renew before the server's 15-minute limit; never persist the bearer.
-            *session = Some(Session {
-                token,
-                expires: Instant::now() + Duration::from_secs(12 * 60),
-                account: account.to_owned(),
-                origin,
-                host_token_digest,
-            });
-        }
+            if let Some(existing) = session.as_ref() {
+                existing.token.clone()
+            } else {
+                let opened = self.post(&endpoint, "session", matrix_token, &json!({
+                    "appId": lease.identity().app, "bundleDigest": self.digest,
+                    "services": lease.services().iter().filter(|s| s.as_str() != "palpo.projects.select_room" && octosense_app_contract::palpo::SERVICES.contains(&s.as_str())).collect::<Vec<_>>()
+                })).await?;
+                lease.check(account)?;
+                if opened["userId"].as_str() != Some(account) || opened["version"] != 1 {
+                    return Err("Palpo returned a different account or protocol version".into());
+                }
+                let token = opened["sessionToken"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 256)
+                    .ok_or("Palpo did not issue an app session")?
+                    .to_owned();
+                // Renew before the server's 15-minute limit; never persist the bearer.
+                *session = Some(Session {
+                    token: token.clone(),
+                    expires: Instant::now() + Duration::from_secs(12 * 60),
+                    account: account.to_owned(),
+                    origin,
+                    host_token_digest,
+                });
+                token
+            }
+        };
+        // Session mutex is released before issuing per-call HTTP round-trips so
+        // concurrent Palpo calls from the same mini app can overlap.
         lease.authorize(account, service, None)?;
         if let Some(board) = &self.board {
             // Every operation from an embedded board requires its current room
             // binding. Business authorization is still checked by the operation.
             lease.authorize(account, "palpo.actions.room.get", None)?;
-            let checked = self.post(&endpoint, "call", &session.as_ref().unwrap().token,
+            let checked = self.post(&endpoint, "call", &session_token,
                 &json!({"service":"palpo.actions.room.get", "args":{"roomId":board.room_id}})).await?;
             if ActionsRoomTarget::from_reply(&checked["room"], account)? != *board {
                 return Err("My Actions room changed. Reopen the room or use the Inbox.".into());
@@ -223,7 +232,7 @@ impl PalpoHost {
             .post(
                 &endpoint,
                 "call",
-                &session.as_ref().unwrap().token,
+                &session_token,
                 &json!({"service": service, "args": args}),
             )
             .await;
@@ -232,7 +241,10 @@ impl PalpoHost {
         if result.as_ref().is_err_and(|s| {
             s.starts_with("app_session_expired:") || s.starts_with("M_UNKNOWN_TOKEN:")
         }) {
-            *session = None;
+            let mut session = self.session.lock().await;
+            if session.as_ref().is_some_and(|s| s.token == session_token) {
+                *session = None;
+            }
         }
         let mut result = result?;
         if service == "palpo.accounts.open" {

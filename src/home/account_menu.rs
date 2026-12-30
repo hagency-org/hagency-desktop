@@ -1,4 +1,4 @@
-//! A small popup menu, anchored at the account-switcher button in the bottom-left of the
+//! A small popup menu, anchored at the account avatar in the bottom-left of the
 //! desktop navigation rail — the "Feishu-style" account menu ported from robrix2.
 //!
 //! Structure of the anchored card (top → bottom; it opens *upward* from the bottom of the
@@ -17,9 +17,8 @@
 //! returns the card's computed size so the App can anchor it upward — the card is
 //! `height: Fit`, so there is no measurable height until it has been drawn.
 //!
-//! Desktop-only: opened from the rail's account-switcher button, and auto-closes if the
-//! layout crosses the desktop/mobile breakpoint while open. The top profile avatar keeps
-//! opening Settings directly, exactly as before.
+//! Desktop-only: opened from the rail's account avatar, and auto-closes if the
+//! layout crosses the desktop/mobile breakpoint while open.
 
 use makepad_widgets::*;
 
@@ -201,16 +200,24 @@ script_mod! {
     }
 }
 
-/// Action to request showing the account menu, anchored so the card's *bottom-left*
-/// corner sits at `pos` (already computed by the emitter — the bottom-right of the
-/// account-switcher button, so the menu opens upward). The App clamps this into the
-/// overlay container using the size returned by [`AccountMenuRef::show`].
+/// Action to request showing the account menu:
+/// - `Open`: card's *bottom-left* corner sits at `pos` (grows upward from the
+///   bottom-left navigation rail button).
+/// - `OpenDown`: card's *top-left* corner sits at `pos` (grows downward from the
+///   top-left caption dropdown menu).
+/// The App clamps either into the overlay container using the size returned by
+/// [`AccountMenuRef::show`].
 #[derive(Clone, Debug, Default)]
 pub enum AccountMenuAction {
     Open { pos: DVec2 },
+    OpenDown { pos: DVec2 },
     #[default]
     None,
 }
+
+/// Lets the rail restore the avatar highlight on every dismissal path.
+#[derive(Clone, Debug)]
+pub(crate) struct AccountMenuClosed;
 
 /// Whether the app is currently laid out as desktop, honouring the user's
 /// view-mode override the same way the `HomeScreen`'s `AdaptiveView` does.
@@ -344,6 +351,7 @@ impl AccountMenu {
 
     fn close(&mut self, cx: &mut Cx) {
         self.visible = false;
+        cx.action(AccountMenuClosed);
         cx.revert_key_focus();
         cx.unblock_scrolling();
         self.redraw(cx);
@@ -355,6 +363,14 @@ impl AccountMenuRef {
     pub fn show(&self, cx: &mut Cx) -> DVec2 {
         let Some(mut inner) = self.borrow_mut() else { return DVec2::default() };
         inner.show(cx)
+    }
+
+    pub fn close(&self, cx: &mut Cx) {
+        if let Some(mut inner) = self.borrow_mut() {
+            if inner.visible {
+                inner.close(cx);
+            }
+        }
     }
 
     pub fn is_currently_shown(&self) -> bool {

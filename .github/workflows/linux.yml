@@ -5,8 +5,24 @@ name: Hagency Desktop Linux checks
 on:
   push:
     branches: [main]
+    paths:
+      - 'crates/hagency-client/**'
+      - 'tools/linux-checks.sh'
+      - 'tools/parallel-tests.py'
+      - 'tools/check-current-profile.sh'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - '.github/workflows/linux.yml'
   pull_request:
     branches: [main]
+    paths:
+      - 'crates/hagency-client/**'
+      - 'tools/linux-checks.sh'
+      - 'tools/parallel-tests.py'
+      - 'tools/check-current-profile.sh'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - '.github/workflows/linux.yml'
   workflow_dispatch:
     inputs:
       parts:
@@ -15,7 +31,7 @@ on:
         options: [library, all]
         default: library
       test_jobs:
-        description: 'Test processes at a time. Empty: one fewer than the cores'
+        description: 'Test processes at a time. Empty: runner env or half the cores'
         type: string
         default: ''
 
@@ -39,14 +55,12 @@ env:
 jobs:
   linux:
     name: Linux (${{ matrix.part }})
-    # The repository variable HAGENCY_LINUX_RUNNER chooses the machine. With
-    # "own", pushes, manual runs and pull requests from this repository go to
-    # the project's own Linux machines, which carry the hagency-linux label;
-    # with any other value, or none, to a GitHub machine. A pull request from
-    # a fork stays on a GitHub machine: a fork never chooses what runs on the
-    # project's hardware. The own machines have the system packages and
-    # rustup installed, and a job there cannot use sudo.
-    runs-on: ${{ vars.HAGENCY_LINUX_RUNNER == 'own' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","hagency-linux"]') || 'ubuntu-24.04' }}
+    # Trusted runs use the project's five dedicated ARM64 Linux runners
+    # (hagency-linux-1..5), each carrying its own lib-* shard label so all five
+    # library shards start side by side without contending on one runner.
+    # Set HAGENCY_LINUX_RUNNER=github to fall back to ubuntu-24.04 without a
+    # commit. A pull request from a fork always stays on a GitHub machine.
+    runs-on: ${{ vars.HAGENCY_LINUX_RUNNER != 'github' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (startsWith(matrix.part, 'lib-') && fromJSON(format('["self-hosted","Linux","ARM64","hagency-linux","{0}"]', matrix.part)) || fromJSON('["self-hosted","Linux","ARM64","hagency-linux"]')) || 'ubuntu-24.04' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -54,7 +68,10 @@ jobs:
         part: ${{ fromJSON(inputs.parts == 'all' && '["lib-hagency","lib-store","lib-runtime","lib-rest","lib-features","app","gate"]' || '["lib-hagency","lib-store","lib-runtime","lib-rest","lib-features"]') }}
     steps:
       - uses: actions/checkout@v7
+      # Only the manual app/gate parts compile the Makepad desktop tree; the
+      # five crates/hagency-client library shards have no Makepad dependency.
       - name: JIT-line makepad checkout
+        if: ${{ !startsWith(matrix.part, 'lib-') }}
         shell: bash
         run: if [ -f .jit/sources.sh ]; then bash .jit/sources.sh; fi
       - name: Install system dependencies
@@ -83,5 +100,10 @@ jobs:
           toolchain: 1.98.0
       - name: Run the part
         env:
-          PARALLEL_TEST_JOBS: ${{ inputs.test_jobs }}
-        run: bash tools/linux-checks.sh ${{ matrix.part }}
+          INPUT_TEST_JOBS: ${{ inputs.test_jobs }}
+          MATRIX_PART: ${{ matrix.part }}
+        run: |
+          if [ -n "$INPUT_TEST_JOBS" ]; then
+            export PARALLEL_TEST_JOBS="$INPUT_TEST_JOBS"
+          fi
+          bash tools/linux-checks.sh "$MATRIX_PART"

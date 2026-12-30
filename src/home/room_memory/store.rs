@@ -85,6 +85,10 @@ pub fn lock() -> MutexGuard<'static, Store> {
     // A panic elsewhere cannot leave this plain data half-written.
     STORE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
+/// Clears all in-memory room memory caches on logout or account switch.
+pub fn clear() {
+    *lock() = Store::default();
+}
 /// One file per account, so switching accounts never inherits dismissals.
 pub(super) fn dismissed_path(me: &str) -> std::path::PathBuf {
     let account: String = me.bytes().map(|b| format!("{b:02x}")).collect();
@@ -168,7 +172,7 @@ impl Store {
     /// The state a proposal card shows right now.
     pub fn card_state(&mut self, room: &RoomId, me: Option<&str>, proposal: &Proposal) -> CardState {
         let standing = self.loaded(room, me).map_or(Standing::Absent, |l| super::model::standing(proposal, &l.entries, &l.retired));
-        let id = proposal.entry.id.as_str();
+        let id = proposal.card_id.as_str();
         let dismissed = self.is_dismissed(room, me, id);
         let (working, failure) = match self.progress(room, id) {
             Some(Progress::Working) => (true, None),

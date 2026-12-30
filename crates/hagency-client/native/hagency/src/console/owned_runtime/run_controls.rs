@@ -30,6 +30,10 @@ struct Record {
     event: Option<String>,
     published: Option<u64>,
     closed_at_ms: Option<i64>,
+    // Card skips presentation fields on the wire. Keep the last local
+    // snapshot beside it so delayed publication and receipt edits retain it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    progress: Option<crate::agent_run_controls::Progress>,
 }
 fn directory(device: &e2ee::AgentDevice) -> PathBuf {
     device.run_records.with_extension("d")
@@ -38,7 +42,9 @@ fn path(device: &e2ee::AgentDevice, card: &Card) -> PathBuf {
     directory(device).join(format!("{:x}.json", Sha256::digest(card.id.as_bytes())))
 }
 fn save(path: &Path, record: &Record) -> Result<(), ()> {
-    let bytes = serde_json::to_vec(record).map_err(|_| ())?;
+    let mut disk = record.clone();
+    disk.progress = disk.card.progress.take().filter(|p| !p.activity.is_empty());
+    let bytes = serde_json::to_vec(&disk).map_err(|_| ())?;
     hagency_store::private::directory(path.parent().ok_or(())?).map_err(|_| ())?;
     hagency_store::private::replace(path, &bytes).map_err(|_| ())
 }
@@ -52,7 +58,8 @@ fn read(path: &Path) -> Result<Record, ()> {
     if bytes.len() as u64 > RECORD_BYTES {
         return Err(());
     }
-    let record: Record = serde_json::from_slice(&bytes).map_err(|_| ())?;
+    let mut record: Record = serde_json::from_slice(&bytes).map_err(|_| ())?;
+    record.card.progress = record.progress.take();
     record.original.validate().map_err(|_| ())?;
     record.card.validate().map_err(|_| ())?;
     if !record.original.same_identity(&record.card)
@@ -157,7 +164,7 @@ fn live_progress(
     text: &hagency_runtime::live_text::LiveText,
     shown: Option<&crate::agent_run_controls::Progress>,
 ) -> Option<crate::agent_run_controls::Progress> {
-    let (step, steps) = text.current_step();
+    let (step, steps, activity) = text.progress();
     if steps == 0 {
         return shown.cloned();
     }
@@ -168,7 +175,7 @@ fn live_progress(
         end -= 1;
     }
     let step = step[..end].to_owned();
-    Some(crate::agent_run_controls::Progress { step, steps, elapsed_secs: None })
+    Some(crate::agent_run_controls::Progress { step, steps, elapsed_secs: None, activity })
 }
 /// How often the text is checked for a card edit.
 const TEXT_CHECK_INTERVAL: Duration = Duration::from_millis(1500);
@@ -232,10 +239,10 @@ fn a_run_without_steps_finishes_without_a_summary() {
     use crate::agent_run_controls::Progress;
     assert_eq!(completed_progress(None, 3), None);
     assert_eq!(completed_progress(Some(Progress::default()), 3), None);
-    let live = Progress { step: "running x".into(), steps: 2, elapsed_secs: None };
+    let live = Progress { step: "running x".into(), steps: 2, elapsed_secs: None, activity: Vec::new() };
     assert_eq!(
         completed_progress(Some(live), 3),
-        Some(Progress { step: String::new(), steps: 2, elapsed_secs: Some(3) })
+        Some(Progress { step: String::new(), steps: 2, elapsed_secs: Some(3), activity: Vec::new() })
     );
 }
 impl CardHost {
@@ -302,6 +309,7 @@ impl CardHost {
             card: self.initial.clone(),
             event: None,
             published: None,
+            progress: None,
             closed_at_ms: None,
         };
         let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
@@ -327,12 +335,16 @@ impl CardHost {
             if record.card.state.active() {
                 record.card.state = state;
                 record.card.revision += 1;
+                // A short turn can end before its first throttled edit.
+                let latest = live_progress(&self.text, record.card.progress.as_ref());
                 if state == CardState::Completed {
                     record.card.preview.clear();
                     record.card.progress = completed_progress(
-                        live_progress(&self.text, record.card.progress.as_ref()),
+                        latest,
                         self.started.elapsed().as_secs_f64().round() as u64,
                     );
+                } else if latest.as_ref().is_some_and(|p| !p.activity.is_empty()) {
+                    record.card.progress = latest;
                 }
                 if save(path, record).is_err() {
                     tracing::warn!("Run card outcome awaits recovery");
@@ -575,6 +587,7 @@ pub(super) fn optional_card(
 impl Controller {
     pub(super) fn new(sender: native::Sender, card: Card, root: &Path) -> Result<Self, ()> {
         let card = CardHost::with_messages(card, root)?;
+        card.text.enable_local_activity();
         Ok(Self {
             sender: Some(sender),
             messages: card.messages().ok_or(())?,
@@ -612,6 +625,7 @@ impl Controller {
                 // The card shows the turn's live text; what is settled goes
                 // out as reports, not through an outbox of the card's own.
                 let mut card = CardHost::new(card);
+                text.enable_local_activity();
                 card.text = text.clone();
                 (Some(sender), Some(card))
             }
@@ -1114,6 +1128,7 @@ mod tests {
             original,
             event: Some("$card".into()),
             published: Some(1),
+            progress: None,
             closed_at_ms: Some(wall_ms()),
         };
         record.card.state = CardState::Completed;
@@ -1193,6 +1208,7 @@ mod tests {
             original,
             event: Some("$card".into()),
             published: Some(1),
+            progress: None,
             closed_at_ms: Some(1),
         };
         record.card.state = CardState::Completed;
@@ -1398,11 +1414,28 @@ mod tests {
             original,
             event: Some("$card".into()),
             published: Some(0),
+            progress: None,
             closed_at_ms: None,
         };
         (record.card.state, record.card.revision) = (state, revision);
         record
     }
+    #[test]
+    fn final_activity_survives_delayed_publication() {
+        use crate::agent_run_controls::{Activity, PROGRESS_KEY};
+        let directory = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+        let path = directory.path().join("runs.d/test.json");
+        let text = hagency_runtime::live_text::LiveText::default();
+        text.enable_local_activity();
+        text.observe_tool("call", || Some(Activity::tool("Read", &serde_json::json!({"path":"src/main.rs"}), &[])));
+        let mut record = published_record(CardState::Completed, 1);
+        record.card.progress = completed_progress(live_progress(&text, None), 4);
+        save(&path, &record).unwrap();
+        let edit = read(&path).unwrap().card.edit_content("$card").unwrap();
+        assert_eq!(edit[PROGRESS_KEY]["activity"][0]["summary"], "Read src/main.rs");
+        assert_eq!(edit[PROGRESS_KEY]["elapsedSecs"], 4);
+    }
+
     /// What each step of a flush settled: the device, the record's file
     /// name, and the state its card says.
     type Settled = Arc<StdMutex<Vec<(&'static str, String, CardState)>>>;
@@ -1554,6 +1587,7 @@ mod tests {
             original,
             event: Some("$card".into()),
             published: Some(0),
+            progress: None,
             closed_at_ms: None,
         };
         record.card.state = CardState::Unknown;

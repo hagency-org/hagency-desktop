@@ -50,17 +50,15 @@ pub(super) async fn handle(req: &mut Request, depot: &Depot, agent: String) -> R
         .state_directory()
         .ok_or_else(|| error(503, "local_state_unavailable"))?;
     recheck(depot).map_err(|_| error(401, "sign_in_required"))?;
-    tokio::task::spawn_blocking(move || apply(&root, &reply, &agent, change))
+    let cache = console(depot).map_err(|_| error(503, "local_state_unavailable"))?.0.owned_runtime.ledger.clone();
+    tokio::task::spawn_blocking(move || apply(&cache, &root, &reply, &agent, change))
         .await
         .map_err(|_| error(503, "local_state_unavailable"))?
 }
 
-fn apply(root: &Path, reply: &OwnerReply, agent: &str, change: Option<Change>) -> Result<Value, OwnerError> {
-    let path = ledger_path(root, &reply.origin, &reply.issuer, &reply.subject, &reply.owner)
-        .map_err(|_| error(503, "local_state_unavailable"))?;
-    let identity = profile_identity(&reply.origin, &reply.issuer, &reply.subject, &reply.owner)
-        .map_err(|_| error(403, "owner_scope_required"))?;
-    let mut ledger = Ledger::open_scoped(&path, &reply.owner, &identity).map_err(local_error)?;
+fn apply(cache: &LedgerCache, root: &Path, reply: &OwnerReply, agent: &str, change: Option<Change>) -> Result<Value, OwnerError> {
+    let mut db = cache.for_reply(root, reply)?;
+    let ledger = &mut db.ledger;
     if let Some(change) = change {
         // All parts of one POST commit together or not at all.
         ledger

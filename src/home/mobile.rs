@@ -15,6 +15,56 @@ use crate::{
     utils,
 };
 
+/// A Modal starts a fresh, full-pass layout even when the window's KeyboardView
+/// has already shrunk. Its ancestor clip still gives us the current keyboard
+/// edge, including during animation and when a modal opens mid-gesture.
+pub(crate) fn modal_walk(cx: &Cx2d, mut walk: Walk, safe_bottom: f64) -> Walk {
+    let host = cx.turtle().rect();
+    if walk.height.is_fill() && host.size.y == cx.current_pass_size().y {
+        let clipped = host.size.y - cx.turtle_ancestor_clip().1.y;
+        // The panel already paints and pads the safe area. Only reserve the
+        // part of the keyboard above it, keeping the top edge anchored.
+        walk.margin.bottom += (clipped - safe_bottom).max(0.0);
+    }
+    walk
+}
+
+/// Reveal a focused field after layout, once per focus or viewport change.
+/// Repeating this on every draw would fight a user's drag to the form buttons.
+#[derive(Default)]
+pub(crate) struct FormFocus(Option<(LiveId, f64)>);
+
+impl FormFocus {
+    pub(crate) fn reveal(&mut self, cx: &mut Cx, form: ViewRef, fields: &[LiveId]) {
+        let focus = cx.key_focus();
+        let Some(&id) = fields.iter().find(|&&id| {
+            !focus.is_empty() && form.text_input(cx, &[id]).area() == focus
+        }) else {
+            self.0 = None;
+            return;
+        };
+        let Some(extent) = form.scroll_extent() else { return };
+        let height = extent.visible.y;
+        let field = focus.rect(cx);
+        if height <= 0.0 || field.size.y <= 0.0 || self.0 == Some((id, height)) {
+            return;
+        }
+        self.0 = Some((id, height));
+        let top = field.pos.y - form.area().rect(cx).pos.y;
+        let gap = 8.0_f64.min(((height - field.size.y) * 0.5).max(0.0));
+        let delta = if top < gap || field.size.y > height {
+            top - gap
+        } else {
+            (top + field.size.y + gap - height).max(0.0)
+        };
+        let y = (extent.pos.y + delta).clamp(0.0, extent.max().y);
+        if y != extent.pos.y {
+            form.set_scroll_pos(cx, dvec2(extent.pos.x, y));
+            form.redraw(cx);
+        }
+    }
+}
+
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
@@ -48,7 +98,7 @@ script_mod! {
     mod.widgets.MobileTitle = SolidView {
         width: Fill height: 48
         flow: Overlay
-        draw_bg.color: mod.widgets.MOBILE_BG
+        draw_bg +: {color: instance(mod.widgets.MOBILE_BG)}
         title := Label {
             width: Fill height: Fill
             align: Align{x: 0.5 y: 0.5}
@@ -94,31 +144,31 @@ script_mod! {
     }
     mod.widgets.MobileSection = SolidView {
         width: Fill height: Fit flow: Down
-        draw_bg.color: mod.widgets.RINX_SURFACE
+        draw_bg +: {color: instance(mod.widgets.RINX_SURFACE)}
     }
     mod.widgets.MobileDivider = SolidView {
         width: Fill height: 0.5 margin: Inset{left: 60}
-        draw_bg.color: mod.widgets.RINX_BORDER
+        draw_bg +: {color: instance(mod.widgets.RINX_BORDER)}
     }
 
     mod.widgets.MobileHub = #(MobileHub::register_widget(vm)) {
         ..mod.widgets.SolidView
-        width: Fill height: Fill flow: Down show_bg: true draw_bg.color: mod.widgets.MOBILE_BG
+        width: Fill height: Fill flow: Down show_bg: true draw_bg +: {color: instance(mod.widgets.MOBILE_BG)}
         title_bar := mod.widgets.MobileTitle {}
         pages := PageFlip {
             width: Fill height: Fill lazy_init: true active_page: @contacts
             contacts := View {
                 width: Fill height: Fill flow: Down
                 search_area := SolidView {
-                    width: Fill height: 48 padding: Inset{left: 10 right: 10 bottom: 10}
-                    draw_bg.color: mod.widgets.MOBILE_BG
+                    width: Fill height: 46 padding: Inset{left: 12 right: 12 top: 2 bottom: 8}
+                    draw_bg +: {color: instance(mod.widgets.MOBILE_BG)}
                     search := RobrixTextInput {
-                        width: Fill height: 36 padding: Inset{left: 12 right: 12 top: 8 bottom: 8}
+                        width: Fill height: 36 min_height: 0 padding: Inset{left: 12 right: 12 top: 7 bottom: 7}
                         empty_text: #(crate::i18n::tr("Search")) i18n_empty_text: "Search" autocapitalize: None
                         draw_text +: {color: mod.widgets.MOBILE_INK text_style: theme.font_regular {font_size: (11.5 * mod.widgets.RINX_TEXT_SCALE)}}
                         draw_bg +: {
-                            color: mod.widgets.RINX_FIELD color_hover: mod.widgets.RINX_FIELD color_focus: mod.widgets.RINX_FIELD
-                            color_empty: mod.widgets.RINX_FIELD border_color: mod.widgets.RINX_BORDER border_color_focus: mod.widgets.RINX_ACCENT border_size: 1 border_radius: 6
+                            color: mod.widgets.RINX_SURFACE color_hover: mod.widgets.RINX_SURFACE color_focus: mod.widgets.RINX_SURFACE
+                            color_empty: mod.widgets.RINX_SURFACE border_color: mod.widgets.RINX_BORDER border_color_focus: mod.widgets.RINX_ACCENT border_size: 1 border_radius: 3.5
                         }
                     }
                 }
@@ -129,40 +179,44 @@ script_mod! {
                     }
                 }
                 status := Label {
+                    visible: false
                     width: Fill height: Fit padding: 16
                     draw_text +: {color: mod.widgets.MOBILE_MUTED text_style: theme.font_regular {font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}
                     text: #(crate::i18n::tr("Loading contacts…")) i18n_text: "Loading contacts…"
                 }
                 list := PortalList {
                     width: Fill height: Fill
-                    Filler := SolidView {width: Fill height: 100 draw_bg.color: mod.widgets.RINX_SURFACE}
+                    Filler := SolidView {width: Fill height: 100 draw_bg +: {color: instance(mod.widgets.MOBILE_BG)}}
                     Contact := View {
                         width: Fill height: Fit flow: Down
                         section := SolidView {
                             width: Fill height: 28 padding: Inset{left: 16} align: Align{y: 0.5}
-                            draw_bg.color: mod.widgets.MOBILE_BG
+                            draw_bg +: {color: instance(mod.widgets.MOBILE_BG)}
                             letter := Label {draw_text +: {color: mod.widgets.MOBILE_MUTED text_style: theme.font_regular {font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}}
                         }
-                        row := NavigationBarButton {
-                            width: Fill height: 60 flow: Right spacing: 14 padding: Inset{left: 16 right: 16}
-                            align: Align{y: 0.5}
-                            draw_bg +: {
-                                color_hover: mod.widgets.RINX_BORDER border_radius: 0
-                                get_color: fn() -> vec4 {return mod.widgets.RINX_ON_ACCENT.mix(self.color_hover, self.hover)}
-                            }
-                            avatar := mod.widgets.MobileAvatar {width: 40 height: 40}
-                            View {width: Fill height: Fit flow: Down spacing: 3
-                                name := Label {
-                                    width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
-                                    draw_text +: {color: mod.widgets.MOBILE_INK text_style: theme.font_regular {font_size: (12.5 * mod.widgets.RINX_TEXT_SCALE)}}
+                        row_section := mod.widgets.MobileSection {
+                            row := NavigationBarButton {
+                                width: Fill height: 60 flow: Right spacing: 14 padding: Inset{left: 16 right: 16}
+                                align: Align{y: 0.5}
+                                draw_bg +: {
+                                    color_hover: mod.widgets.RINX_HOVER
+                                    color_active: mod.widgets.RINX_PRESSED
+                                    border_radius: 0
                                 }
-                                user_id := Label {
-                                    width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
-                                    draw_text +: {color: mod.widgets.MOBILE_MUTED text_style: theme.font_regular {font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}}
+                                avatar := mod.widgets.MobileAvatar {width: 40 height: 40}
+                                View {width: Fill height: Fit flow: Down spacing: 3
+                                    name := Label {
+                                        width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
+                                        draw_text +: {color: mod.widgets.MOBILE_INK text_style: theme.font_regular {font_size: (12.5 * mod.widgets.RINX_TEXT_SCALE)}}
+                                    }
+                                    user_id := Label {
+                                        width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
+                                        draw_text +: {color: mod.widgets.MOBILE_MUTED text_style: theme.font_regular {font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}}
+                                    }
                                 }
                             }
+                            mod.widgets.MobileDivider {margin: Inset{left: 70}}
                         }
-                        mod.widgets.MobileDivider {margin: Inset{left: 70}}
                     }
                 }
             }
@@ -293,6 +347,11 @@ pub struct MobileHub {
     #[rust] request: u64,
     #[rust] search_timer: Timer,
     #[rust] status: String,
+    /// Last `(adding_friend, language)` applied to `search.empty_text`;
+    /// `TextInput::set_empty_text` unconditionally requests a redraw when empty.
+    #[rust] applied_search_placeholder: Option<(bool, crate::i18n::Language)>,
+    #[rust] contacts_filter_rev: u64,
+    #[rust] applied_contacts_filter: Option<(u64, String)>,
 }
 
 /// A username is relative to the signed-in account's homeserver; display-name
@@ -345,6 +404,7 @@ impl MobileHub {
             self.adding_friend = true;
             self.query.clear();
             self.contacts.clear();
+            self.contacts_filter_rev = self.contacts_filter_rev.wrapping_add(1);
             self.status = crate::i18n::tr("Type a username or display name to find people.").into();
             self.view.text_input(cx, ids!(search)).set_text(cx, "");
         }
@@ -358,6 +418,7 @@ impl MobileHub {
         self.search_timer = Timer::empty();
         self.owner = None;
         self.contacts.clear();
+        self.contacts_filter_rev = self.contacts_filter_rev.wrapping_add(1);
         self.visible_contacts.clear();
         self.selected_profile = None;
         self.adding_friend = false;
@@ -409,7 +470,9 @@ impl MobileHub {
         self.request = Self::next_request();
         let request = self.request;
         let query = self.query.clone();
-        self.status = crate::i18n::tr("Loading contacts…").into();
+        if self.contacts.is_empty() || search_directory {
+            self.status = crate::i18n::tr("Loading contacts…").into();
+        }
         self.view.redraw(cx);
         spawn_async_task(async move {
             let result = async {
@@ -480,10 +543,6 @@ impl Widget for MobileHub {
                 self.refresh_contacts(cx, true);
             }
         }
-        if matches!(event, Event::Signal) {
-            crate::profile::user_profile_cache::process_user_profile_updates(cx);
-            crate::avatar_cache::process_avatar_updates(cx);
-        }
         if self.kind == 0 && (self.selected_profile.is_some() || self.adding_friend || self.groups_open)
             && scope.data.get::<crate::app::AppState>().is_some_and(|app| app.selected_tab == SelectedTab::Contacts)
             && event.back_pressed() {
@@ -505,6 +564,7 @@ impl Widget for MobileHub {
                         match &loaded.result {
                             Ok(contacts) => {
                                 self.contacts = contacts.clone();
+                                self.contacts_filter_rev = self.contacts_filter_rev.wrapping_add(1);
                                 self.status = if contacts.is_empty() {
                                     if self.query.is_empty() { crate::i18n::tr("No contacts yet. Tap + to find a friend.") } else { crate::i18n::tr("No people found.") }
                                 } else { "" }.into();
@@ -536,6 +596,7 @@ impl Widget for MobileHub {
                     cx.stop_timer(self.search_timer);
                     self.search_timer = Timer::empty();
                     self.contacts.clear();
+                    self.contacts_filter_rev = self.contacts_filter_rev.wrapping_add(1);
                     self.visible_contacts.clear();
                     self.status = crate::i18n::tr(if self.query.trim().is_empty() {
                         "Type a username or display name to find people."
@@ -643,9 +704,13 @@ impl Widget for MobileHub {
         self.view.label(cx, ids!(title_bar.title)).set_text(cx, title);
         self.view.button(cx, ids!(title_bar.controls.left)).set_visible(cx, profile_open || self.adding_friend || self.groups_open);
         self.view.view(cx, ids!(shortcuts)).set_visible(cx, !self.adding_friend);
-        self.view.text_input(cx, ids!(search)).set_empty_text(cx, crate::i18n::tr(if self.adding_friend {
-            "Search by name or username"
-        } else { "Search" }).to_owned());
+        let placeholder_key = (self.adding_friend, crate::i18n::language());
+        if self.applied_search_placeholder != Some(placeholder_key) {
+            self.applied_search_placeholder = Some(placeholder_key);
+            self.view.text_input(cx, ids!(search)).set_empty_text(cx, crate::i18n::tr(if self.adding_friend {
+                "Search by name or username"
+            } else { "Search" }).to_owned());
+        }
         self.view.button(cx, ids!(title_bar.controls.right)).set_visible(cx, self.kind == 0 && !profile_open && !self.groups_open && !self.adding_friend);
         if let (Some(widget), Some(profile)) = (active.as_ref(), self.selected_profile.as_ref()) {
             Self::populate_profile(cx, widget, profile);
@@ -662,9 +727,13 @@ impl Widget for MobileHub {
         self.view.label(cx, ids!(group_status)).set_text(cx, &self.status);
         self.view.label(cx, ids!(group_status)).set_visible(cx, !self.status.is_empty());
         let query = self.query.trim().to_lowercase();
-        self.visible_contacts = self.contacts.iter().enumerate().filter(|(_, p)| {
-            p.displayable_name().to_lowercase().contains(&query) || p.user_id.as_str().to_lowercase().contains(&query)
-        }).map(|(i, _)| i).collect();
+        let filter_key = (self.contacts_filter_rev, query);
+        if self.applied_contacts_filter.as_ref() != Some(&filter_key) {
+            self.visible_contacts = self.contacts.iter().enumerate().filter(|(_, p)| {
+                p.displayable_name().to_lowercase().contains(&filter_key.1) || p.user_id.as_str().to_lowercase().contains(&filter_key.1)
+            }).map(|(i, _)| i).collect();
+            self.applied_contacts_filter = Some(filter_key);
+        }
         while let Some(item) = self.view.draw_walk(cx, scope, walk).step() {
             if let Some(mut list) = item.borrow_mut::<PortalList>() {
                 if self.groups_open {
@@ -819,5 +888,120 @@ mod discover_tests {
         let clicked = cx.capture_actions(|cx| cx.widget_action(uid, crate::shared::navigation_bar_button::NavigationBarButtonAction::Clicked));
         let emitted = cx.capture_actions(|cx| hub.handle_event(cx, &Event::Actions(clicked), &mut Scope::empty()));
         assert_eq!(emitted.iter().filter(|a| matches!(a.downcast_ref(), Some(crate::moments::ui::MomentsAction::FileTransfer))).count(), 1);
+    }
+
+    #[test]
+    fn mobile_chats_and_contacts_rows_follow_live_dark_mode_reapply() {
+        use crate::home::rooms_list_entry::RoomsListEntryContent;
+        use crate::theme::{Appearance, Selection};
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (mut chat_entry, mut contacts_hub) = cx.with_vm(|vm| {
+            crate::theme::tests::install(vm, Selection { appearance: Appearance::Light, ..Default::default() });
+            crate::app::register_widgets(vm);
+            let entry_val = script_eval!(vm, {mod.widgets.MobileRoomsListEntry {}});
+            let entry = RoomsListEntryContent::script_from_value(vm, entry_val);
+            let hub_val = script_eval!(vm, {mod.widgets.MobileHub {kind: 0}});
+            let hub = MobileHub::script_from_value(vm, hub_val);
+            (entry, hub)
+        });
+        contacts_hub.contacts = vec![UserProfile {
+            user_id: ruma::user_id!("@alice:hagency.org").to_owned(),
+            username: Some("Alice".into()),
+            avatar_state: AvatarState::Known(None),
+        }];
+        contacts_hub.contacts_filter_rev = 1;
+
+        let area_color = |cx: &Cx, area: Area| -> Vec4f {
+            let Area::Instance(ia) = area else {
+                panic!("expected Area::Instance, got {area:?}");
+            };
+            let item = &cx.draw_lists[ia.draw_list_id].draw_items[ia.draw_item_id];
+            let call = item.draw_call().expect("draw call");
+            let instances = item.instances.as_ref().expect("instances");
+            let mapping = &cx.draw_shaders.shaders[call.draw_shader_id.index].mapping;
+            let color_in = mapping
+                .instances
+                .inputs
+                .iter()
+                .find(|i| i.id == id!(color) && i.slots == 4)
+                .expect("shader has vec4 color instance");
+            let o = ia.instance_offset + color_in.offset;
+            vec4(instances[o], instances[o + 1], instances[o + 2], instances[o + 3])
+        };
+
+        let draw_both = |cx: &mut Cx, entry: &mut RoomsListEntryContent, hub: &mut MobileHub| -> (Vec4f, Vec4f) {
+            let size = dvec2(390.0, 700.0);
+            let mut run_one = |cx: &mut Cx, draw_fn: &mut dyn FnMut(&mut Cx2d)| -> (DrawPass, DrawList2d) {
+                cx.redraw_all();
+                let pass = DrawPass::new(cx);
+                pass.set_size(cx, size);
+                let mut list = DrawList2d::new(cx);
+                let event = DrawEvent {
+                    redraw_all: true,
+                    ..DrawEvent::default()
+                };
+                {
+                    let mut draw = CxDraw::new(cx, &event);
+                    let mut cx2d = Cx2d::new(&mut draw);
+                    cx2d.begin_pass(&pass, None);
+                    list.begin_always(&mut cx2d);
+                    cx2d.begin_root_turtle(size, Layout::flow_overlay());
+                    draw_fn(&mut cx2d);
+                    cx2d.end_pass_sized_turtle();
+                    list.end(&mut cx2d);
+                    cx2d.end_pass(&pass);
+                }
+                (pass, list)
+            };
+            let _keep_chat = run_one(cx, &mut |cx2d| {
+                entry.draw_walk_all(cx2d, &mut Scope::empty(), Walk::fixed(size.x, 72.0));
+            });
+            let chat_area = entry.widget(cx, ids!(chat_row)).area();
+            let chat_color = area_color(cx, chat_area);
+
+            let _keep_hub = run_one(cx, &mut |cx2d| {
+                hub.draw_walk_all(cx2d, &mut Scope::empty(), Walk::fixed(size.x, size.y));
+            });
+            let portal = hub.view.portal_list(cx, ids!(list));
+            let contact_widget = portal
+                .borrow()
+                .expect("contacts portal list")
+                .items()
+                .get(&0)
+                .map(|i| i.widget.clone())
+                .expect("first contact item drawn");
+            let contact_area = contact_widget.widget(cx, ids!(row_section)).area();
+            let contact_color = area_color(cx, contact_area);
+            (chat_color, contact_color)
+        };
+
+        let (light_chat, light_contact) = draw_both(&mut cx, &mut chat_entry, &mut contacts_hub);
+        for c in [light_chat, light_contact] {
+            assert!(c.x > 0.9 && c.y > 0.9 && c.z > 0.9, "light mode surface: {c:?}");
+        }
+
+        // Live reapply into Dark Mode on the retained widgets (no recreation).
+        cx.with_vm(|vm| {
+            vm.with_reload(|vm| {
+                crate::theme::tests::install(vm, Selection { appearance: Appearance::Dark, ..Default::default() });
+                crate::app::register_widgets(vm);
+            });
+            let entry_val = script_eval!(vm, {mod.widgets.MobileRoomsListEntry {}});
+            chat_entry.script_apply(vm, &Apply::ScriptReapply, &mut Scope::empty(), entry_val);
+            let hub_val = script_eval!(vm, {mod.widgets.MobileHub {kind: 0}});
+            contacts_hub.script_apply(vm, &Apply::ScriptReapply, &mut Scope::empty(), hub_val);
+        });
+
+        let dark_surface = crate::theme::snapshot(&mut cx).surface;
+        let (dark_chat, dark_contact) = draw_both(&mut cx, &mut chat_entry, &mut contacts_hub);
+        for (name, c) in [("chat_row", dark_chat), ("contact_row", dark_contact)] {
+            assert!(
+                (c.x - dark_surface.x).abs() < 0.02
+                    && (c.y - dark_surface.y).abs() < 0.02
+                    && (c.z - dark_surface.z).abs() < 0.02,
+                "{name} surface must switch to dark surface {dark_surface:?}, got {c:?}"
+            );
+        }
     }
 }

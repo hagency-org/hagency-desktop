@@ -1,6 +1,7 @@
 //! Ordinary closure preserves the original native enrollment; explicit logout
 //! durably revokes it before any asynchronous drain or SDK state removal.
 use super::*;
+use crate::matrix_context::SessionPin;
 use std::sync::atomic::Ordering;
 
 impl Service {
@@ -31,22 +32,30 @@ impl Service {
         Ok(())
     }
 
-    pub fn revoke_current() -> Result<(), String> {
-        let service = CURRENT
-            .lock()
-            .map_err(|_| "native_owner_unavailable")?
-            .clone();
+    fn check_logout(pin: &SessionPin) -> Result<(), String> {
+        if !pin.matches_session() || !crate::logout::logout_state_machine::is_logout_in_progress() {
+            return Err("matrix_account_changed".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn revoke_for_logout(pin: &SessionPin) -> Result<(), String> {
+        let service = CURRENT.lock().map_err(|_| "native_owner_unavailable")?.clone();
+        Self::check_logout(pin)?;
         if let Some(service) = service {
+            service.check_owner_session()?;
             service.revoke_resumption()?;
-        } else if let Some(client) = crate::sliding_sync::get_client() {
-            let owner = client.user_id().ok_or("matrix_sign_in_required")?;
-            let origin = client.homeserver().to_string();
-            if let Some(home)=Self::daemon_home_for(&origin,owner.as_str())? {
-                ::hagency::daemon::revocation::request(&home,&origin,owner.as_str()).map_err(str::to_owned)?;
+        } else {
+            // Even an unopened profile must be addressed by the original
+            // confirmation, never by looking up a replacement global client.
+            let owner = pin.owner().as_str();
+            let origin = pin.origin();
+            if let Some(home) = Self::daemon_home_for(origin, owner)? {
+                ::hagency::daemon::revocation::request(&home, origin, owner).map_err(str::to_owned)?;
             } else {
                 let locations = crate::hagency::hosting::Locations::system()?;
-                let state = Self::state_for(&locations, &origin, owner.as_str())?;
-                NativeOwner::revoke_saved_matrix_resumption(&state, &origin, owner.as_str()).map_err(|e| e.code)?;
+                let state = Self::state_for(&locations, origin, owner)?;
+                NativeOwner::revoke_saved_matrix_resumption(&state, origin, owner).map_err(|e| e.code)?;
             }
         }
         Ok(())
@@ -115,21 +124,22 @@ impl Service {
         durable.and(cleanup)
     }
 
-    // Existing failure paths retain their error while keeping a failed drain
-    // attached. User-initiated logout uses stop_current's checked result.
+    #[cfg(test)]
     pub(super) async fn shutdown(&self) {
         if self.shutdown_checked().await.is_err() {
             makepad_widgets::warning!("Native owner logout requires recovery");
         }
     }
 
-    async fn close_current(logout: bool) -> Result<(), String> {
+    async fn close_current(logout: Option<&SessionPin>) -> Result<(), String> {
         let service = CURRENT
             .lock()
             .map_err(|_| "native_owner_unavailable")?
             .clone();
         if let Some(service) = service {
-            if logout {
+            if let Some(pin) = logout {
+                Self::check_logout(pin)?;
+                service.check_owner_session()?;
                 service.shutdown_checked().await?;
             } else {
                 service.suspend().await?;
@@ -141,27 +151,23 @@ impl Service {
             {
                 current.take();
             }
-        } else if logout {
-            Self::revoke_current()?;
-            if let Some(client)=crate::sliding_sync::get_client() {
-                let owner=client.user_id().ok_or("matrix_sign_in_required")?.to_string();
-                let origin=client.homeserver().to_string();
-                if let Some(home)=Self::daemon_home_for(&origin,&owner)? {
-                    let remote=::hagency::daemon::bridge::ControllerClient::new(home,owner,origin,crate::account_session::epoch()+1);
-                    // The client persists the owner-scoped revocation fence before
-                // socket IO. Offline delivery may finish later; a persistence
-                // or scope error still prevents unsafe local sign-out.
-                remote.sign_out().await.map_err(|e|e.code)?;remote.retire();
-                }
+        } else if let Some(pin) = logout {
+            Self::revoke_for_logout(pin)?;
+            if let Some(home) = Self::daemon_home_for(pin.origin(), pin.owner().as_str())? {
+                let remote = ::hagency::daemon::bridge::ControllerClient::new(
+                    home, pin.owner().to_string(), pin.origin().to_owned(), pin.epoch() + 1,
+                );
+                remote.sign_out().await.map_err(|e| e.code)?;
+                remote.retire();
             }
         }
         Ok(())
     }
 
     pub async fn suspend_current() -> Result<(), String> {
-        Self::close_current(false).await
+        Self::close_current(None).await
     }
-    pub async fn stop_current() -> Result<(), String> {
-        Self::close_current(true).await
+    pub(crate) async fn stop_for_logout(pin: &SessionPin) -> Result<(), String> {
+        Self::close_current(Some(pin)).await
     }
 }

@@ -1,0 +1,10 @@
+{
+  "app": {
+    "bundleName": "org.hagency.hagency",
+    "vendor": "hagency",
+    "versionCode": 1000000,
+    "versionName": "0.5.0",
+    "icon": "$media:app_icon",
+    "label": "$string:app_name"
+  }
+}

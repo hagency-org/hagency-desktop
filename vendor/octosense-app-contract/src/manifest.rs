@@ -322,6 +322,8 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     "hagency.personal_agents.service",
     "hagency.personal_agents.chat.open",
     "hagency.personal_agents.chat.encrypt",
+    "hagency.personal_agents.room_roles.list",
+    "hagency.personal_agents.room_roles.save",
     "hagency.agents.settlement.get",
     "hagency.agents.settlement.request",
     "hagency.agents.calls.list",

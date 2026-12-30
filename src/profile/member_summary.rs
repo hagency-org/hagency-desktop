@@ -29,11 +29,10 @@ impl MemberState {
     }
 }
 
-/// The cached member state of `user` in `room`, first applying any profile
-/// updates the background tasks have queued. With `fetch`, a missing entry
+/// The cached member state of `user` in `room`. Top-level `App` drains queued
+/// profile updates on `Signal` before widgets run. With `fetch`, a missing entry
 /// is requested from the server (and stays `Pending` until it arrives).
 pub fn lookup(cx: &mut Cx, user: &UserId, room: &OwnedRoomId, fetch: bool) -> MemberState {
-    user_profile_cache::process_user_profile_updates(cx);
     user_profile_cache::with_user_profile(cx, user.to_owned(), Some(room), fetch, |_, rooms| {
         MemberState::from_entry(rooms.get(room))
     }).unwrap_or(MemberState::Pending)

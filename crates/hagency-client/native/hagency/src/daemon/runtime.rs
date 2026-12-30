@@ -412,12 +412,12 @@ impl OwnerRuntime {
         let custody = match (hosted_slot.as_ref(), registered) {
             (Some(hosted), _) => {
                 let custody = hosted.custody.clone();
-                inner.close(hosted, true).await?;
+                Box::pin(inner.close(hosted, true)).await?;
                 hosted_slot.take();
                 Some(custody)
             }
             (None, Some(owner)) => {
-                owner.shutdown_checked().await.map_err(|error|static_code(&error.code))?;
+                Box::pin(owner.shutdown_checked()).await.map_err(|error|static_code(&error.code))?;
                 lock(&inner.registered).take();
                 lock(&inner.opening_custody).take()
             }
@@ -430,14 +430,14 @@ impl OwnerRuntime {
         drop(hosted_slot);
         let custody = match custody {
             Some(custody) => Some(custody),
-            None => match SdkCustody::restore(&inner.home.join(super::MATRIX), &enrollment.origin, &enrollment.owner).await {
+            None => match Box::pin(SdkCustody::restore(&inner.home.join(super::MATRIX), &enrollment.origin, &enrollment.owner)).await {
                 Ok(custody) => Some(custody),
                 Err(AuthError::NotEnrolled) => None,
                 Err(error) => return Err(error.code()),
             },
         };
         if let Some(custody) = custody {
-            custody.sign_out(&inner.home.join(super::MATRIX)).await.map_err(AuthError::code)?;
+            Box::pin(custody.sign_out(&inner.home.join(super::MATRIX))).await.map_err(AuthError::code)?;
         }
         Enrollment::withdraw(&inner.home).map_err(|e| e.code())?;
         *lock(&inner.reads) = Reads::default();
@@ -552,7 +552,7 @@ impl Inner {
             if self.stopping.load(Ordering::Acquire) {
                 return;
             }
-            match self.open_once().await {
+            match Box::pin(self.open_once()).await {
                 Ok(()) => return,
                 Err(OpenError::Terminal(code)) => {
                     tracing::warn!(code = %code, "Owner hosting startup failed");
@@ -609,7 +609,7 @@ impl Inner {
         let handoff = lock(&self.phase).1.clone().filter(|code| waiting_for_owner_handoff(code));
         self.set_phase(Phase::Starting, handoff);
         *lock(&self.health) = None;
-        let custody = SdkCustody::restore(&self.home.join(super::MATRIX), &enrollment.origin, &enrollment.owner)
+        let custody = Box::pin(SdkCustody::restore(&self.home.join(super::MATRIX), &enrollment.origin, &enrollment.owner))
             .await
             .map_err(|e| match e {
                 AuthError::Unavailable => OpenError::Retry(e.code().into()),
@@ -619,7 +619,7 @@ impl Inner {
         *lock(&self.opening_custody)=Some(custody.clone());
         let epoch = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let retired = Arc::new(AtomicBool::new(false));
-        let owner = match self.open_owner(&enrollment, &custody).await {
+        let owner = match Box::pin(self.open_owner(&enrollment, &custody)).await {
             Ok(opened) => opened,
             Err(error) => {
                 self.cleanup_registered().await;
@@ -652,7 +652,7 @@ impl Inner {
         // The owner's local Agents run with or without pools on this device.
         // Saved explicit consent is not authority: every restore re-enters
         // the normal start controller with fresh gates.
-        match owner.restore_runtime_intents().await {
+        match Box::pin(owner.restore_runtime_intents()).await {
             Ok(value) => {
                 let rows = value["recoveries"].as_array().map(Vec::as_slice).unwrap_or_default();
                 let restored = rows.iter().filter(|row| row["restored"] == true).count();
@@ -934,6 +934,14 @@ async fn monitor(
         if retired.load(Ordering::Acquire) || inner.generation.load(Ordering::Acquire) != epoch {
             return;
         }
+        // The first read is due after 15 seconds, inside the proof cache
+        // window. Check the daemon's own SDK even if no controller remains.
+        let read_due = last_read.is_none_or(|t| t.elapsed() >= READ_PERIOD);
+        let probe_failed = read_due && !owner.is_retired()
+            && custody.revalidate_for_monitor().await.is_err();
+        if retired.load(Ordering::Acquire) || inner.generation.load(Ordering::Acquire) != epoch {
+            return;
+        }
         let state = custody.state();
         if state == AuthState::SignInRequired || owner_retired_itself(state, owner.is_retired()) {
             // Fence execution; keep native enrollment for an explicit
@@ -977,11 +985,15 @@ async fn monitor(
             }
             AuthState::SignInRequired | AuthState::Retired => return,
         }
+        if probe_failed {
+            // Leave the read due for the next monitor tick.
+            continue;
+        }
         if last_provider.is_none_or(|t|t.elapsed()>=PROVIDER_PERIOD) {
             last_provider=Some(tokio::time::Instant::now());
             let _=inner.refresh_provider_reports().await;
         }
-        if last_read.is_none_or(|t| t.elapsed() >= READ_PERIOD) {
+        if read_due {
             last_read = Some(tokio::time::Instant::now());
             if management.is_none() {
                 management = match tokio::time::timeout(PROVIDER_SETUP_TIMEOUT, owner.management(read_package(epoch))).await {
@@ -1039,14 +1051,18 @@ async fn pages(
 
 async fn read_dashboard(manager: &crate::native_owner::NativeManagement, owner: &str) -> Reads {
     use crate::native_owner::ManagementCommand as C;
-    let catalog = pages(manager, |after| C::Catalog { after, capability: None }).await;
-    let requests = pages(manager, |after| C::PoolAgents { after, pool_id: None, needs_my_action: false }).await;
-    let decisions = pages(manager, |after| C::PoolAgents { after, pool_id: None, needs_my_action: true }).await;
-    let approvals = manager
-        .central(C::SharedApprovals { room_id: None, execution_thread: None, room_allowance_after: None })
-        .await
-        .ok()
-        .and_then(|v| v["approvals"].as_array().map(|rows| rows.iter().filter(|r| r["canDecide"] == true).count() as u64));
+    let (catalog, requests, decisions, approvals) = tokio::join!(
+        pages(manager, |after| C::Catalog { after, capability: None }),
+        pages(manager, |after| C::PoolAgents { after, pool_id: None, needs_my_action: false }),
+        pages(manager, |after| C::PoolAgents { after, pool_id: None, needs_my_action: true }),
+        async {
+            manager
+                .central(C::SharedApprovals { room_id: None, execution_thread: None, room_allowance_after: None })
+                .await
+                .ok()
+                .and_then(|v| v["approvals"].as_array().map(|rows| rows.iter().filter(|r| r["canDecide"] == true).count() as u64))
+        },
+    );
     let inventory=local_resources(manager, catalog.as_deref(), requests.as_deref(), owner).await;
     Reads {
         inventory_available:inventory.is_some(),
@@ -1069,18 +1085,45 @@ async fn local_resources(
     manager: &crate::native_owner::NativeManagement,
     catalog: Option<&[Value]>, requests: Option<&[Value]>, owner: &str,
 ) -> Option<(Vec<ResourceUsage>,bool)> {
+    // Pre-index admitted agent counts per resource ID in O(catalog + requests)
+    // instead of scanning catalog × requests for every local resource.
+    let counts_by_resource: Option<std::collections::HashMap<&str, u64>> = catalog.zip(requests).map(|(catalog, requests)| {
+        let mut pools_to_resources: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+        for contribution in catalog {
+            if contribution["ownerMxid"] == owner
+                && let (Some(pool_id), Some(resource_id)) = (
+                    contribution["id"].as_str(),
+                    contribution["resourceId"].as_str(),
+                )
+            {
+                let list = pools_to_resources.entry(pool_id).or_default();
+                if !list.contains(&resource_id) {
+                    list.push(resource_id);
+                }
+            }
+        }
+        let mut counts = std::collections::HashMap::new();
+        for request in requests {
+            if request["resourceOwnerMxid"] == owner
+                && request["state"] == "admitted"
+                && let Some(pool_id) = request["poolId"].as_str()
+                && let Some(resources) = pools_to_resources.get(pool_id)
+            {
+                for &resource_id in resources {
+                    *counts.entry(resource_id).or_insert(0) += 1;
+                }
+            }
+        }
+        counts
+    });
     let mut rows = Vec::new();
     let mut after = String::new();
     for _ in 0..MAX_PAGES {
         let page = manager.resources(hagency_store::management::ResourceQuery { after, ..Default::default() }).await.ok()?;
         for resource in page.resources {
-            let agent_count = catalog.zip(requests).map(|(catalog, requests)| {
-                requests.iter().filter(|request| {
-                    request["resourceOwnerMxid"] == owner && request["state"] == "admitted"
-                        && catalog.iter().any(|contribution| contribution["ownerMxid"] == owner
-                            && contribution["resourceId"] == resource.id && contribution["id"] == request["poolId"])
-                }).count() as u64
-            });
+            let agent_count = counts_by_resource
+                .as_ref()
+                .map(|counts| counts.get(resource.id.as_str()).copied().unwrap_or(0));
             rows.push(ResourceUsage {
                 name: resource.local_name.map(|v| v.name).unwrap_or_else(|| resource.id.clone()),
                 id: resource.id,

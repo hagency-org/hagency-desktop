@@ -54,7 +54,7 @@ use tokio::{
 
 pub const ACCOUNTING_VERSION: &str = "antigravity-reported-v1";
 const MCP_SERVER_NAME: &str = "hagency_matrix";
-const MCP_MAX_BODY: usize = 16 * 1024;
+const MCP_MAX_BODY: usize = 320 * 1024;
 const MCP_CALL_WAIT: Duration = Duration::from_secs(65);
 const MAX_BUFFERED_EVENTS: usize = 256;
 const MAX_TURN_EVENTS: usize = 16_384;
@@ -302,6 +302,7 @@ pub async fn run<H: Host, C: Capture>(
     let live_item = format!("antigravity:{dispatch}");
     let mut requests = BTreeSet::new();
     let mut returns = BTreeSet::new();
+    let mut denied_tools = Vec::new();
     let mut buffered: VecDeque<SessionEvent> = VecDeque::new();
     let mut stopping = false;
 
@@ -343,9 +344,17 @@ pub async fn run<H: Host, C: Capture>(
                     }
                 }
                 SessionUpdate::ToolCall(info) => {
+                    if let Some(live) = &queue.live_text {
+                        live.observe_tool(&info.tool_call_id, || Some(hagency_runtime::progress::activity::Activity::acp(&info)));
+                    }
                     requests.insert(info.tool_call_id);
                 }
                 SessionUpdate::ToolCallUpdate(update) => {
+                    if let Some(live) = &queue.live_text
+                        && (!update.locations.is_empty() || update.raw_input.is_some() || update.args.is_some())
+                    {
+                        live.observe_tool(&update.tool_call_id, || Some(hagency_runtime::progress::activity::Activity::acp(&update)));
+                    }
                     if matches!(
                         update.status,
                         Some(ToolCallStatus::Completed | ToolCallStatus::Failed)
@@ -375,6 +384,7 @@ pub async fn run<H: Host, C: Capture>(
                 } else {
                     format!("antigravity.{raw_name}")
                 };
+                let tool_label = tool_name.clone();
                 let arguments = request.tool_call.effective_input();
                 let directory = approval_directory(&profile.cwd, &arguments);
                 let req_id_str = request_id.as_key();
@@ -427,6 +437,13 @@ pub async fn run<H: Host, C: Capture>(
                     } else {
                         select_permission_outcome(&request, answer)
                     };
+                    if !stopping
+                        && answer != claude_turn::ToolAnswer::Unanswered
+                        && (!matches!(answer, claude_turn::ToolAnswer::Allow)
+                            || matches!(outcome, RequestPermissionOutcome::Cancelled))
+                    {
+                        claude_turn::record_denied_tool(&mut denied_tools, &tool_label);
+                    }
                     wire.respond_permission(&request_id, outcome)
                         .await
                         .map_err(|_| Error::Protocol("Antigravity permission response"))?;
@@ -547,6 +564,7 @@ pub async fn run<H: Host, C: Capture>(
                     status,
                     requests: requests.len(),
                     returns: returns.len(),
+                    denied_tools,
                     cumulative: true,
                     late_failure: None,
                     octos: None,
@@ -781,7 +799,7 @@ async fn agy_missing_send_id_reports_the_advertised_contract_before_dispatch() {
     assert_eq!(result["isError"], true);
     let text = result["content"][0]["text"].as_str().unwrap();
     let error: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(error["error"], "invalid_room_tool_arguments");
+    assert_eq!(error["error"], "invalid_arguments");
     assert_eq!(error["executed"], false);
     assert_eq!(error["inputSchema"]["required"], json!(["call_id", "path"]));
     assert!(!text.contains("private-name.zip"));
@@ -829,7 +847,7 @@ async fn agy_room_bridge_exposes_and_validates_memory_tools_only_when_enabled() 
     assert_eq!(result["isError"], true);
     let text = result["content"][0]["text"].as_str().unwrap();
     let error: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(error["error"], "invalid_room_tool_arguments");
+    assert_eq!(error["error"], "invalid_arguments");
     assert_eq!(error["executed"], false);
     assert_eq!(error["tool"], "memory_propose");
     assert!(!text.contains("private-note"));
@@ -862,15 +880,15 @@ async fn call_room_tool(
         return text_result(RoomReply::unavailable());
     };
     let operation = match tools.parse(name, &params["arguments"]) {
-        Ok(operation) => operation,
-        Err(hagency_runtime::room_tools::Error::Malformed) => {
+        Ok(hagency_runtime::room_tools::RoomOperation::Invalid{reason,..}) => {
             // Only an advertised tool can be malformed. Report the published
             // contract without echoing input or allocating a delivery identity.
             let Some(definition) = tools.definitions().into_iter().find(|d| d["name"] == name) else {
                 return text_result(RoomReply::unavailable());
             };
             let error = json!({
-                "error": "invalid_room_tool_arguments",
+                "error": "invalid_arguments",
+                "reason":reason,
                 "executed": false,
                 "tool": name,
                 "description": definition["description"],
@@ -881,7 +899,8 @@ async fn call_room_tool(
                 "content": [{"type": "text", "text": error.to_string()}]
             });
         }
-        Err(hagency_runtime::room_tools::Error::Unsupported) => {
+        Ok(operation)=>operation,
+        Err(_) => {
             return text_result(RoomReply::unavailable());
         }
     };
@@ -955,6 +974,23 @@ mod tests {
         assert!(!is_progress(&update(SessionUpdate::CurrentModeUpdate {
             current_mode_id: "code".into(),
         })));
+    }
+
+    #[test]
+    fn denied_tool_recorder_deduplicates_sanitizes_and_bounds() {
+        let mut denied = Vec::new();
+        claude_turn::record_denied_tool(&mut denied, "antigravity.run_command");
+        claude_turn::record_denied_tool(&mut denied, "antigravity.run_command");
+        claude_turn::record_denied_tool(&mut denied, "  antigravity.write\n\tfile  ");
+        claude_turn::record_denied_tool(&mut denied, "   \n\r\t  ");
+        assert_eq!(
+            denied,
+            vec!["antigravity.run_command", "antigravity.writefile"]
+        );
+        for index in 0..32 {
+            claude_turn::record_denied_tool(&mut denied, &format!("tool_{index}"));
+        }
+        assert_eq!(denied.len(), 16);
     }
 
 }

@@ -301,7 +301,7 @@ come to this:
    clock set forward during a request reads the same way.
 
    A refusal caused by this process's own renewal counts as not asked
-   (Desktop #251). The Claude and Octos drivers renew an Agent's
+   (Desktop #251). The Claude, Antigravity and Octos drivers renew an Agent's
    activity lease beside the steps before its turn: the poll, the binding,
    the acknowledgement and the context. Each renewal moves the lease's
    epoch, and the server takes these steps only under the epoch in force
@@ -323,6 +323,23 @@ come to this:
    ends the run anyway. The server answers these steps a second time with
    what it answered the first time, so asking again is safe. The start of
    a turn is not asked again this way: no renewal runs beside it (#270).
+
+   **Keep an overlapping renewal through intake.** Claude, Antigravity and
+   Octos share the poll, demand binding, local inbox write and acknowledgement
+   in `work_intake::receive`. When a successful exchange finishes before a
+   renewal, the daemon keeps the result and continues polling that same
+   renewal. It can then apply the answer even if the server advanced the
+   epoch just after accepting the acknowledgement. A transient failure
+   keeps the renewal ID across backoff. Cancellation, a decided refusal or
+   either lease deadline prevents further progress. The two local writes
+   still use one stable epoch. The same rule covers room context, history,
+   decryption and provider setup before the call. The local context or input
+   commit takes a fresh proof after the read. No renewal can move its epoch
+   during that write or while attaching a session or preparing the call.
+   Final provider answers return immediately
+   so that a slow renewal cannot hide usage or a completed answer.
+   Codex handles intake renewal between its exchanges.
+
 4. **The end of a lease is the server's.** The daemon holds it two ways:
    counted from the moment it sent the request, with the time the server put
    in its answer, and read against its wall clock, which keeps running while

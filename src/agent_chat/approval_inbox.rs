@@ -44,9 +44,19 @@ script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
     mod.widgets.ApprovalInbox = #(ApprovalInbox::register_widget(vm)) {
-        ..mod.widgets.SolidView
-        width: Fill height: Fill flow: Down spacing: 10 padding: Inset{top: 32 left: 16 right: 16 bottom: 12} draw_bg.color: mod.widgets.RINX_PAGE
-        View {width: Fill height: 40 spacing: 8
+        ..mod.widgets.RoundedView
+        width: Fill { max: 600 }
+        height: Fill { max: 640 }
+        margin: Inset{top: 36, bottom: 24, left: 20, right: 20}
+        flow: Down spacing: 10 padding: Inset{top: 16 left: 18 right: 18 bottom: 16}
+        show_bg: true
+        draw_bg +: {
+            color: mod.widgets.RINX_ELEVATED
+            border_color: mod.widgets.RINX_BORDER_OVERLAY
+            border_size: 1.0
+            border_radius: mod.widgets.RINX_RADIUS_LG
+        }
+        View {width: Fill height: 40 spacing: 8 align: Align{y: 0.5}
             close := RinxBackButton {}
             refresh := RobrixNeutralIconButton {text: #(crate::i18n::tr("Refresh approval rooms")) i18n_text: "Refresh approval rooms"}
         }

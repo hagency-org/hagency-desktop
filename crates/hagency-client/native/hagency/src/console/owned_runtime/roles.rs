@@ -58,7 +58,7 @@ pub(super) fn tool(
             // The reason is one of the host's own sentences, never the model's words.
             tracing::info!(code = "agent_room_role_tool_invalid", tool, reason,
                 "A room role tool was called with arguments that cannot be used");
-            json!({ "error": "invalid_arguments", "hint": reason }).to_string()
+            json!({ "error": "invalid_arguments", "tool":tool, "reason":reason, "hint": reason }).to_string()
         }
         RoomRoleOperation::Set { role } if role.is_empty() => {
             let had = roles::get(root, room, by).is_some();

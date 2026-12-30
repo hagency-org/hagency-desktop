@@ -3,7 +3,7 @@
 pub use article_core::document;
 pub mod rich_input;
 pub mod body_selection;
-pub use makepad_markdown_widgets::{math, content, content_view, emoji, diagram, diagram_view};
+pub use makepad_markdown_widgets::{math, content, content_view, emoji, diagram, diagram_view, selection_slot};
 pub mod math_view;
 mod rich_layout;
 

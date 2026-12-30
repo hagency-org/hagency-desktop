@@ -4,7 +4,9 @@ use super::back_swipe::BackSwipe;
 
 use crate::{
     app::{AppState, AppStateAction, SelectedRoom},
+    hagency::ui::{HagencyAction, HagencyPanelWidgetRefExt},
     home::{
+        main_desktop_ui::MainDesktopUIWidgetExt,
         mobile_chat_info::MobileChatInfoWidgetRefExt,
         invite_screen::InviteScreenWidgetRefExt,
         navigation_tab_bar::{NavigationBarAction, SelectedTab},
@@ -38,7 +40,7 @@ script_mod! {
     // and places its own screen widget inside the body.
     mod.widgets.RobrixStackNavigationView = StackNavigationView {
         width: Fill, height: Fill
-        draw_bg.color: (COLOR_PRIMARY)
+        draw_bg +: {color: instance((COLOR_PRIMARY))}
         header +: {
             height: (mod.widgets.STACK_VIEW_HEADER_HEIGHT),
             padding: 0
@@ -46,7 +48,7 @@ script_mod! {
 
             show_bg: true
             draw_bg +: {
-                color: mod.widgets.RINX_PAGE
+                color: instance(mod.widgets.RINX_PAGE)
                 pixel: fn() {return self.color}
             }
 
@@ -155,8 +157,11 @@ script_mod! {
                     color: (COLOR_SECONDARY)
                 }
 
-                AccountCachedWidget {
-                    navigation_tab_bar := mod.widgets.NavigationTabBar {}
+                desktop_nav_rail := View {
+                    width: Fit, height: Fill
+                    AccountCachedWidget {
+                        navigation_tab_bar := mod.widgets.NavigationTabBar {}
+                    }
                 }
 
                 // To the right of that, we use the PageFlip widget to show either
@@ -179,6 +184,20 @@ script_mod! {
                         flow: Down
 
                         desktop_ui := mod.widgets.MainDesktopUI {}
+                    }
+
+                    agents_page := RoundedView {
+                        width: Fill, height: Fill
+                        margin: Inset{top: 3, left: 1, right: 0, bottom: 0}
+                        show_bg: true,
+                        draw_bg +: {
+                            color: (COLOR_PRIMARY)
+                            border_radius: 4.0
+                        }
+
+                        AccountCachedWidget {
+                            mobile_hagency_panel := mod.widgets.HagencyPanel {standalone_tabs: true}
+                        }
                     }
 
                     contacts_page := MobileHub {kind: 0}
@@ -230,7 +249,7 @@ script_mod! {
                 flow: Overlay
 
                 show_bg: true
-                draw_bg.color: (COLOR_PRIMARY)
+                draw_bg +: {color: instance((COLOR_PRIMARY))}
 
                 view_stack := StackNavigation {
                     root_view +: {
@@ -256,6 +275,14 @@ script_mod! {
                                 flow: Down
 
                                 mod.widgets.RoomsSideBar {}
+                            }
+
+                            agents_page := View {
+                                width: Fill, height: Fill
+
+                                AccountCachedWidget {
+                                    mobile_hagency_panel := mod.widgets.HagencyPanel {standalone_tabs: true}
+                                }
                             }
 
                             contacts_page := MobileHub {kind: 0}
@@ -296,6 +323,7 @@ script_mod! {
 
                     stack_templates: {
                         RoomScreenStackNavigationView := mod.widgets.RobrixStackNavigationView {
+                            draw_bg.color: mod.widgets.RINX_PAGE
                             header +: {content +: {
                                 title_container +: {padding: Inset{left: 62 right: 54}}
                                 info_controls := View {
@@ -304,9 +332,11 @@ script_mod! {
                                 }
                             }}
                             body +: {
+                                // Only the chat composer paints and pads the bottom safe area.
+                                padding +: {bottom: 0}
                                 room_screen := mod.widgets.RoomScreen {
                                     room_screen_wrapper +: {
-                                        draw_bg.color: mod.widgets.RINX_PAGE
+                                        draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
                                         room_columns +: {
                                             chat_center +: {
                                                 timeline_and_input_bar +: {
@@ -440,6 +470,22 @@ pub fn effective_is_desktop(cx: &mut Cx) -> bool {
         .unwrap_or(true) // Before the first selection, default to desktop mode
 }
 
+/// The rails occupy only a sliver of the pane. Follow the enclosing layout,
+/// even inside a narrow embedded pane on a wide screen. Standalone rails
+/// have no HomeScreen selection and use the display and preference directly.
+pub(super) fn rail_selector(mode: ViewModeOverride) -> impl FnMut(&mut Cx, &Vec2d) -> LiveId {
+    move |cx, parent_size| {
+        let desktop = cx.global::<MainViewIsDesktop>().0.unwrap_or_else(|| match mode {
+            ViewModeOverride::Automatic if !cx.display_context.is_screen_size_known() =>
+                cx.display_context.is_desktop_width(parent_size.x),
+            ViewModeOverride::Automatic => cx.display_context.is_desktop(),
+            ViewModeOverride::ForceWide => true,
+            ViewModeOverride::ForceNarrow => false,
+        });
+        if desktop { live_id!(Desktop) } else { live_id!(Mobile) }
+    }
+}
+
 /// Sets the layout [`effective_is_desktop()`] reports, as [`HomeScreen`] does on a selection.
 #[cfg(test)]
 pub(crate) fn set_effective_is_desktop_for_test(cx: &mut Cx, is_desktop: Option<bool>) {
@@ -481,6 +527,9 @@ pub struct HomeScreen {
 
     /// The frame (redraw id) the mini-apps region was last laid out for.
     #[rust] mini_apps_side_redraw: u64,
+
+    /// Whether the desktop left sidebar (navigation rail + rooms list) is collapsed.
+    #[rust] sidebar_collapsed: bool,
 }
 
 impl ScriptHook for HomeScreen {
@@ -559,10 +608,45 @@ impl Widget for HomeScreen {
                     }
                 }
                 if effective_is_desktop(cx) && (
-                    matches!(action.downcast_ref::<crate::home::main_desktop_ui::MainDesktopUiAction>(), Some(crate::home::main_desktop_ui::MainDesktopUiAction::ShowChats))
+                    matches!(
+                        action.downcast_ref::<crate::home::main_desktop_ui::MainDesktopUiAction>(),
+                        Some(
+                            crate::home::main_desktop_ui::MainDesktopUiAction::ShowChats
+                                | crate::home::main_desktop_ui::MainDesktopUiAction::OpenRoomInNewTab(_)
+                                | crate::home::main_desktop_ui::MainDesktopUiAction::SelectRoomTab(_)
+                        )
+                    )
                     || matches!(action.downcast_ref::<RoomsListAction>(), Some(RoomsListAction::Selected(_)))
+                    || matches!(
+                        action.downcast_ref::<super::room_context_menu::RoomContextMenuAction>(),
+                        Some(super::room_context_menu::RoomContextMenuAction::OpenRoomSettings(_))
+                    )
                 ) {
-                    self.switch_to_tab(cx, app_state, SelectedTab::Home);
+                    if !matches!(app_state.selected_tab, SelectedTab::Home | SelectedTab::Space { .. }) {
+                        let target = if matches!(self.previous_selection, SelectedTab::Home | SelectedTab::Space { .. }) {
+                            self.previous_selection.clone()
+                        } else {
+                            SelectedTab::Home
+                        };
+                        self.switch_to_tab(cx, app_state, target);
+                    }
+                    self.view.mini_apps_side_region(cx, ids!(mini_apps_side)).reveal_chat(cx);
+                }
+                if !effective_is_desktop(cx)
+                    && let Some(super::room_context_menu::RoomContextMenuAction::OpenRoomSettings(room_name_id)) =
+                        action.downcast_ref()
+                {
+                    self.open_mobile_room_settings(cx, app_state, room_name_id.clone());
+                }
+                if effective_is_desktop(cx)
+                    && let Some(crate::home::main_desktop_ui::MainDesktopUiAction::CloseRoomTab(tab_id)) = action.downcast_ref()
+                    && !matches!(app_state.selected_tab, SelectedTab::Home | SelectedTab::Space { .. })
+                {
+                    // `home_page` is currently inactive in PageFlip, so forward CloseRoomTab
+                    // directly to MainDesktopUI without leaving Settings/Contacts/AddRoom.
+                    self.view
+                        .main_desktop_ui(cx, ids!(Desktop.home_screen_page_flip.home_page.desktop_ui))
+                        .close_room_tab(cx, *tab_id);
                 }
                 if let Some(super::room_history::RoomHistoryAction::Jump {room, event}) = action.downcast_ref() {
                     if !effective_is_desktop(cx) {
@@ -582,8 +666,43 @@ impl Widget for HomeScreen {
                         }
                     }
                 }
+                if let Some(hagency_action) = action.downcast_ref::<HagencyAction>()
+                    && !effective_is_desktop(cx)
+                    && !matches!(hagency_action, HagencyAction::NewProject)
+                {
+                    if matches!(hagency_action, HagencyAction::Close) {
+                        if app_state.selected_tab == SelectedTab::Agents {
+                            let target = if self.previous_selection == SelectedTab::Agents {
+                                SelectedTab::Home
+                            } else {
+                                self.previous_selection.clone()
+                            };
+                            self.switch_to_tab(cx, app_state, target);
+                        }
+                    } else {
+                        if self.mobile_chat_info.is_some() || app_state.selected_room.is_some() {
+                            if let Some(room) = app_state.selected_room.take() {
+                                room.close_thread_timeline(cx);
+                            }
+                            self.clear_mobile_navigation_state(cx);
+                        }
+                        self.view.mini_apps_side_region(cx, ids!(mini_apps_side)).reveal_chat(cx);
+                        self.switch_to_tab(cx, app_state, SelectedTab::Agents);
+                        if let Some(page) = self.update_active_page_from_selection(cx, app_state) {
+                            page.hagency_panel(cx, ids!(mobile_hagency_panel)).action(cx, hagency_action);
+                        }
+                        self.view.redraw(cx);
+                    }
+                }
                 if matches!(action.downcast_ref(), Some(NavigationBarAction::GoToTab(_) | NavigationBarAction::GoToHome | NavigationBarAction::GoToAddRoom | NavigationBarAction::GoToSpace { .. } | NavigationBarAction::OpenSettings | NavigationBarAction::OpenOwnProfile)) || matches!(action.downcast_ref(), Some(crate::logout::logout_confirm_modal::LogoutAction::ClearAppState { .. })) {
                     self.pending_new_chat = false;
+                }
+                if matches!(action.downcast_ref(), Some(crate::logout::logout_confirm_modal::LogoutAction::ClearAppState { .. })) {
+                    self.sidebar_collapsed = false;
+                    let desktop_nav_rail = self.view.widget(cx, ids!(Desktop.desktop_nav_rail));
+                    if !desktop_nav_rail.is_empty() {
+                        desktop_nav_rail.set_visible(cx, true);
+                    }
                 }
                 match action.downcast_ref() {
                     Some(NavigationBarAction::GoToTab(tab)) => {
@@ -611,8 +730,11 @@ impl Widget for HomeScreen {
                     Some(NavigationBarAction::GoToSpace { space_name_id }) => {
                         self.switch_to_tab(cx, app_state, SelectedTab::Space { space_name_id: space_name_id.clone() });
                     }
-                    // Only open the settings screen if it is not currently open.
+                    // Only open the embedded settings page when not hosted in a native desktop window.
                     Some(NavigationBarAction::OpenSettings | NavigationBarAction::OpenOwnProfile) => {
+                        if crate::settings::window::uses_native_window(cx) && effective_is_desktop(cx) {
+                            continue;
+                        }
                         if !matches!(app_state.selected_tab, SelectedTab::Settings) {
                             self.previous_selection = std::mem::replace(&mut app_state.selected_tab, SelectedTab::Settings);
                             cx.action(NavigationBarAction::TabSelected(app_state.selected_tab.clone()));
@@ -650,6 +772,17 @@ impl Widget for HomeScreen {
                         self.is_spaces_bar_shown = !self.is_spaces_bar_shown;
                         self.view.spaces_bar_wrapper(cx, ids!(spaces_bar_wrapper))
                             .show_or_hide(cx, self.is_spaces_bar_shown);
+                    }
+                    Some(NavigationBarAction::SetSidebarCollapsed(collapsed)) => {
+                        self.sidebar_collapsed = *collapsed;
+                        let desktop_nav_rail = self.view.widget(cx, ids!(Desktop.desktop_nav_rail));
+                        if !desktop_nav_rail.is_empty() {
+                            desktop_nav_rail.set_visible(cx, !*collapsed);
+                        }
+                        self.view
+                            .main_desktop_ui(cx, ids!(Desktop.home_screen_page_flip.home_page.desktop_ui))
+                            .sync_sidebar_collapsed(cx, *collapsed);
+                        self.view.redraw(cx);
                     }
                     // We're the ones who emitted this action, so we don't need to handle it again.
                     Some(NavigationBarAction::TabSelected(SelectedTab::Contacts)) if self.pending_new_chat => {
@@ -753,13 +886,14 @@ impl Widget for HomeScreen {
             }
         }
 
-        // Consume a contact-page Back before the StackNavigation widget sees
-        // its generated Pop on the next event turn (it otherwise pops to root).
+        // Consume a contact-page or Chat Info subpanel Back before StackNavigation sees
+        // its generated Pop on the next event turn (it otherwise pops past the subpanel/room).
         // Keep every unrelated widget/backend action in the same batch.
         let mut generated = cx.capture_actions(|cx| self.view.handle_event(cx, event, scope));
         generated.retain(|action| {
             !(matches!(action.as_widget_action().cast(), StackNavigationAction::Pop)
-                && self.dismiss_mobile_profile(cx))
+                && (self.dismiss_mobile_profile(cx)
+                    || self.dismiss_mobile_chat_info_subpanel(cx)))
         });
         cx.extend_actions(generated);
 
@@ -778,9 +912,16 @@ impl Widget for HomeScreen {
         // the PageFlip widget will have been reset to its default,
         // so we must re-set it to the correct page based on `app_state.selected_tab`.
         self.update_active_page_from_selection(cx, app_state);
-        let show_tabs = matches!(app_state.selected_tab, SelectedTab::Home | SelectedTab::Contacts | SelectedTab::Discover | SelectedTab::Me | SelectedTab::Space {..})
+        let show_tabs = matches!(app_state.selected_tab, SelectedTab::Home | SelectedTab::Agents | SelectedTab::Contacts | SelectedTab::Discover | SelectedTab::Me | SelectedTab::Space {..})
             && !(app_state.selected_tab == SelectedTab::Contacts && self.mobile_detail_open);
         self.view.view(cx, ids!(mobile_navigation)).set_visible(cx, show_tabs);
+        let desktop_nav_rail = self.view.widget(cx, ids!(Desktop.desktop_nav_rail));
+        if !desktop_nav_rail.is_empty() && desktop_nav_rail.visible() == self.sidebar_collapsed {
+            desktop_nav_rail.set_visible(cx, !self.sidebar_collapsed);
+        }
+        self.view
+            .main_desktop_ui(cx, ids!(Desktop.home_screen_page_flip.home_page.desktop_ui))
+            .sync_sidebar_collapsed(cx, self.sidebar_collapsed);
 
         // Contact details share the stack's single mobile header. Query the
         // current view rather than retaining any released room widget.
@@ -835,9 +976,18 @@ impl HomeScreen {
                 vm.bx.heap.value(widgets, LiveId::from_str(name).into(), NoTrap).as_number().unwrap_or(0.0)
             })
         });
-        let rooms = self.view.dock(cx, ids!(dock)).splitter_position(id!(root))
-            .unwrap_or(ROOMS_DEFAULT);
+        let rail = if self.sidebar_collapsed { 0.0 } else { rail };
+        let rooms = if self.sidebar_collapsed {
+            0.0
+        } else {
+            self.view.dock(cx, ids!(dock)).splitter_position(id!(root))
+                .unwrap_or(ROOMS_DEFAULT)
+        };
         let covers = side.prepare(cx, size.x - rail - inset, rooms, desktop, saved_width);
+        let allow_pop_out = desktop && crate::hagency::ui::SUPPORTS_LOCAL_HOSTING;
+        self.view
+            .widget(cx, ids!(mini_apps_side.frame.header.pop_out))
+            .set_visible(cx, allow_pop_out);
         // Only the desktop page beside the left bar gives way to an overlay;
         // an unswitched Mobile variant this frame is never touched.
         let mut page = self.view.widget(cx, ids!(Desktop.home_screen_page_flip));
@@ -916,6 +1066,16 @@ impl HomeScreen {
         self.view.redraw(cx);
         true
     }
+
+    fn dismiss_mobile_chat_info_subpanel(&mut self, cx: &mut Cx) -> bool {
+        if effective_is_desktop(cx) { return false; }
+        let Some(info_id) = self.mobile_chat_info else { return false; };
+        let stack = self.view.stack_navigation(cx, ids!(view_stack));
+        stack
+            .view_by_id(cx, info_id)
+            .mobile_chat_info(cx, ids!(chat_info))
+            .step_back_subpanel(cx)
+    }
     /// Installs a variant selector on the main `AdaptiveView` that honors the
     /// current [`ViewModeOverride`] preference, and publishes each choice so
     /// that `effective_is_desktop()` always matches that same view mode.
@@ -980,20 +1140,29 @@ impl HomeScreen {
         cx: &mut Cx,
         app_state: &mut AppState,
     ) -> Option<WidgetRef> {
-        self.view
+        let page = self.view
             .page_flip(cx, ids!(home_screen_page_flip))
             .set_active_page(
                 cx,
                 match app_state.selected_tab {
                     SelectedTab::Space { .. }
                     | SelectedTab::Home => id!(home_page),
+                    SelectedTab::Agents => id!(agents_page),
                     SelectedTab::Contacts => id!(contacts_page),
                     SelectedTab::Discover => id!(discover_page),
                     SelectedTab::Me => id!(me_page),
                     SelectedTab::Settings => id!(settings_page),
                     SelectedTab::AddRoom => id!(add_room_page),
                 },
-            )
+            );
+        if app_state.selected_tab == SelectedTab::Agents
+            && let Some(agents_page) = page.as_ref()
+        {
+            agents_page
+                .hagency_panel(cx, ids!(mobile_hagency_panel))
+                .ensure_open_default(cx);
+        }
+        page
     }
 
     /// Populates a `StackNavigationView` with the given room/screen's info.
@@ -1068,6 +1237,9 @@ impl HomeScreen {
         if stack_navigation.stack_view_ids().contains(&view_id) {
             return;
         }
+        if self.mobile_chat_info == Some(view_id) {
+            self.mobile_chat_info = None;
+        }
         let stack_navigation_view = stack_navigation.view_by_id(cx, view_id);
         Self::hide_displayed_stack_screen(cx, &stack_navigation_view);
     }
@@ -1104,6 +1276,53 @@ impl HomeScreen {
             .hide_displayed_space(cx);
     }
 
+    /// Opens the mobile room info/settings screen for `room_name_id`.
+    fn open_mobile_room_settings(
+        &mut self,
+        cx: &mut Cx,
+        app_state: &mut AppState,
+        room_name_id: RoomNameId,
+    ) {
+        if !matches!(app_state.selected_tab, SelectedTab::Home | SelectedTab::Space { .. }) {
+            let target = if matches!(self.previous_selection, SelectedTab::Home | SelectedTab::Space { .. }) {
+                self.previous_selection.clone()
+            } else {
+                SelectedTab::Home
+            };
+            self.switch_to_tab(cx, app_state, target);
+        }
+        let stack = self.view.stack_navigation(cx, ids!(view_stack));
+        let selected = SelectedRoom::JoinedRoom {
+            room_name_id: room_name_id.clone(),
+        };
+        if let Some(info_id) = self.mobile_chat_info {
+            stack
+                .view_by_id(cx, info_id)
+                .mobile_chat_info(cx, ids!(chat_info))
+                .show(cx, room_name_id);
+            app_state.selected_room = Some(selected);
+            self.view.redraw(cx);
+            return;
+        }
+        if stack.is_transitioning() {
+            return;
+        }
+        if stack.current_view().is_some()
+            && let Some(prev) = app_state.selected_room.take()
+            && prev != selected
+        {
+            self.mobile_screen_history.push(prev);
+        }
+        app_state.selected_room = Some(selected);
+        if let Some((info_id, info)) = stack.create_view_from_template(cx, id!(ChatInfoStackNavigationView)) {
+            info.mobile_chat_info(cx, ids!(chat_info)).show(cx, room_name_id);
+            stack.set_title(cx, info_id, crate::i18n::tr("Chat Info"));
+            self.mobile_chat_info = Some(info_id);
+            stack.push(cx, info_id);
+            self.view.redraw(cx);
+        }
+    }
+
     /// Pushes the given screen onto the mobile screen history and animates it in.
     fn push_selected_screen_view(
         &mut self,
@@ -1117,20 +1336,35 @@ impl HomeScreen {
         }
         let has_current_mobile_screen = stack_navigation.current_view().is_some();
         // If it has the same room ID and the same screen type (invite, joined, etc),
-        // then we actually don't need to do anything. Otherwise we need to change it
-        // to a new screen, e.g., a joined RoomScreen or a joined SpaceLobbyScreen.
+        // then we actually don't need to do anything — unless Chat Info is covering it.
         let is_same_screen = app_state.selected_room.as_ref().is_some_and(|c|
             c == &sr && std::mem::discriminant(c) == std::mem::discriminant(&sr)
         );
-        if has_current_mobile_screen && is_same_screen {
+        if has_current_mobile_screen && is_same_screen && self.mobile_chat_info.is_none() {
             return;
         }
+        // Capture any active Chat Info view before `populate_mobile_stack_view` allocates a
+        // dynamic stack slot (which could otherwise reuse `info_id` if not currently visible).
+        let prev_chat_info = self
+            .mobile_chat_info
+            .map(|info_id| stack_navigation.view_by_id(cx, info_id));
         let Some(view_id) = self.populate_mobile_stack_view(cx, &stack_navigation, &sr) else {
             return;
         };
 
+        // Leaving Chat Info (e.g., opening a thread from RoomThreadsPanel) must clear
+        // `mobile_chat_info` and clean up the covered ChatInfo view so Back, profile
+        // dismissal, and subsequent Chat Info taps behave normally on the new screen.
+        if self.mobile_chat_info.take().is_some()
+            && let Some(info_view) = prev_chat_info
+        {
+            info_view.mobile_chat_info(cx, ids!(chat_info)).close_picker(cx);
+            info_view.mobile_chat_info(cx, ids!(chat_info)).clear();
+        }
+
         // Save the current selected_room onto the navigation stack before replacing it.
-        if has_current_mobile_screen {
+        // When returning from Chat Info to the same room, avoid duplicating it in history.
+        if has_current_mobile_screen && !is_same_screen {
             if let Some(prev) = app_state.selected_room.take() {
                 self.mobile_screen_history.push(prev);
             }
@@ -1191,17 +1425,29 @@ impl HomeScreen {
         if stack_nav.is_transitioning() {
             return;
         }
-        if self.dismiss_mobile_profile(cx) { return; }
-        if self.mobile_chat_info.is_some() {
+        if self.dismiss_mobile_profile(cx) || self.dismiss_mobile_chat_info_subpanel(cx) {
+            return;
+        }
+        if let Some(info_id) = self.mobile_chat_info {
             // StackNavigation releases the covered room. Rehydrate it through
             // the regular timeline/draft restore path before revealing it.
             // Keeping a released room live retains stale cached draw areas.
             if let Some(selected) = app_state.selected_room.as_ref() {
                 if let Some(view_id) = self.populate_mobile_stack_view(cx, &stack_nav, selected) {
+                    let info_view = stack_nav.view_by_id(cx, info_id);
+                    info_view.mobile_chat_info(cx, ids!(chat_info)).close_picker(cx);
+                    info_view.mobile_chat_info(cx, ids!(chat_info)).clear();
                     self.mobile_chat_info = None;
                     stack_nav.pop_to_view(cx, view_id);
                     self.view.redraw(cx);
                 }
+            } else {
+                let info_view = stack_nav.view_by_id(cx, info_id);
+                info_view.mobile_chat_info(cx, ids!(chat_info)).close_picker(cx);
+                info_view.mobile_chat_info(cx, ids!(chat_info)).clear();
+                self.mobile_chat_info = None;
+                stack_nav.pop_to_root(cx);
+                self.view.redraw(cx);
             }
             return;
         }
@@ -1302,7 +1548,12 @@ pub(crate) mod responsive_layout_tests {
     }
 
     fn home() -> (Cx, HomeScreen, AppState) {
+        home_with_insets(SafeAreaInsets::default())
+    }
+
+    fn home_with_insets(insets: SafeAreaInsets) -> (Cx, HomeScreen, AppState) {
         let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.display_context.safe_area_insets = insets;
         // OctoSense's outer window stays wide while only the Rinx tile resizes.
         cx.display_context.screen_size = dvec2(1440.0, 900.0);
         let home = cx.with_vm(|vm| {
@@ -1317,16 +1568,111 @@ pub(crate) mod responsive_layout_tests {
         (cx, home, AppState::default())
     }
 
+    #[test]
+    fn only_the_chat_stack_leaves_bottom_inset_to_its_composer() {
+        let insets = SafeAreaInsets {left: 12.0, right: 16.0, bottom: 34.0, ..Default::default()};
+        let (mut cx, mut home, mut state) = home_with_insets(insets);
+        draw_pane(&mut cx, &mut home, &mut state, 390.0);
+        let stack = home.view.stack_navigation(&cx, ids!(view_stack));
+        for (template, bottom) in [
+            (id!(RoomScreenStackNavigationView), 0.0),
+            (id!(ChatInfoStackNavigationView), insets.bottom),
+            (id!(InviteScreenStackNavigationView), insets.bottom),
+            (id!(SpaceLobbyScreenStackNavigationView), insets.bottom),
+        ] {
+            let (_, screen) = stack.create_view_from_template(&mut cx, template).unwrap();
+            let body = screen.view(&cx, ids!(body));
+            let padding = body.borrow().unwrap().layout.padding;
+            assert_eq!((padding.left, padding.right), (insets.left, insets.right), "{template}");
+            assert_eq!(padding.bottom, bottom, "{template}");
+        }
+        cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+    }
+
+    #[test]
+    fn opening_thread_from_mobile_chat_info_clears_chat_info_and_restores_back_stack() {
+        let (mut cx, mut home1, mut state) = home();
+        draw_pane(&mut cx, &mut home1, &mut state, 390.0);
+        let room_name_id = RoomNameId::new(
+            matrix_sdk::RoomDisplayName::Named("General".into()),
+            ruma::owned_room_id!("!threads-stack:example.org"),
+        );
+        let joined = SelectedRoom::JoinedRoom {
+            room_name_id: room_name_id.clone(),
+        };
+        let thread = SelectedRoom::Thread {
+            room_name_id: room_name_id.clone(),
+            thread_root_event_id: ruma::owned_event_id!("$root_thread_1"),
+        };
+
+        // Simulate Chat Info open over the current joined room (not mid-transition).
+        let stack = home1.view.stack_navigation(&cx, ids!(view_stack));
+        let (info_id, info) = stack
+            .create_view_from_template(&mut cx, id!(ChatInfoStackNavigationView))
+            .unwrap();
+        info.mobile_chat_info(&mut cx, ids!(chat_info))
+            .show(&mut cx, room_name_id.clone());
+        state.selected_room = Some(joined.clone());
+        home1.mobile_chat_info = Some(info_id);
+        assert!(!home1.dismiss_mobile_chat_info_subpanel(&mut cx));
+
+        // Opening a thread from RoomThreadsPanel inside Chat Info must clear `mobile_chat_info`
+        // and clean up the Chat Info view so Back, profile dismissal, and Chat Info taps work.
+        home1.push_selected_screen_view(&mut cx, &mut state, thread.clone());
+        assert!(
+            home1.mobile_chat_info.is_none(),
+            "opening a thread from Chat Info must clear mobile_chat_info"
+        );
+        assert!(
+            info.mobile_chat_info(&cx, ids!(chat_info))
+                .displayed_room_id()
+                .is_none(),
+            "leaving Chat Info for a thread must clear the covered ChatInfo widget"
+        );
+        assert_eq!(state.selected_room, Some(thread.clone()));
+
+        // Pressing Back from the thread (with `mobile_chat_info == None` and parent room in history)
+        // must return to the parent room rather than re-opening the thread.
+        let (mut cx2, mut home2, mut state2) = home();
+        draw_pane(&mut cx2, &mut home2, &mut state2, 390.0);
+        home2.mobile_screen_history.push(joined.clone());
+        state2.selected_room = Some(thread);
+        home2.mobile_chat_info = None;
+        home2.pop_selected_screen_view(&mut cx2, &mut state2);
+        assert_eq!(state2.selected_room, Some(joined.clone()));
+        assert!(home2.mobile_screen_history.is_empty());
+        assert!(home2.mobile_chat_info.is_none());
+
+        // Re-entering the same room from Chat Info must clear `mobile_chat_info` without duplicating history.
+        let (mut cx3, mut home3, mut state3) = home();
+        draw_pane(&mut cx3, &mut home3, &mut state3, 390.0);
+        let stack3 = home3.view.stack_navigation(&cx3, ids!(view_stack));
+        let (info_id3, info3) = stack3
+            .create_view_from_template(&mut cx3, id!(ChatInfoStackNavigationView))
+            .unwrap();
+        info3
+            .mobile_chat_info(&mut cx3, ids!(chat_info))
+            .show(&mut cx3, room_name_id);
+        state3.selected_room = Some(joined.clone());
+        home3.mobile_chat_info = Some(info_id3);
+        home3.push_selected_screen_view(&mut cx3, &mut state3, joined.clone());
+        assert!(home3.mobile_chat_info.is_none());
+        assert_eq!(state3.selected_room, Some(joined));
+        assert!(home3.mobile_screen_history.is_empty());
+    }
+
     fn draw_pane(cx: &mut Cx, home: &mut HomeScreen, state: &mut AppState, width: f64) {
         cx.redraw_all();
         let pass = DrawPass::new(cx);
         pass.set_size(cx, dvec2(1440.0, 900.0));
         let mut list = DrawList2d::new(cx);
-        let event = DrawEvent::default();
+        let overlay = Overlay {draw_list: DrawList::new(cx)};
+        let event = std::mem::take(&mut cx.new_draw_event);
         let mut draw = CxDraw::new(cx, &event);
         let mut cx2d = Cx2d::new(&mut draw);
         cx2d.begin_pass(&pass, None);
         list.begin_always(&mut cx2d);
+        overlay.begin(&mut cx2d);
         cx2d.begin_root_turtle(dvec2(1440.0, 900.0), Layout::flow_overlay());
         home.draw_walk_all(&mut cx2d, &mut Scope::with_data(state), Walk {
             width: Size::Fixed(width),
@@ -1334,6 +1680,7 @@ pub(crate) mod responsive_layout_tests {
             ..Walk::default()
         });
         cx2d.end_pass_sized_turtle();
+        overlay.end(&mut cx2d);
         list.end(&mut cx2d);
         cx2d.end_pass(&pass);
     }
@@ -1382,6 +1729,80 @@ pub(crate) mod responsive_layout_tests {
         }
     }
 
+    fn check_rails(cx: &mut Cx, home: &HomeScreen, desktop: bool) {
+        assert_layout(cx, home, desktop);
+        let navigation = home.view.widget(cx, ids!(navigation_tab_bar));
+        let bar = navigation.borrow::<crate::home::navigation_tab_bar::NavigationTabBar>().unwrap();
+        assert_eq!(bar.active_variant(), Some(if desktop { id!(Desktop) } else { id!(Mobile) }));
+        drop(bar);
+        if desktop {
+            let spaces = home.view.widget(cx, ids!(root_spaces_bar));
+            let spaces = spaces.borrow::<crate::home::spaces_bar::SpacesBar>().unwrap();
+            assert_eq!(spaces.active_variant(), Some(id!(Desktop)));
+            let width = home.view.widget(cx, ids!(navigation_tab_bar.Desktop)).area().rect(cx).size.x;
+            assert!((width - 76.0).abs() < 1.0, "desktop rail width: {width}");
+        }
+    }
+
+    fn show_spaces(cx: &mut Cx, home: &mut HomeScreen, state: &mut AppState) {
+        use crate::shared::navigation_bar_button::NavigationBarButtonAction;
+        let uid = home.view.widget(cx, ids!(more_button)).widget_uid();
+        let actions = cx.capture_actions(|cx| cx.widget_action(uid, NavigationBarButtonAction::Clicked));
+        home.handle_event(cx, &Event::Actions(actions), &mut Scope::with_data(state));
+    }
+
+    #[test]
+    fn detached_mini_apps_resize_preserves_settings_and_mobile_navigation() {
+        use crate::miniapps::window::MiniAppsWindowHostWidgetRefExt;
+        for (width, desktop) in [(1280.0, true), (480.0, false)] {
+            let (mut cx, mut home, mut state) = home();
+            let main_size = dvec2(width, 800.0);
+            cx.display_context.screen_size = main_size;
+            state.selected_tab = if desktop { SelectedTab::Settings } else { SelectedTab::Home };
+            draw_pane(&mut cx, &mut home, &mut state, width);
+            if desktop { show_spaces(&mut cx, &mut home, &mut state); }
+            draw_pane(&mut cx, &mut home, &mut state, width);
+            check_rails(&mut cx, &home, desktop);
+            let settings_width = |cx: &mut Cx, home: &HomeScreen| {
+                home.view.widget(cx, ids!(settings_page)).area().rect(cx).size.x
+            };
+            let before = settings_width(&mut cx, &home);
+            if desktop { assert!(before > 1200.0, "settings width: {before}"); }
+            let host = cx.with_vm(|vm| {
+                let value = script_eval!(vm, {mod.widgets.MiniAppsWindowHost {}});
+                WidgetRef::script_from_value(vm, value)
+            });
+            let mini = host.as_mini_apps_window_host();
+            mini.action(&mut cx, &crate::miniapps::MiniAppsAction::Open);
+            for size in [dvec2(520.0, 700.0), dvec2(1100.0, 800.0)] {
+                let actions = crate::shared::secondary_window::tests::resize_and_draw(&mut cx, &host, &mut state, size);
+                home.handle_event(&mut cx, &Event::Actions(actions), &mut Scope::with_data(&mut state));
+                draw_pane(&mut cx, &mut home, &mut state, width);
+                check_rails(&mut cx, &home, desktop);
+                if desktop {
+                    assert_eq!(state.selected_tab, SelectedTab::Settings);
+                    assert_eq!(settings_width(&mut cx, &home), before);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn automatic_rails_follow_the_pane_after_forced_modes() {
+        let (mut cx, mut home, mut state) = home();
+        cx.display_context.screen_size = dvec2(1280.0, 800.0);
+        state.selected_tab = SelectedTab::Home;
+        draw_pane(&mut cx, &mut home, &mut state, 1280.0);
+        show_spaces(&mut cx, &mut home, &mut state);
+        for mode in [ViewModeOverride::ForceWide, ViewModeOverride::ForceNarrow, ViewModeOverride::Automatic] {
+            state.app_prefs.view_mode = mode;
+            let actions = cx.capture_actions(|cx| state.app_prefs.on_view_mode_changed(cx));
+            home.handle_event(&mut cx, &Event::Actions(actions), &mut Scope::with_data(&mut state));
+            for _ in 0..3 { draw_pane(&mut cx, &mut home, &mut state, 1280.0); }
+            check_rails(&mut cx, &home, mode != ViewModeOverride::ForceNarrow);
+        }
+    }
+
     #[test]
     fn returning_to_automatic_uses_the_current_pane() {
         let (mut cx, mut home, mut state) = home();
@@ -1395,6 +1816,77 @@ pub(crate) mod responsive_layout_tests {
             draw_pane(&mut cx, &mut home, &mut state, 375.0);
             assert_layout(&mut cx, &home, desktop);
         }
+    }
+
+    #[test]
+    fn sidebar_collapse_hides_desktop_nav_rail_and_syncs_across_settings() {
+        let (mut cx, mut home, mut state) = home();
+        state.selected_tab = SelectedTab::Home;
+        draw_pane(&mut cx, &mut home, &mut state, 1280.0);
+        assert!(home.view.widget(&cx, ids!(Desktop.desktop_nav_rail)).visible());
+        let expanded_page_x = home.view.widget(&cx, ids!(Desktop.home_screen_page_flip)).area().rect(&cx).pos.x;
+        assert!(expanded_page_x > 60.0, "nav rail occupies left side when expanded: {expanded_page_x}");
+
+        // Switch to Settings, then collapse the sidebar.
+        let open_settings = cx.capture_actions(|cx| cx.action(NavigationBarAction::OpenSettings));
+        home.handle_event(&mut cx, &Event::Actions(open_settings), &mut Scope::with_data(&mut state));
+        assert_eq!(state.selected_tab, SelectedTab::Settings);
+        let collapse = cx.capture_actions(|cx| cx.action(NavigationBarAction::SetSidebarCollapsed(true)));
+        home.handle_event(&mut cx, &Event::Actions(collapse), &mut Scope::with_data(&mut state));
+        draw_pane(&mut cx, &mut home, &mut state, 1280.0);
+        assert!(!home.view.widget(&cx, ids!(Desktop.desktop_nav_rail)).visible());
+        let collapsed_page = home.view.widget(&cx, ids!(Desktop.home_screen_page_flip)).area().rect(&cx);
+        assert!(collapsed_page.pos.x < 1.0, "page starts at left edge when collapsed: {collapsed_page:?}");
+        assert!((collapsed_page.size.x - 1280.0).abs() < 1.0, "page spans full width: {collapsed_page:?}");
+
+        // Return to Home: rooms sidebar must still be collapsed.
+        let go_home = cx.capture_actions(|cx| cx.action(NavigationBarAction::GoToHome));
+        home.handle_event(&mut cx, &Event::Actions(go_home), &mut Scope::with_data(&mut state));
+        draw_pane(&mut cx, &mut home, &mut state, 1280.0);
+        let dock_state = home.view.dock(&cx, ids!(dock)).clone_state().unwrap();
+        assert!(!dock_state.contains_key(&id!(rooms_sidebar_tabs)));
+
+        // Expand again: nav rail and rooms sidebar both return.
+        let expand = cx.capture_actions(|cx| cx.action(NavigationBarAction::SetSidebarCollapsed(false)));
+        home.handle_event(&mut cx, &Event::Actions(expand), &mut Scope::with_data(&mut state));
+        draw_pane(&mut cx, &mut home, &mut state, 1280.0);
+        assert!(home.view.widget(&cx, ids!(Desktop.desktop_nav_rail)).visible());
+        let dock_state = home.view.dock(&cx, ids!(dock)).clone_state().unwrap();
+        assert!(dock_state.contains_key(&id!(rooms_sidebar_tabs)));
+    }
+
+    #[test]
+    fn mobile_agents_tab_and_hagency_actions_open_full_screen_in_narrow_pane() {
+        use crate::shared::navigation_bar_button::NavigationBarButtonAction;
+        let width = 390.0;
+        let (mut cx, mut home, mut state) = home();
+        cx.display_context.screen_size = dvec2(width, 844.0);
+        draw_pane(&mut cx, &mut home, &mut state, width);
+        assert_layout(&mut cx, &home, false);
+
+        // Tap the new mobile bottom Agents tab.
+        let agents_uid = home.view.widget(&mut cx, ids!(agents_tab)).widget_uid();
+        let clicked = cx.capture_actions(|cx| cx.widget_action(agents_uid, NavigationBarButtonAction::Clicked));
+        let follow = cx.capture_actions(|cx| home.handle_event(cx, &Event::Actions(clicked), &mut Scope::with_data(&mut state)));
+        if !follow.is_empty() {
+            home.handle_event(&mut cx, &Event::Actions(follow), &mut Scope::with_data(&mut state));
+        }
+        draw_pane(&mut cx, &mut home, &mut state, width);
+        assert_eq!(state.selected_tab, SelectedTab::Agents);
+        assert!(home.view.view(&mut cx, ids!(mobile_navigation)).visible());
+        let panel_rect = home.view.widget(&mut cx, ids!(mobile_hagency_panel)).area().rect(&cx);
+        assert!(panel_rect.size.x > 0.0 && panel_rect.pos.x + panel_rect.size.x <= width + 0.5, "mobile HagencyPanel fits 390pt screen: {panel_rect:?}");
+
+        // Emitting HagencyAction from another mobile tab switches cleanly to SelectedTab::Agents.
+        state.selected_tab = SelectedTab::Home;
+        draw_pane(&mut cx, &mut home, &mut state, width);
+        let actions = cx.capture_actions(|cx| cx.action(HagencyAction::OpenProjects));
+        let follow = cx.capture_actions(|cx| home.handle_event(cx, &Event::Actions(actions), &mut Scope::with_data(&mut state)));
+        if !follow.is_empty() {
+            home.handle_event(&mut cx, &Event::Actions(follow), &mut Scope::with_data(&mut state));
+        }
+        draw_pane(&mut cx, &mut home, &mut state, width);
+        assert_eq!(state.selected_tab, SelectedTab::Agents);
     }
 }
 
@@ -1436,7 +1928,7 @@ mod mini_apps_side_tests {
             let pass = DrawPass::new(cx);
             pass.set_size(cx, dvec2(width, HEIGHT));
             let mut list = DrawList2d::new(cx);
-            let event = DrawEvent::default();
+            let event = std::mem::take(&mut cx.new_draw_event);
             let mut draw = CxDraw::new(cx, &event);
             let mut cx2d = Cx2d::new(&mut draw);
             cx2d.begin_pass(&pass, None);
@@ -1537,14 +2029,14 @@ mod mini_apps_side_tests {
         let region = side(&mut cx, &home);
         region.open(&mut cx, &MiniAppsAction::OpenAgent);
         let surface = region.surface(&mut cx, region.selected().unwrap());
-        let setup = View { execution: Some(Ok(Execution::Setup(SetupReason::NotEnrolled))), service: None, job: None, containers: None, generation: 1 };
+        let setup = View { execution: Some(Ok(Execution::Setup(SetupReason::NotEnrolled))), generation: 1, ..View::default() };
         surface.owner_fixture_hosting(&mut cx, &setup, true);
         frame(&mut cx, &mut home, &mut state, 1440.0);
         assert_eq!(surface.hosting_state(&mut cx), Some(true), "the Hosting tab is in front");
         let visible = |cx: &Cx, path: &[LiveId]| surface.widget(cx, path).visible();
         assert!(visible(&cx, ids!(owner_host.dashboard.od_setup_page)));
         assert!(!visible(&cx, ids!(owner_host.dashboard.od_overview)));
-        let hosted = View { execution: Some(Ok(Execution::Daemon { home: "/h".into() })), service: None, job: None, containers: None, generation: 2 };
+        let hosted = View { execution: Some(Ok(Execution::Daemon { home: "/h".into() })), generation: 2, ..View::default() };
         surface.owner_fixture_hosting(&mut cx, &hosted, true);
         surface.update_owner_fixture(&mut cx, owner_dashboard::fixtures::ordinary(owner_dashboard::dto::HostingState::Running));
         frame(&mut cx, &mut home, &mut state, 1440.0);
@@ -1720,6 +2212,10 @@ mod mini_apps_side_tests {
         assert!(rail.size.x > 0.0);
         assert!((over.pos.x - (rail.pos.x + rail.size.x)).abs() < 1.0 && (over.pos.x + over.size.x - width).abs() < 1.0, "{over:?}");
         assert!(home.view.widget(&mut cx, ids!(mini_apps_side.frame.header.back)).visible());
+        assert_eq!(
+            home.view.widget(&mut cx, ids!(mini_apps_side.frame.header.pop_out)).visible(),
+            crate::hagency::ui::SUPPORTS_LOCAL_HOSTING
+        );
         assert!(!home.view.widget(&mut cx, ids!(mini_apps_side.handle)).visible());
 
         // Back returns to the chat; the tab keeps running and comes back on reopening.
@@ -1760,6 +2256,7 @@ mod mini_apps_side_tests {
         let over = rect(&mut cx, &home, ids!(mini_apps_side));
         assert!(over.pos.x.abs() < 1.0 && (over.size.x - width).abs() < 1.0 && (over.size.y - HEIGHT).abs() < 1.0, "{over:?}");
         assert!(home.view.widget(&mut cx, ids!(mini_apps_side.frame.header.back)).visible());
+        assert!(!home.view.widget(&mut cx, ids!(mini_apps_side.frame.header.pop_out)).visible(), "mobile layout hides Pop out");
         let back = home.view.widget(&mut cx, ids!(mini_apps_side.frame.header.back)).widget_uid();
         click(&mut cx, &mut home, &mut state, back);
         frame(&mut cx, &mut home, &mut state, width);
@@ -1823,7 +2320,7 @@ mod mini_apps_side_tests {
             let pass = DrawPass::new(&mut cx);
             pass.set_size(&mut cx, dvec2(width, HEIGHT));
             let mut list = DrawList2d::new(&mut cx);
-            let event = DrawEvent::default();
+            let event = std::mem::take(&mut cx.new_draw_event);
             let mut draw = CxDraw::new(&mut cx, &event);
             let mut cx2d = Cx2d::new(&mut draw);
             cx2d.begin_pass(&pass, None);
@@ -1909,7 +2406,7 @@ mod mini_apps_side_tests {
             window.set_pass(cx, &pass);
             let mut list = DrawList2d::new(cx);
             let overlay = cx.with_vm(|vm| Overlay::script_new(vm));
-            let event = DrawEvent::default();
+            let event = std::mem::take(&mut cx.new_draw_event);
             let mut draw = CxDraw::new(cx, &event);
             let mut cx2d = Cx2d::new(&mut draw);
             cx2d.begin_pass(&pass, None);

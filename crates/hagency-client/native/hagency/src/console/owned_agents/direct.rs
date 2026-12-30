@@ -169,14 +169,11 @@ pub(super) async fn ensure(
         .server_login
         .state_directory()
         .ok_or_else(|| error(503, "local_state_unavailable"))?;
-    let base = ledger_path(
-        &root,
-        &expected.origin,
-        &expected.issuer,
-        &expected.subject,
-        &expected.owner,
-    )
-    .map_err(|_| error(503, "local_state_unavailable"))?;
+    let cache = host.0.owned_runtime.ledger.clone();
+    let (base, expected) = tokio::task::spawn_blocking(move || {
+        let base = cache.for_reply(&root, &expected)?.path.clone();
+        Ok::<_, OwnerError>((base, expected))
+    }).await.map_err(|_| error(503, "local_state_unavailable"))??;
     let dir = base.parent().unwrap().join("owner-direct");
     hagency_store::private::directory(&dir)
         .map_err(|_| error(503, "owner_direct_journal_unavailable"))?;

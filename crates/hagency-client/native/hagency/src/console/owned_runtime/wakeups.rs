@@ -37,22 +37,15 @@ impl Clock {
 
 fn same_chat(timer: &Timer, dispatch: &inbox::Dispatch) -> bool {
     timer.room == dispatch.room_id && timer.thread == dispatch.thread_root
+        && timer.requester.as_ref().is_none_or(|r|r==&dispatch.requester_mxid)
 }
 fn shown(timer: &Timer, now: i64) -> serde_json::Value {
-    let mut note = timer.note.as_str();
-    if note.len() > 400 {
-        let mut end = 400;
-        while !note.is_char_boundary(end) {
-            end -= 1;
-        }
-        note = &note[..end];
-    }
     json!({
         "wakeup_id": timer.id,
         "in_seconds": (timer.due - now).max(0),
         "due_unix_seconds": timer.due,
         "repeat_seconds": timer.repeat,
-        "note": note,
+        "note":timer.note,"cron":timer.cron,"timezone":timer.timezone,
     })
 }
 
@@ -71,11 +64,13 @@ pub(super) fn tool(
             // The reason is one of the host's own sentences, never the model's words.
             tracing::info!(code = "agent_timer_tool_invalid", tool, reason,
                 "A timer tool was called with arguments that cannot be used");
-            json!({ "error": "invalid_arguments", "hint": reason }).to_string()
+            json!({ "error": "invalid_arguments", "tool":tool, "reason":reason, "hint": reason }).to_string()
         }
-        RoomTimerOperation::ScheduleWakeup { delay_seconds, note, repeat_seconds } => {
-            let set = timers::list(root).iter().filter(|timer| same_chat(timer, dispatch)).count();
-            if set >= MAX_PER_CHAT {
+        RoomTimerOperation::Silence{..}=>error("not_a_wakeup_turn"),
+        RoomTimerOperation::ScheduleWakeup { delay_seconds, note, repeat_seconds,at_iso8601,cron,timezone,replace_wakeup_id } => {
+            let set:Vec<_>=timers::list(root).into_iter().filter(|timer|same_chat(timer,dispatch)).collect();
+            if replace_wakeup_id.as_ref().is_some_and(|id|!set.iter().any(|t|&t.id==id)){return error("no_such_timer");}
+            if replace_wakeup_id.is_none() && set.len() >= MAX_PER_CHAT {
                 return json!({"error":"too_many_timers","limit":MAX_PER_CHAT,
                     "hint":"list_wakeups shows them; cancel_wakeup removes one"})
                 .to_string();
@@ -87,16 +82,25 @@ pub(super) fn tool(
             let Ok(delay) = i64::try_from(*delay_seconds) else {
                 return error("invalid_delay");
             };
+            let zone=timezone.as_deref().unwrap_or("UTC");
+            let due=if let Some(at)=at_iso8601{
+                hagency_core::wall_clock::at(at,timezone.as_deref()).map(|(t,z)|(t,Some(z)))
+            }else if let Some(expr)=cron{
+                hagency_core::wall_clock::next_cron(expr,zone,now).map(|t|(t,Some(zone.to_owned())))
+            }else{Some((now.saturating_add(delay),None))};
+            let Some((due,timezone))=due.filter(|(t,_)|*t>now) else{
+                return json!({"error":"invalid_arguments","tool":"schedule_wakeup","reason":"Use a future ISO time with offset or unambiguous local time and IANA zone, or a valid five-field cron and IANA zone"}).to_string()
+            };
             let timer = Timer {
                 version: 1,
-                id: format!("wk_{:016x}", u64::from_be_bytes(random)),
+                id: replace_wakeup_id.clone().unwrap_or_else(||format!("wk_{:016x}", u64::from_be_bytes(random))),
                 dispatch: dispatch.id.clone(),
                 execution: execution.into(),
                 room: dispatch.room_id.clone(),
                 thread: dispatch.thread_root.clone(),
                 // Read while the run's record still has its body (see `Anchor`).
                 encrypted: dispatch.body.is_empty(),
-                due: now.saturating_add(delay),
+                due,timezone,cron:cron.clone(),requester:Some(dispatch.requester_mxid.clone()),
                 created: now,
                 note: note.clone(),
                 repeat: *repeat_seconds,
@@ -110,7 +114,7 @@ pub(super) fn tool(
                 "A local Agent set a timer for its conversation");
             json!({
                 "wakeup_id": timer.id,
-                "in_seconds": delay_seconds,
+                "in_seconds": timer.due-now,"timezone":timer.timezone,"cron":timer.cron,
                 "due_unix_seconds": timer.due,
                 "repeat_seconds": repeat_seconds,
                 "status": "set",
@@ -153,10 +157,13 @@ fn prompt(timer: &Timer, now: i64) -> String {
         "[Hagency timer] A timer you set in this chat {} is due now. Nobody sent a new message: \
          this turn was started by the timer. Your note to yourself:\n\n{}\n\nDo what the note says \
          now. What you answer is posted to this chat as your own message, so answer with the report \
-         or reminder itself.",
+         or reminder itself. If no update is needed, use silence_wakeup_turn with a reason.",
         ago(now - timer.created),
         timer.note,
     );
+    if let Some(expr)=&timer.cron{
+        text.push_str(&format!(" This timer follows cron {} ({}), id {}. It repeats until cancelled.",expr,timer.timezone.as_deref().unwrap_or("UTC"),timer.id));
+    }
     if let Some(every) = timer.repeat {
         text.push_str(&format!(
             " This timer repeats every {every} seconds; remove it with cancel_wakeup (id {}) once \
@@ -180,6 +187,14 @@ fn prompt(timer: &Timer, now: i64) -> String {
 /// repeating timer waits for its next time, any other is removed.
 fn advance(root: &std::path::Path, mut timer: Timer, now: i64) {
     timer.fired = timer.fired.saturating_add(1);
+    if let Some(expr)=&timer.cron {
+        if let Some(due)=hagency_core::wall_clock::next_cron(expr,timer.timezone.as_deref().unwrap_or("UTC"),now){
+            timer.due=due;
+            timer.attempts=0;
+            if timers::save(root,&timer).is_err(){tracing::warn!("Failed to advance cron timer");}
+        }
+        return;
+    }
     match timer.repeat.and_then(|every| i64::try_from(every).ok()) {
         Some(every)
             if timer.fired < REPEAT_MAX_RUNS && now.saturating_sub(timer.created) < REPEAT_MAX_SECS =>
@@ -478,7 +493,8 @@ pub(super) async fn pump<T: Transport>(
             // Stopped from the room: a repeating timer ends with its turn.
             // The room has no other way to end it than through the Agent,
             // and it would start the next turn an interval later.
-            Ok(true) if timer.repeat.is_some() => {
+            Ok(_) if timers::get(&root,&timer.id).as_ref()!=Some(&timer)=>continue,
+            Ok(true) if timer.repeat.is_some() || timer.cron.is_some() => {
                 timers::remove(&root, &timer.id);
                 tracing::info!(code = "agent_timer_stopped",
                     "The room stopped the turn of a repeating timer; the timer is removed");
@@ -507,7 +523,7 @@ mod tests {
         let tools = RoomTools::personal();
         assert!(
             tools
-                == RoomTools::history_and_files()
+                == RoomTools::history_and_files().with_shared_reads()
                     .with_timers()
                     .with_roles()
                     .with_memory()
@@ -583,7 +599,25 @@ mod tests {
         serde_json::from_str(&tool(root, dispatch, "exe_one", &operation)).unwrap()
     }
     fn set(seconds: u64, note: &str, repeat: Option<u64>) -> RoomTimerOperation {
-        RoomTimerOperation::ScheduleWakeup { delay_seconds: seconds, note: note.into(), repeat_seconds: repeat }
+        RoomTimerOperation::ScheduleWakeup { delay_seconds: seconds, note: note.into(), repeat_seconds: repeat,at_iso8601:None,cron:None,timezone:None,replace_wakeup_id:None }
+    }
+
+    #[test]
+    fn replace_at_capacity_keeps_id_and_full_note() {
+        let directory=tempfile::tempdir().unwrap();
+        let root=directory.path();
+        let here=dispatch("!room:example.test","$thread:example.test");
+        let mut id=String::new();
+        for _ in 0..MAX_PER_CHAT{
+            id=call(root,&here,set(120,"old",None))["wakeup_id"].as_str().unwrap().to_owned();
+        }
+        let note="x".repeat(2000);
+        let mut op=set(60,&note,None);
+        if let RoomTimerOperation::ScheduleWakeup{replace_wakeup_id,..}=&mut op{*replace_wakeup_id=Some(id.clone())}
+        assert_eq!(call(root,&here,op)["wakeup_id"],id);
+        let listed=call(root,&here,RoomTimerOperation::ListWakeups{});
+        assert_eq!(listed["wakeups"][0]["note"],note);
+        assert_eq!(listed["wakeups"].as_array().unwrap().len(),MAX_PER_CHAT);
     }
 
     #[test]
@@ -623,7 +657,10 @@ mod tests {
         );
         assert_eq!(timers::list(root).len(), 1);
         let refused = RoomTimerOperation::Invalid { tool: "schedule_wakeup", reason: "the reason" };
-        assert_eq!(call(root, &here, refused), json!({"error":"invalid_arguments","hint":"the reason"}));
+        assert_eq!(call(root, &here, refused), json!({
+            "error":"invalid_arguments", "tool":"schedule_wakeup",
+            "reason":"the reason", "hint":"the reason"
+        }));
         assert_eq!(timers::list(root).len(), 1);
         // The saved file is sealed: the note is not on disk in the clear.
         let folder = root.join("outgoing-messages").join("timers");
@@ -706,7 +743,7 @@ mod tests {
             version: 1, id: "wk_00000000000000aa".into(), dispatch: "dsp_one".into(),
             execution: "exe_one".into(), room: "!room:example.test".into(),
             thread: "$thread:example.test".into(), encrypted: true, due: 1_000_600, created: 1_000_000,
-            note: "Report the build result.".into(), repeat: Some(600), attempts: 1, fired: 0,
+            note: "Report the build result.".into(), repeat: Some(600),cron:None,timezone:None,requester:None, attempts: 1, fired: 0,
         };
         let text = prompt(&timer, 1_000_600);
         assert!(text.starts_with("[Hagency timer] A timer you set in this chat 10 minutes ago is due now."));

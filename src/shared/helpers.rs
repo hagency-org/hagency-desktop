@@ -11,7 +11,7 @@ script_mod! {
         align: Align{x: 0.0, y: 0.5}
         flow: Flow.Right{wrap: true},
         draw_text +: {
-            text_style: TITLE_TEXT {font_size: (15 * mod.widgets.RINX_TEXT_SCALE)},
+            text_style: TITLE_TEXT {font_size: mod.widgets.RINX_FONT_XL},
             color: mod.widgets.RINX_INK
         }
     }
@@ -22,8 +22,8 @@ script_mod! {
         align: Align{x: 0.0, y: 0.5}
         flow: Flow.Right { wrap: true },
         draw_text +: {
-            color: (COLOR_TEXT),
-            text_style: theme.font_bold { font_size: (13 * mod.widgets.RINX_TEXT_SCALE) },
+            color: mod.widgets.RINX_INK,
+            text_style: theme.font_bold { font_size: mod.widgets.RINX_FONT_LG },
         }
     }
 
@@ -33,7 +33,7 @@ script_mod! {
         margin: 0.0,
         padding: 0.0, spacing: 0.0
         show_bg: true
-        draw_bg.color: (COLOR_DIVIDER_DARK)
+        draw_bg +: {color: instance(mod.widgets.RINX_BORDER_SUBTLE)}
     }
 
     mod.widgets.Filler = View { width: Fill, height: Fill }
@@ -44,10 +44,10 @@ script_mod! {
 
     // The base widget definition used for all "small" modals in Rinx.
     mod.widgets.SmallModal = RoundedView {
-        width: Fill { max: 400 }
+        width: Fill { max: 420 }
         height: Fit { max: FitBound.Rel{base: Base.Full, factor: 1.0} }
         margin: 20
-        padding: Inset{top: 30, right: 25, bottom: 20, left: 25}
+        padding: Inset{top: 26, right: 24, bottom: 20, left: 24}
         flow: Down
 
         // Make the modal scrollable for cases when it's too tall for the app window.
@@ -59,8 +59,10 @@ script_mod! {
 
         show_bg: true
         draw_bg +: {
-            color: (COLOR_PRIMARY)
-            border_radius: 4.0
+            color: mod.widgets.RINX_ELEVATED
+            border_color: mod.widgets.RINX_BORDER_OVERLAY
+            border_size: 1.0
+            border_radius: mod.widgets.RINX_RADIUS_LG
         }
     }
 
@@ -68,9 +70,9 @@ script_mod! {
         width: Fill, height: Fit
         flow: Flow.Right{wrap: true}
         align: Align{x: 0.5}
-        margin: Inset{bottom: 25}
+        margin: Inset{bottom: 18}
         draw_text +: {
-            text_style: TITLE_TEXT {font_size: (13 * mod.widgets.RINX_TEXT_SCALE)},
+            text_style: TITLE_TEXT {font_size: mod.widgets.RINX_FONT_LG},
             color: mod.widgets.RINX_INK
         }
     }
@@ -80,7 +82,7 @@ script_mod! {
         width: Fill, height: Fit
         flow: Flow.Right{wrap: true}
         draw_text +: {
-            text_style: REGULAR_TEXT {font_size: (11.5 * mod.widgets.RINX_TEXT_SCALE)},
+            text_style: REGULAR_TEXT {font_size: mod.widgets.RINX_FONT_MD},
             color: mod.widgets.RINX_INK
         }
     }
@@ -91,7 +93,8 @@ script_mod! {
         width: Fill, height: Fit
         flow: Flow.Right{wrap: true}
         align: Align{x: 1.0, y: 0.5}
-        spacing: 15
-        padding: Inset{top: 20, bottom: 20}
+        spacing: 12
+        wrap_spacing: 10
+        padding: Inset{top: 20, bottom: 4}
     }
 }

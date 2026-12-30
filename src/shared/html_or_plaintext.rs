@@ -146,15 +146,15 @@ script_mod! {
         }
 
         quote_layout: Layout{ flow: Flow.Right{wrap: true, row_align: RowAlign.Center}, spacing: 0, padding: Inset{left: 15, top: 10.0, bottom: 10.0}, }
-        quote_walk: Walk{ margin: Inset{ top: 5, bottom: 5, left: 0 } }
+        quote_walk: Walk{ width: Fill, height: Fit, margin: Inset{ top: 5, bottom: 5, left: 0 } }
 
-        sep_walk: Walk{ margin: Inset{ top: 10, bottom: 10 } }
+        sep_walk: Walk{ width: Fill, height: 4., margin: Inset{ top: 10, bottom: 10 } }
 
         list_item_layout: Layout{ flow: Flow.Right{wrap: true, row_align: RowAlign.Center}, padding: Inset{left: 5.0, top: 1.0, bottom: 1.0}, }
         list_item_marker_pad: 8.0
-        list_item_walk: Walk{ margin: Inset{ left: 0, right: 0, top: 1, bottom: 3 } }
-        code_layout: Layout{ padding: Inset{top: 15.0, bottom: 15.0, left: 15, right: 5 } }
-        code_walk: Walk{ margin: Inset{ top: 10, bottom: 10, left: 0, right: 0 } }
+        list_item_walk: Walk{ width: Fill, height: Fit, margin: Inset{ left: 0, right: 0, top: 1, bottom: 3 } }
+        code_layout: Layout{ flow: Flow.Right{wrap: true}, padding: Inset{top: 15.0, bottom: 15.0, left: 15, right: 5 } }
+        code_walk: Walk{ width: Fill, height: Fit, margin: Inset{ top: 10, bottom: 10, left: 0, right: 0 } }
 
         heading_margin: Inset{ top: 1.0, bottom: 0.1 }
         paragraph_margin: Inset{ top: 0.33, bottom: 0.33 }
@@ -167,7 +167,13 @@ script_mod! {
         span := mod.widgets.MatrixHtmlSpan { }
         a := mod.widgets.RobrixHtmlLink { }
         img := mod.widgets.InlineImage { }
-        chatdiagram := mod.widgets.MarkdownDiagram {
+        chatdiagram := #(ChatDiagram::register_widget(vm)) {
+            ..mod.widgets.MarkdownDiagram
+            scroll_bars: ScrollBars {
+                show_scroll_x: true
+                show_scroll_y: false
+                scroll_bar_x: mod.widgets.ChatScrollBar {}
+            }
             draw_selection +: {color: mod.widgets.RINX_TEXT_SELECTION_BG}
             // A diagram is a straight-alpha PNG whose clear texels are black,
             // and it is drawn downscaled: filtering mixes that black into the
@@ -179,7 +185,7 @@ script_mod! {
             }}}
         }
 
-        body: "[<i>HTML message placeholder</i>]",
+        body: "",
     }
 
     // A view container that displays either plaintext (a simple `Label`)
@@ -220,6 +226,35 @@ script_mod! {
             visible: false,
             width: Fill, height: Fit, // see above comment
             html := mod.widgets.MessageHtml {}
+        }
+    }
+
+    // Lightweight plaintext-only variant of `HtmlOrPlaintext` used by `Plain*`
+    // message fast-path templates: omits `html_view` / `MessageHtml` (and its
+    // TextFlow, link pills, diagrams, and 5 rich font styles) while exposing the
+    // exact same `HtmlOrPlaintext` widget API, selection, and typography.
+    mod.widgets.PlaintextOnly = #(HtmlOrPlaintext::register_widget(vm)) {
+        width: Fill, height: Fit,
+        flow: Overlay
+
+        plaintext_view := View {
+            visible: true,
+            width: Fill, height: Fit,
+            flow: Overlay
+            pt_label := Label {
+                width: Fill, height: Fit,
+                flow: Flow.Right{wrap: true},
+                padding: 0,
+                draw_text +: {
+                    color: (MESSAGE_TEXT_COLOR),
+                    text_style: mod.widgets.MESSAGE_TEXT_STYLE { font_size: (MESSAGE_FONT_SIZE) },
+                }
+            }
+            selection_view := View {
+                visible: false
+                width: Fill height: Fit
+                text := mod.widgets.MessagePlaintext {}
+            }
         }
     }
 }
@@ -831,13 +866,139 @@ impl Widget for MatrixHtmlSpan {
 }
 
 
-#[derive(ScriptHook, Script, Widget)]
+/// Chat diagrams use the same cached image as promotion and expose the
+/// decoded Mermaid source to TextFlow selection, including on PNG failure.
+#[derive(Script, ScriptHook, Widget)]
+struct ChatDiagram {
+    #[uid] uid: WidgetUid,
+    #[source] source: ScriptObjectRef,
+    #[walk] walk: Walk,
+    #[live] scroll_bars: ScrollBars,
+    #[redraw] #[live] image: Image,
+    #[live] fallback: Label,
+    #[live] draw_selection: DrawQuad,
+    #[rust] selection: article_makepad::selection_slot::SelectionSlot,
+    #[rust] payload: String,
+    #[rust] plain: String,
+    #[rust] dimensions: Option<(f64, f64)>,
+    #[rust] scrollable_x: bool,
+    #[rust] zoom_full: bool,
+}
+impl Widget for ChatDiagram {
+    fn set_text(&mut self, cx: &mut Cx, text: &str) {
+        if text == self.payload { return; }
+        self.dimensions = None;
+        self.scrollable_x = false;
+        self.zoom_full = false;
+        self.scroll_bars.set_scroll_x(cx, 0.0);
+        self.payload.clear();
+        self.plain.clear();
+        self.fallback.set_text(cx, "Invalid diagram payload");
+        if text.len() > 33 * 1024 { return; }
+        self.payload.push_str(text);
+        let Some((language, source)) = text.split_once(':') else { return };
+        if article_makepad::content::unhex(language).as_deref() != Some("mermaid") { return; }
+        let Some(source) = article_makepad::content::unhex(source) else { return };
+        self.plain = source;
+        if let Some(raster) = super::chat_mermaid::raster_cached_or_blocking(&self.plain) {
+            let texture = super::chat_mermaid::upload_texture(cx, &raster);
+            makepad_widgets::image_cache::ImageCacheImpl::set_texture(
+                &mut self.image,
+                Some(texture),
+                0,
+            );
+            self.dimensions = Some((raster.preview.width as f64, raster.preview.height as f64));
+        } else {
+            makepad_widgets::image_cache::ImageCacheImpl::set_texture(&mut self.image, None, 0);
+            self.fallback.set_text(cx, &self.plain);
+        }
+    }
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        if self.dimensions.is_none() {
+            return;
+        }
+        if self.scrollable_x && !self.scroll_bars.handle_event(cx, event, scope).is_empty() {
+            self.redraw(cx);
+        }
+        let hit_area = if self.scrollable_x {
+            self.scroll_bars.area()
+        } else {
+            self.image.area()
+        };
+        match event.hits(cx, hit_area) {
+            Hit::FingerHoverIn(_) => {
+                if self.scrollable_x || self.zoom_full {
+                    cx.set_cursor(MouseCursor::Hand);
+                }
+            }
+            Hit::FingerUp(fe) if fe.is_over && fe.was_tap() && fe.is_primary_hit() => {
+                self.zoom_full = !self.zoom_full;
+                self.scroll_bars.set_scroll_x(cx, 0.0);
+                self.redraw(cx);
+            }
+            _ => {}
+        }
+    }
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, mut walk: Walk) -> DrawStep {
+        let (step, area) = if let Some((width, height)) = self.dimensions {
+            let available = cx.turtle().inner_rect().size.x;
+            let layout = super::chat_mermaid::compute_viewport_layout(
+                width,
+                height,
+                available,
+                self.zoom_full,
+            );
+            self.scrollable_x = layout.scrollable_x;
+            if layout.scrollable_x {
+                let viewport_walk = Walk {
+                    width: Size::Fixed(layout.viewport_width),
+                    height: Size::Fixed(
+                        layout.content_height + super::chat_mermaid::SCROLLBAR_CLEARANCE,
+                    ),
+                    ..walk
+                };
+                self.scroll_bars.begin(cx, viewport_walk, Layout::flow_right());
+                let image_walk = Walk::fixed(layout.content_width, layout.content_height);
+                let step = self.image.draw_walk(cx, scope, image_walk);
+                self.scroll_bars.end(cx);
+                (step, self.scroll_bars.area())
+            } else {
+                walk.width = Size::Fixed(layout.content_width);
+                walk.height = Size::Fixed(layout.content_height);
+                (self.image.draw_walk(cx, scope, walk), self.image.area())
+            }
+        } else {
+            self.scrollable_x = false;
+            (self.fallback.draw_walk(cx, scope, walk), self.fallback.area())
+        };
+        self.selection.register(scope, area, &self.plain);
+        if self.selection.selected(0, self.plain.len()) {
+            self.draw_selection.draw_abs(cx, area.rect(cx));
+        }
+        step
+    }
+}
+
+#[derive(Script, Widget)]
 pub struct HtmlOrPlaintext {
     #[source] source: ScriptObjectRef,
     #[deref] view: View,
     /// Only full chat bodies opt in; previews remain non-interactive labels.
     #[live] selectable: bool,
     #[rust] mouse_selection: Option<MessageSelection>,
+    #[rust] scanned_doc: std::rc::Weak<makepad_html::HtmlDoc>,
+    /// `chat_mermaid::raster_generation()` captured while this widget has an
+    /// unpromoted Mermaid block rasterizing off-thread; triggers a redraw once
+    /// `Event::Signal` arrives after the worker finishes.
+    #[rust] pending_mermaid_gen: Option<u64>,
+}
+
+impl ScriptHook for HtmlOrPlaintext {
+    fn on_after_reload(&mut self, vm: &mut ScriptVm) {
+        vm.with_cx_mut(|cx| {
+            self.reset_for_recycle(cx);
+        });
+    }
 }
 
 struct MessageSelection {
@@ -850,6 +1011,13 @@ struct MessageSelection {
 
 impl Widget for HtmlOrPlaintext {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        if matches!(event, Event::Signal)
+            && let Some(since_gen) = self.pending_mermaid_gen
+            && super::chat_mermaid::raster_generation() != since_gen
+        {
+            self.pending_mermaid_gen = None;
+            self.redraw(cx);
+        }
         let claim_before = event.pointer_claimed_area();
         if let Event::MouseUp(e) = event {
             if e.button.is_primary() {
@@ -927,26 +1095,20 @@ impl Widget for HtmlOrPlaintext {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        if self.view(cx, ids!(html_view)).visible() {
+        if self.html_view_visible(cx) {
             if let Some(mut html) = self.html(cx, ids!(html_view.html)).borrow_mut() {
-                // Html can reparse after style updates as well as message edits.
-                // Promote its view document just before drawing; body stays exact.
-                // JIT PORT: upstream Html keeps its document in an `Rc`, and
-                // its text flow holds a second handle between draws when the
-                // message ends in a max-lines ellipsis. Edit in place when this
-                // is the only handle; otherwise copy it, but only while a
-                // Mermaid block is still waiting to be promoted.
-                let unique = std::rc::Rc::get_mut(&mut html.doc).is_some();
-                let promoted = if unique || super::chat_mermaid::has_mermaid_block(&html.doc) {
-                    // `make_mut` copies only a shared document.
-                    super::chat_mermaid::promote(std::rc::Rc::make_mut(&mut html.doc))
-                } else {
-                    0
-                };
-                if promoted > 0 {
+                let gen_before = super::chat_mermaid::raster_generation();
+                if super::chat_mermaid::promote_once(&mut self.scanned_doc, &mut html.doc)
+                    .is_some_and(|n| n > 0)
+                {
                     html.text_flow.clear_items();
                 }
+                self.pending_mermaid_gen = (self.scanned_doc.as_ptr()
+                    != std::rc::Rc::as_ptr(&html.doc))
+                .then_some(gen_before);
             }
+        } else {
+            self.pending_mermaid_gen = None;
         }
         // Keep all existing per-message font overrides, including mobile bubble
         // size and notice italics, in sync with the selectable plain-text draw.
@@ -965,6 +1127,12 @@ impl Widget for HtmlOrPlaintext {
 }
 
 impl HtmlOrPlaintext {
+    #[inline]
+    fn html_view_visible(&self, cx: &mut Cx) -> bool {
+        let view = self.view(cx, ids!(html_view));
+        !view.is_empty() && view.visible()
+    }
+
     fn update_mouse_selection(&mut self, cx: &mut Cx, position: DVec2) {
         let Some(mut selection) = self.mouse_selection.take() else { return };
         let moved = (position - selection.origin).length() >= 4.0;
@@ -986,34 +1154,97 @@ impl HtmlOrPlaintext {
         self.mouse_selection = Some(selection);
     }
 
+    /// Resets all transient text, HTML/TextFlow layout stacks, selection, and
+    /// visibility flags so a recycled widget never leaks list indentation,
+    /// cached areas, or stale content from a previous message.
+    pub fn reset_for_recycle(&mut self, cx: &mut Cx) {
+        self.mouse_selection = None;
+        self.scanned_doc = std::rc::Weak::new();
+        self.pending_mermaid_gen = None;
+
+        let pt_label = self.label(cx, ids!(plaintext_view.pt_label));
+        pt_label.set_text(cx, "");
+        pt_label.set_visible(cx, !self.selectable);
+
+        let selection_text = self.widget(cx, ids!(plaintext_view.selection_view.text));
+        if let Some(mut pt) = selection_text.borrow_mut::<MessagePlaintext>() {
+            pt.flow.clear_selection();
+            pt.flow.clear_stacks();
+            pt.flow.clear_items();
+            pt.text.as_mut_empty();
+        }
+
+        let html_view = self.view(cx, ids!(html_view));
+        if !html_view.is_empty() {
+            let mut html_ref = self.html(cx, ids!(html_view.html));
+            if let Some(mut html) = html_ref.borrow_mut() {
+                html.text_flow.clear_selection();
+                html.text_flow.clear_stacks();
+                html.text_flow.clear_items();
+            }
+            html_ref.set_text(cx, "");
+            html_view.set_visible(cx, false);
+        }
+
+        self.view(cx, ids!(plaintext_view)).set_visible(cx, true);
+        self.view(cx, ids!(plaintext_view.selection_view)).set_visible(cx, self.selectable);
+    }
+
     /// Sets the plaintext content and makes it visible, hiding the rich HTML content.
     pub fn show_plaintext<T: AsRef<str>>(&mut self, cx: &mut Cx, text: T) {
-        if self.view(cx, ids!(html_view)).visible()
-            || self.label(cx, ids!(plaintext_view.pt_label)).text() != text.as_ref()
-        {
+        let text_str = text.as_ref();
+        let was_html = self.html_view_visible(cx);
+        let pt_label = self.label(cx, ids!(plaintext_view.pt_label));
+        if was_html || pt_label.text() != text_str {
             self.clear_selection(cx);
+            if was_html {
+                self.scanned_doc = std::rc::Weak::new();
+                self.pending_mermaid_gen = None;
+                let html = self.html(cx, ids!(html_view.html));
+                if let Some(mut inner) = html.borrow_mut() {
+                    inner.text_flow.clear_selection();
+                    inner.text_flow.clear_stacks();
+                }
+            }
         }
-        self.view(cx, ids!(html_view)).set_visible(cx, false);
+        let html_view = self.view(cx, ids!(html_view));
+        if !html_view.is_empty() {
+            html_view.set_visible(cx, false);
+        }
         self.view(cx, ids!(plaintext_view)).set_visible(cx, true);
-        self.label(cx, ids!(plaintext_view.pt_label)).set_text(cx, text.as_ref());
-        self.label(cx, ids!(plaintext_view.pt_label)).set_visible(cx, !self.selectable);
+        pt_label.set_text(cx, text_str);
+        pt_label.set_visible(cx, !self.selectable);
         self.view(cx, ids!(plaintext_view.selection_view)).set_visible(cx, self.selectable);
-        self.widget(cx, ids!(plaintext_view.selection_view.text)).set_text(cx, text.as_ref());
+        self.widget(cx, ids!(plaintext_view.selection_view.text)).set_text(cx, text_str);
     }
 
     /// Sets the HTML content, making the HTML visible and the plaintext invisible.
     pub fn show_html<T: AsRef<str>>(&mut self, cx: &mut Cx, html_body: T) {
-        if self.view(cx, ids!(plaintext_view)).visible()
-            || self.html(cx, ids!(html_view.html)).text() != html_body.as_ref()
-        {
-            self.clear_selection(cx);
+        let html_str = html_body.as_ref();
+        let html_view = self.view(cx, ids!(html_view));
+        if html_view.is_empty() {
+            self.show_plaintext(cx, html_str);
+            return;
         }
+        let was_plaintext = self.view(cx, ids!(plaintext_view)).visible();
         let mut html = self.html(cx, ids!(html_view.html));
+        let body_changed = html
+            .borrow()
+            .is_none_or(|inner| inner.body.as_ref() != html_str);
+        if was_plaintext || body_changed {
+            self.clear_selection(cx);
+            self.scanned_doc = std::rc::Weak::new();
+            self.pending_mermaid_gen = None;
+        }
         if let Some(mut inner) = html.borrow_mut() {
             inner.text_flow.selectable = self.selectable;
+            if was_plaintext || body_changed {
+                inner.text_flow.clear_selection();
+                inner.text_flow.clear_stacks();
+            }
         }
-        html.set_text(cx, html_body.as_ref());
-        self.view(cx, ids!(html_view)).set_visible(cx, true);
+        html.set_text(cx, html_str);
+        html_view.set_visible(cx, true);
         self.view(cx, ids!(plaintext_view)).set_visible(cx, false);
     }
 
@@ -1082,6 +1313,13 @@ impl HtmlOrPlaintextRef {
 
     pub fn clear_selection(&self, cx: &mut Cx) {
         if let Some(mut inner) = self.borrow_mut() { inner.clear_selection(cx); }
+    }
+
+    /// See [`HtmlOrPlaintext::reset_for_recycle()`].
+    pub fn reset_for_recycle(&self, cx: &mut Cx) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.reset_for_recycle(cx);
+        }
     }
     /// See [`HtmlOrPlaintext::show_plaintext()`].
     pub fn show_plaintext<T: AsRef<str>>(&self, cx: &mut Cx, text: T) {
@@ -1156,15 +1394,32 @@ mod tests {
     }
 
     #[test]
+    fn chat_diagram_template_loads_the_promoted_image_and_keeps_selectable_source() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut html = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, { mod.widgets.MessageHtml {} });
+            let html = Html::script_from_value(vm, value);
+            assert!(vm.take_errors().is_empty());
+            html
+        });
+        let item = html.text_flow.item(&mut cx, id!(graph), id!(chatdiagram));
+        let source = "graph TD; A-->B; B-->C;";
+        let text = format!("{}:{}", article_makepad::content::hex("mermaid"), article_makepad::content::hex(source));
+        item.set_text(&mut cx, &text);
+        let diagram = item.borrow::<ChatDiagram>().expect("chat diagram template");
+        assert_eq!(diagram.plain, source);
+        assert!(diagram.dimensions.is_some());
+    }
+
+    #[test]
     fn plaintext_widget_exposes_document_semantics() {
         makepad_widgets::test_cx::on_test_cx(|| {
             let mut cx = makepad_widgets::test_cx::checkout_test_cx(|vm| {
                 makepad_widgets::script_mod(vm);
-                crate::theme::script_mod(vm);
-                crate::shared::styles::script_mod(vm);
-                crate::shared::avatar::script_mod(vm);
-                article_makepad::diagram_view::script_mod(vm);
-                script_mod(vm);
+                crate::app::register_widgets(vm);
             });
             let widget = cx.with_vm(|vm| {
                 let value = makepad_widgets::script_eval!(vm, {
@@ -1183,5 +1438,212 @@ mod tests {
             assert_eq!(node.name, "verify-plaintext-a11y-12345");
             assert!(!inner.is_interactive());
         });
+    }
+
+    #[test]
+    fn html_list_to_plaintext_to_html_list_recycling_resets_state_without_whitespace_leak() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (template_value, baseline, mut recycled) = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, {
+                mod.widgets.HtmlOrPlaintext { selectable: true }
+            });
+            let template_obj = value.as_object().expect("HtmlOrPlaintext template object");
+            let template_ref = vm.new_object_ref(template_obj);
+            let baseline = WidgetRef::script_from_value(vm, value);
+            let recycled = WidgetRef::script_from_value(vm, value);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "script errors: {errors:?}");
+            (template_ref, baseline, recycled)
+        });
+
+        let draw_widget = |cx: &mut Cx, widget: &WidgetRef, width: f64| -> Rect {
+            let size = dvec2(width, 800.0);
+            cx.redraw_all();
+            let pass = DrawPass::new(cx);
+            pass.set_size(cx, size);
+            let mut list = DrawList2d::new(cx);
+            let event = std::mem::take(&mut cx.new_draw_event);
+            {
+                let mut draw = CxDraw::new(cx, &event);
+                let mut cx2d = Cx2d::new(&mut draw);
+                cx2d.begin_pass(&pass, None);
+                list.begin_always(&mut cx2d);
+                cx2d.begin_root_turtle(size, Layout::flow_down());
+                widget.draw_walk_all(
+                    &mut cx2d,
+                    &mut Scope::empty(),
+                    Walk::new(Size::Fixed(width), Size::fit()),
+                );
+                cx2d.end_pass_sized_turtle();
+                list.end(&mut cx2d);
+                cx2d.end_pass(&pass);
+            }
+            widget.area().rect(cx)
+        };
+
+        let list_html = "<ul><li>First bullet item</li><li>Second bullet item</li><li>Third bullet item</li></ul>";
+
+        // Measure fresh baseline height for the HTML <ul><li> list.
+        baseline.as_html_or_plaintext().show_html(&mut cx, list_html);
+        let baseline_rect = draw_widget(&mut cx, &baseline, 420.0);
+        assert!(
+            baseline_rect.size.y > 20.0 && baseline_rect.size.y < 200.0,
+            "baseline list height should be compact, got {:?}",
+            baseline_rect
+        );
+
+        // Cycle 1: render HTML <ul><li> on the recycled widget and seed selection state.
+        recycled.as_html_or_plaintext().show_html(&mut cx, list_html);
+        let first_rect = draw_widget(&mut cx, &recycled, 420.0);
+        assert!((first_rect.size.y - baseline_rect.size.y).abs() <= 1.0);
+        if let Some(mut html) = recycled.html(&cx, ids!(html_view.html)).borrow_mut() {
+            html.text_flow.set_selection(0, 5);
+            assert!(html.text_flow.has_selection());
+        }
+
+        // Simulate PortalList reuse_items=true reload cycle -> plaintext message.
+        cx.with_vm(|vm| {
+            let template_val: ScriptValue = template_value.as_object().into();
+            recycled.script_apply(vm, &Apply::Reload, &mut Scope::empty(), template_val);
+        });
+        assert!(!recycled.view(&cx, ids!(html_view)).visible());
+        assert!(recycled.view(&cx, ids!(plaintext_view)).visible());
+        assert!(recycled.view(&cx, ids!(plaintext_view.selection_view)).visible());
+        assert!(recycled.as_html_or_plaintext().selected_text(&mut cx).is_empty());
+
+        recycled
+            .as_html_or_plaintext()
+            .show_plaintext(&mut cx, "Plain text message between HTML lists");
+        let plain_rect = draw_widget(&mut cx, &recycled, 420.0);
+        assert!(
+            plain_rect.size.y > 10.0 && plain_rect.size.y < baseline_rect.size.y,
+            "plain text height should be single-line compact, got {:?}",
+            plain_rect
+        );
+
+        // Simulate another PortalList reload cycle -> back to HTML <ul><li> list.
+        cx.with_vm(|vm| {
+            let template_val: ScriptValue = template_value.as_object().into();
+            recycled.script_apply(vm, &Apply::Reload, &mut Scope::empty(), template_val);
+        });
+        recycled.as_html_or_plaintext().show_html(&mut cx, list_html);
+        let after_reload_rect = draw_widget(&mut cx, &recycled, 420.0);
+        assert!(
+            (after_reload_rect.size.y - baseline_rect.size.y).abs() <= 1.0,
+            "HTML <ul><li> height leaked whitespace after Reload recycling: baseline={:?}, after_reload={:?}",
+            baseline_rect,
+            after_reload_rect
+        );
+
+        // Also test direct in-place transition (HTML -> plaintext -> HTML) without Reload.
+        recycled
+            .as_html_or_plaintext()
+            .show_plaintext(&mut cx, "In-place plain text");
+        let _ = draw_widget(&mut cx, &recycled, 420.0);
+        recycled.as_html_or_plaintext().show_html(&mut cx, list_html);
+        let after_inplace_rect = draw_widget(&mut cx, &recycled, 420.0);
+        assert!(
+            (after_inplace_rect.size.y - baseline_rect.size.y).abs() <= 1.0,
+            "HTML <ul><li> height leaked whitespace after in-place reuse: baseline={:?}, after_inplace={:?}",
+            baseline_rect,
+            after_inplace_rect
+        );
+    }
+
+    #[test]
+    fn mermaid_async_completion_signal_triggers_redraw_and_promotion() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let widget = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, {
+                mod.widgets.HtmlOrPlaintext { selectable: true }
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let draw_widget = |cx: &mut Cx, widget: &WidgetRef| {
+            let size = dvec2(420.0, 800.0);
+            cx.redraw_all();
+            let pass = DrawPass::new(cx);
+            pass.set_size(cx, size);
+            let mut list = DrawList2d::new(cx);
+            let event = std::mem::take(&mut cx.new_draw_event);
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(size, Layout::flow_down());
+            widget.draw_walk_all(
+                &mut cx2d,
+                &mut Scope::empty(),
+                Walk::new(Size::Fixed(420.0), Size::fit()),
+            );
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        };
+
+        let html_body = "<pre><code class=\"language-mermaid\">flowchart LR\n  SignalStart[Pending] --&gt; SignalDone[Promoted]\n</code></pre>";
+        widget.as_html_or_plaintext().show_html(&mut cx, html_body);
+        draw_widget(&mut cx, &widget);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut signal_triggered_redraw = false;
+        loop {
+            let Some(since_gen) = widget
+                .borrow::<HtmlOrPlaintext>()
+                .unwrap()
+                .pending_mermaid_gen
+            else {
+                break;
+            };
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for async Mermaid raster worker"
+            );
+            if super::super::chat_mermaid::raster_generation() == since_gen {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            }
+            cx.new_draw_event = DrawEvent::default();
+            widget.handle_event(&mut cx, &Event::Signal, &mut Scope::empty());
+            assert!(
+                cx.new_draw_event.will_redraw(),
+                "Event::Signal after async Mermaid raster must schedule redraw"
+            );
+            assert!(
+                widget
+                    .borrow::<HtmlOrPlaintext>()
+                    .unwrap()
+                    .pending_mermaid_gen
+                    .is_none()
+            );
+            signal_triggered_redraw = true;
+            draw_widget(&mut cx, &widget);
+        }
+        assert!(
+            signal_triggered_redraw,
+            "cold Mermaid diagram must trigger redraw via Event::Signal"
+        );
+
+        let html = widget.html(&cx, ids!(html_view.html));
+        assert!(
+            !super::super::chat_mermaid::has_mermaid_block(&html.borrow().unwrap().doc),
+            "Mermaid block must be promoted after Signal-driven redraw"
+        );
+        assert!(
+            widget
+                .borrow::<HtmlOrPlaintext>()
+                .unwrap()
+                .pending_mermaid_gen
+                .is_none()
+        );
     }
 }

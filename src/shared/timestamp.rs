@@ -34,6 +34,7 @@ pub struct Timestamp {
     #[deref] view: View,
 
     #[rust] dt: DateTime<Local>,
+    #[rust] applied_dt: Option<(DateTime<Local>, &'static str)>,
 }
 
 impl Widget for Timestamp {
@@ -76,13 +77,18 @@ impl Widget for Timestamp {
 
 impl Timestamp {
     pub fn set_date_time(&mut self, cx: &mut Cx, dt: DateTime<Local>) {
-        // Format UI timestamps using the selected interface language.
+        // Format UI timestamps using the selected interface language,
+        // skipping redundant Chrono formatting on repeated draws of the same timestamp.
         let locale_fmt_en_us = crate::i18n::time_format();
+        if self.applied_dt == Some((dt, locale_fmt_en_us)) {
+            return;
+        }
         self.label(cx, ids!(ts_label)).set_text(
             cx,
             &dt.format(locale_fmt_en_us).to_string()
         );
         self.dt = dt;
+        self.applied_dt = Some((dt, locale_fmt_en_us));
     }
 }
 

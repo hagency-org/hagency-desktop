@@ -355,7 +355,7 @@ mod native {
         }
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 mod native {
     use super::*;
     pub(super) fn send(pin: &SessionPin, _authorize: bool) -> Result<(), &'static str> {
@@ -413,7 +413,7 @@ mod native {
         notifier.Show(&toast).map_err(|_|"System notification request failed. Check the installed app identity and Windows notification settings.")
     }
 }
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos")), target_os = "windows")))]
 mod native {
     use super::*;
     pub(super) fn send(_: &SessionPin, _: bool) -> Result<(), &'static str> {

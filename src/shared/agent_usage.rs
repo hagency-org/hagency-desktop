@@ -79,7 +79,7 @@ pub fn parse_usage<'a>(sender: &str, body: &'a str, formatted: bool) -> Option<U
     })
 }
 impl UsageInfo<'_> {
-    fn details(&self) -> String {
+    pub(crate) fn details(&self) -> String {
         let mut text = crate::i18n::format(
             "{seconds}s · {tokens} tokens · tools {returned}/{requests}",
             &[
@@ -136,6 +136,16 @@ pub fn clear_session(cx: &mut Cx) {
     cx.global::<ExpandedUsage>().0.clear();
 }
 
+#[cfg(test)]
+pub(crate) fn set_expanded_for_test(cx: &mut Cx, identity: &str, expanded: bool) {
+    let set = &mut cx.global::<ExpandedUsage>().0;
+    if expanded {
+        set.insert(identity.to_string());
+    } else {
+        set.remove(identity);
+    }
+}
+
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
@@ -154,7 +164,7 @@ script_mod! {
         }
     }
 }
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct AgentUsage {
     #[deref]
     view: View,
@@ -166,6 +176,13 @@ pub struct AgentUsage {
     identity: String,
     #[rust]
     present: bool,
+}
+
+impl ScriptHook for AgentUsage {
+    fn on_after_reload(&mut self, _vm: &mut ScriptVm) {
+        self.identity.clear();
+        self.present = false;
+    }
 }
 impl AgentUsage {
     fn toggle(&mut self, cx: &mut Cx) {
@@ -215,7 +232,15 @@ impl Widget for AgentUsage {
     }
 }
 impl AgentUsageRef {
+    pub(crate) fn refresh_expansion(&self, cx: &mut Cx) {
+        if let Some(mut inner) = self.borrow_mut() { inner.render(cx); }
+    }
+
     pub fn populate(&self, cx: &mut Cx, identity: String, usage: Option<&UsageInfo<'_>>) {
+        self.populate_details(cx, identity, usage.map(UsageInfo::details).as_deref());
+    }
+
+    pub(crate) fn populate_details(&self, cx: &mut Cx, identity: String, usage: Option<&str>) {
         let Some(mut inner) = self.borrow_mut() else {
             return;
         };
@@ -224,7 +249,7 @@ impl AgentUsageRef {
         inner
             .view
             .label(cx, ids!(details))
-            .set_text(cx, &usage.map_or_else(String::new, UsageInfo::details));
+            .set_text(cx, usage.unwrap_or_default());
         inner.render(cx);
     }
 }

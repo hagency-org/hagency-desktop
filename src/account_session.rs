@@ -71,7 +71,6 @@ pub(crate) async fn close() {
     CLOSING.store(true, Ordering::Release);
     crate::temp_storage::retire_account_shares();
     crate::hagency::backend::Service::retire_current();
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     crate::persistence::credential_state::retire();
     {
         // Serialize the epoch boundary against an OAuth session commit/refresh.

@@ -105,6 +105,7 @@ fn finish(room_id: &OwnedRoomId, subject: &str, ticket: u64, reloaded: Option<Lo
 /// the reload failed.
 async fn run(client: &matrix_sdk::Client, room_id: &RoomId, plan: Planner) -> Result<(u64, Option<Loaded>), String> {
     let loaded = io::load(client, room_id).await?;
+    // An acceptance can revise or archive an entry. Always plan against this fresh snapshot.
     let write = plan(&loaded).map_err(|error| crate::i18n::tr(error.message()).to_owned())?;
     io::send(client, room_id, loaded.storage, &write).await?;
     let ticket = store::lock().begin_load(room_id);

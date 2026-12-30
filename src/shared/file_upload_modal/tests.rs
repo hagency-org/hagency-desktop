@@ -62,6 +62,58 @@ fn upload_preview_fits_content_and_keeps_actions_inside_the_window() {
 
 
 #[test]
+fn picked_upload_resolves_native_types_names_and_extensionless_files() {
+    for (name, hint, bytes, expected) in [
+        ("cache", Some("IMAGE/PNG; charset=binary"), &b"data"[..], "image/png"),
+        ("相册.JPG", Some("general.image"), b"data", "image/jpeg"),
+        ("movie.MP4", Some("video/*"), b"data", "video/mp4"),
+        ("clip", Some("application/octet-stream"), b"\0\0\0\x10ftypqt  \0\0\0\0", "video/quicktime"),
+        ("data.bin", None, b"\x01\x02", "application/octet-stream"),
+    ] {
+        let file = robius_file_picker::LocalFile::from_bytes(name, hint, bytes).unwrap();
+        let (metadata, _) = load_file_metadata(crate::account_session::epoch(), file).unwrap();
+        assert_eq!(metadata.file_name(), name);
+        assert_eq!(metadata.mime_type, expected, "{name}");
+    }
+}
+
+#[test]
+fn picked_upload_cancel_or_stale_callback_never_reaches_confirmation() {
+    let epoch = crate::account_session::epoch();
+    handle_picked_file(epoch, Ok(None), |_| panic!("cancelled picker"));
+    let file = robius_file_picker::LocalFile::from_bytes("secret.txt", None, b"private").unwrap();
+    let path = file.path().to_owned();
+    show_local_file(epoch.wrapping_add(1), Ok(file), |_| panic!("stale selection"));
+    assert!(!path.exists());
+}
+
+#[test]
+fn picked_upload_dismissal_releases_the_file_after_a_late_preview() {
+    let (mut cx, modal) = fixture();
+    let file = robius_file_picker::LocalFile::from_bytes("notes.txt", None, b"private").unwrap();
+    let path = file.path().to_owned();
+    let (file_data, source) = load_file_metadata(crate::account_session::epoch(), file).unwrap();
+    let upload = PendingUpload::Attachment(AttachmentUpload {
+        timeline_kind: TimelineKind::MainRoom { room_id: ruma::room_id!("!picker:example.org").to_owned() },
+        file_data,
+        in_reply_to: None,
+        #[cfg(feature = "tsp")]
+        sign_with_tsp: false,
+    });
+    modal.borrow_mut::<FileUploadModal>().unwrap().set_upload(&mut cx, upload, 7);
+    modal.text_input(&cx, ids!(caption_input)).set_text(&mut cx, "private caption");
+    deliver(&mut cx, &modal, &Event::Actions(vec![Box::new(ModalAction::Dismissed)]));
+    assert!(modal.text_input(&cx, ids!(caption_input)).text().is_empty());
+    assert!(path.exists());
+    let preview = source.build();
+    assert!(matches!(preview, FilePreview::Text(_)));
+    assert!(!path.exists());
+    let mut dialog = modal.borrow_mut::<FileUploadModal>().unwrap();
+    dialog.set_preview(&mut cx, 7, preview);
+    assert!(dialog.upload.is_none() && dialog.preview_id.is_none() && !dialog.is_text_preview);
+}
+
+#[test]
 fn a_pasted_image_becomes_a_temporary_png_that_is_removed_when_dropped() {
     use makepad_widgets::makepad_platform::clipboard_read::ClipboardImage;
 
@@ -79,7 +131,7 @@ fn a_pasted_image_becomes_a_temporary_png_that_is_removed_when_dropped() {
     assert!(file.is_temporary());
 
     // The metadata the upload modal shows: a PNG of that size, named after the file.
-    let (metadata, _preview) = load_file_metadata(file.clone()).unwrap();
+    let (metadata, _preview) = load_file_metadata(crate::account_session::epoch(), file.clone()).unwrap();
     assert_eq!(metadata.mime_type, "image/png");
     assert_eq!(metadata.size, png.len() as u64);
     assert_eq!(metadata.file_name(), "pasted-image-test-a.png");
@@ -109,6 +161,7 @@ fn a_pasted_image_becomes_a_temporary_png_that_is_removed_when_dropped() {
 fn avatar_upload(size: u64) -> PendingUpload {
     let source = robius_file_picker::LocalFile::from_bytes("me.png", Some("image/png"), b"not read here").unwrap();
     PendingUpload::Avatar(FileUploadMetadata {
+        epoch: crate::account_session::epoch(),
         source,
         caption: None,
         mime_type: "image/png".into(),

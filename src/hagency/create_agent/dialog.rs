@@ -1,8 +1,8 @@
 //! The Create agent dialog widget. Opening it checks which local harnesses
 //! answer with models; Create runs `quick_setup::create_spec` (one-click
 //! defaults plus Model and Thinking) and opens the Agent's private chat.
-use super::{DialogState, harness_label, parse_models, taken_names};
-use crate::hagency::{backend::Service, quick_setup};
+use super::{DialogState, harness_label, probe_models, taken_names};
+use crate::hagency::{backend::{LocalAgentHost, Service}, quick_setup, ui::no_local_host_text};
 use crate::hagency::provisioning::{AgentProvisioningAction, ProvisioningStage};
 use crate::sliding_sync::{current_user_id, spawn_async_task};
 use ::hagency::native_owner::{Command, ProviderAction};
@@ -103,6 +103,8 @@ pub struct CreateAgentDialog {
     #[rust] state: DialogState,
     #[rust] request: u64,
     #[rust] busy: bool,
+    #[rust] identity: String,
+    #[rust] host: Option<LocalAgentHost>,
     #[rust] timer: Timer,
     /// The running setup's own step record (a newer setup gets a new one).
     #[rust] progress: std::sync::Arc<simple_agent::SetupProgress>,
@@ -131,9 +133,9 @@ impl CreateAgentDialog {
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
         for action in actions {
             if let Some(probed) = action.downcast_ref::<Probed>() && probed.request == self.request {
-                let models = probed.result.as_ref().map(parse_models).map_err(Clone::clone);
+                let models = probed.result.as_ref().map_err(Clone::clone).and_then(probe_models);
                 let before = self.state.name_runtime();
-                self.state.probes[probed.index] = Some(models);
+                self.state.record_probe(probed.index, models);
                 self.render(cx);
                 if self.state.harness_changed(&localpart(), &before) {
                     self.view.text_input(cx, ids!(name)).set_text(cx, &self.state.name);
@@ -156,7 +158,7 @@ impl CreateAgentDialog {
         if self.view.button(cx, ids!(create)).clicked(actions) { self.create(cx); }
         if let Some(name) = self.view.text_input(cx, ids!(name)).changed(actions) { self.state.name = name; self.render_create(cx); }
         if let Some(index) = self.view.drop_down(cx, ids!(harness)).selected(actions) { self.choose_harness(cx, index); }
-        if let Some(index) = self.view.drop_down(cx, ids!(model)).selected(actions) { self.state.model = index; }
+        if let Some(index) = self.view.drop_down(cx, ids!(model)).selected(actions) { self.state.model = index; self.state.reset_thinking(); self.render(cx); }
         if let Some(index) = self.view.drop_down(cx, ids!(thinking)).selected(actions) { self.state.thinking = index; }
     }
 
@@ -165,8 +167,50 @@ impl CreateAgentDialog {
         self.view.label(cx, ids!(status)).set_visible(cx, !text.is_empty());
     }
 
+    fn show_host(&mut self, cx: &mut Cx, host: LocalAgentHost) {
+        let previous = self.host.replace(host);
+        self.view.widget(cx, ids!(fields)).set_visible(cx, host == LocalAgentHost::Here);
+        if let Some(reason) = no_local_host_text(host) {
+            self.set_status(cx, crate::i18n::tr(reason));
+        } else if previous != Some(host) {
+            self.set_status(cx, "");
+        }
+        self.render_create(cx);
+    }
+
+    fn check_host(&mut self, cx: &mut Cx) -> Option<Service> {
+        let checked = Service::for_current().and_then(|service| {
+            if !self.identity.is_empty() && self.identity != service.identity_str() {
+                return Err("matrix_account_changed".into());
+            }
+            Ok((service.local_agent_host()?, service))
+        });
+        match checked {
+            Ok((host, service)) => {
+                self.identity = service.identity();
+                self.show_host(cx, host);
+                (host == LocalAgentHost::Here).then_some(service)
+            }
+            Err(code) => {
+                self.host = None;
+                self.view.widget(cx, ids!(fields)).set_visible(cx, false);
+                self.set_status(cx, &super::failure_message("setup", &code));
+                self.render_create(cx);
+                None
+            }
+        }
+    }
+
     fn open(&mut self, cx: &mut Cx, shown: bool) {
-        if !open_resets(self.busy, shown) {
+        if self.busy { return; }
+        let reset = open_resets(self.busy, shown);
+        if reset { self.identity.clear(); }
+        let was_ready = self.host == Some(LocalAgentHost::Here);
+        let Some(service) = self.check_host(cx) else {
+            self.request = next_request();
+            return;
+        };
+        if !reset && was_ready {
             self.render(cx);
             return;
         }
@@ -176,13 +220,8 @@ impl CreateAgentDialog {
         self.view.text_input(cx, ids!(name)).set_text(cx, &self.state.name);
         self.view.drop_down(cx, ids!(thinking)).set_selected_item(cx, self.state.thinking);
         self.set_status(cx, "");
-        match Service::for_current() {
-            Ok(service) => {
-                self.list_names(service.clone());
-                self.probe(service);
-            }
-            Err(code) => self.state.probes = [Some(Err(code.clone())), Some(Err(code))],
-        }
+        self.list_names(service.clone());
+        self.probe(service);
         self.load_rooms(cx);
         self.render(cx);
     }
@@ -210,6 +249,7 @@ impl CreateAgentDialog {
         let before = self.state.name_runtime();
         self.state.harness = index;
         self.state.model = 0;
+        self.state.reset_thinking();
         if self.state.harness_changed(&localpart(), &before) {
             self.view.text_input(cx, ids!(name)).set_text(cx, &self.state.name);
         }
@@ -220,7 +260,7 @@ impl CreateAgentDialog {
         let available = self.state.available();
         self.state.harness = self.state.harness.min(available.len().saturating_sub(1));
         let labels: Vec<String> = if available.is_empty() {
-            vec![crate::i18n::tr(if self.state.checking() { "Checking this Mac's logins…" } else { "No Claude Code or Codex login found" }).into()]
+            vec![crate::i18n::tr(self.state.unavailable().0).into()]
         } else {
             available.iter().map(|i| format!("{} · {}", crate::i18n::tr("Local"), harness_label(&super::HARNESSES[*i]))).collect()
         };
@@ -231,19 +271,32 @@ impl CreateAgentDialog {
         let empty = vec![crate::i18n::tr(if self.state.checking() { "Checking model choices…" } else { "No models" }).into()];
         self.view.drop_down(cx, ids!(model)).set_labels(cx, if models.is_empty() { empty } else { models });
         self.view.drop_down(cx, ids!(model)).set_selected_item(cx, self.state.model);
+        let is_octos = self.state.runtime() == Some(simple_agent::Runtime::Octos);
+        let efforts = self.state.efforts().into_iter().map(|level| crate::i18n::tr(match level {
+            "none" if is_octos => "Use profile settings",
+            "none" => "Default",
+            "low" => "Low",
+            "medium" => "Medium",
+            "high" => "High",
+            other => other,
+        }).to_owned()).collect();
+        self.view.drop_down(cx, ids!(thinking)).set_labels(cx, efforts);
+        self.view.drop_down(cx, ids!(thinking)).set_selected_item(cx, self.state.thinking);
         self.render_lines(cx);
         self.render_create(cx);
     }
     fn render_lines(&mut self, cx: &mut Cx) {
         let runs_on = match self.state.runtime() {
+            Some(simple_agent::Runtime::Octos) => crate::i18n::tr(
+                "Octos runs the selected local profile. Provider credentials stay in Octos; reasoning uses the profile's settings.",
+            ).to_owned(),
             Some(runtime) => crate::i18n::tr("Runs on this Mac with your {harness} login; usage counts against that account.").replace("{harness}", harness_label(&runtime)),
-            None if self.state.checking() => String::new(),
-            None => crate::i18n::tr("Sign in on this Mac first: run `claude login` or `codex login` in a terminal, then reopen this dialog.").into(),
+            None => crate::i18n::tr(self.state.unavailable().1).into(),
         };
         self.view.label(cx, ids!(runs_on)).set_text(cx, &runs_on);
     }
     fn render_create(&mut self, cx: &mut Cx) {
-        let ready = !self.busy && self.state.spec(quick_setup::default_spec).is_ok();
+        let ready = !self.busy && self.host == Some(LocalAgentHost::Here) && self.state.spec(quick_setup::default_spec).is_ok();
         self.view.button(cx, ids!(create)).set_enabled(cx, ready);
         self.view.button(cx, ids!(cancel)).set_enabled(cx, !self.busy);
         self.view.redraw(cx);
@@ -251,13 +304,10 @@ impl CreateAgentDialog {
 
     fn create(&mut self, cx: &mut Cx) {
         if self.busy { return; }
+        let Some(service) = self.check_host(cx) else { return };
         let spec = match self.state.spec(quick_setup::default_spec) {
             Ok(spec) => spec,
             Err(reason) => { self.set_status(cx, crate::i18n::tr(reason)); return; }
-        };
-        let service = match Service::for_current() {
-            Ok(service) => service,
-            Err(code) => { self.set_status(cx, &code); return; }
         };
         self.busy = true;
         self.render_create(cx);
@@ -298,6 +348,9 @@ impl CreateAgentDialog {
                 cx.action(CreateAgentAction::Close);
             }
             Err(code) => {
+                if code == "owner_daemon_hosting_required" {
+                    self.check_host(cx);
+                }
                 let step = self.progress.last_failed_step().unwrap_or("setup");
                 let message = super::failure_message(step, code);
                 self.report(cx, ProvisioningStage::Failed { message: message.clone() });
@@ -362,6 +415,27 @@ mod provisioning_tests {
     fn reports(cx: &mut Cx, f: impl FnOnce(&mut Cx)) -> Vec<AgentProvisioningAction> {
         let actions = cx.capture_actions(f);
         actions.iter().filter_map(|a| a.downcast_ref::<AgentProvisioningAction>().cloned()).collect()
+    }
+
+    #[test]
+    fn quick_create_requires_this_accounts_local_host_even_with_a_ready_model() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut dialog = dialog(&mut cx);
+        dialog.state = DialogState::new(|_| "my-agent".into());
+        dialog.state.record_probe(0, Ok(vec![super::super::ModelChoice {
+            model: "m".into(), label: "Model".into(), credential_ref: None,
+            efforts: vec!["medium".into()], default_effort: "medium".into(),
+        }]));
+        for host in [LocalAgentHost::HostingNotSetUp, LocalAgentHost::Here, LocalAgentHost::OtherAccount] {
+            dialog.show_host(&mut cx, host);
+            let enabled = host == LocalAgentHost::Here;
+            assert_eq!(dialog.view.button(&mut cx, ids!(create)).borrow().unwrap().enabled(), enabled);
+            assert_eq!(dialog.view.widget(&mut cx, ids!(fields)).visible(), enabled);
+            if let Some(reason) = no_local_host_text(host) {
+                assert!(reason.contains("Agent → Hosting"));
+                assert_eq!(dialog.view.label(&mut cx, ids!(status)).text(), crate::i18n::tr(reason));
+            }
+        }
     }
 
     /// The dialog tells the Local agents list each new step of its setup,

@@ -47,10 +47,24 @@ pub fn default_home() -> Result<PathBuf, HostError> {
     crate::service::default_daemon_dir().map_err(|_| HostError::Code("daemon_home_unavailable"))
 }
 
+fn run_boxed<'a>(
+    home: &'a Path,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), HostError>> + Send + 'a>> {
+    Box::pin(run_inner(home, shutdown))
+}
+
 /// Run until `shutdown` fires. Holds the daemon home lock for the whole
 /// process; a second instance fails with `AlreadyRunning`. On shutdown the
 /// hosting intent is preserved and the owner is suspended, not signed out.
 pub async fn run(
+    home: &Path,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> Result<(), HostError> {
+    run_boxed(home, shutdown).await
+}
+
+async fn run_inner(
     home: &Path,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<(), HostError> {
@@ -74,13 +88,17 @@ pub async fn run(
     observers.spawn(legacy.clone().observe());
     // Enrollment can finish offline. Discover durable accounts at boot and
     // retry homes that an offline enrollment helper still holds exclusively.
-    let mut scan = tokio::time::interval(Duration::from_secs(1));
+    // Run `read_dir` on the blocking pool and relax polling to 5 s after boot.
+    let mut scan_delay = Duration::ZERO;
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
-            _ = scan.tick() => {
-                match super::accounts::directories(home) {
-                    Ok(directories) => for (key, path) in directories {
+            _ = tokio::time::sleep(scan_delay) => {
+                scan_delay = Duration::from_secs(5);
+                let scan_home = home.to_path_buf();
+                let listed = tokio::task::spawn_blocking(move || super::accounts::directories(&scan_home)).await;
+                match listed {
+                    Ok(Ok(directories)) => for (key, path) in directories {
                         if accounts.read().unwrap().contains_key(&key) { continue; }
                         match AccountHost::open(&path) {
                             Ok(host) => {
@@ -91,7 +109,8 @@ pub async fn run(
                             Err(error) => tracing::warn!(%error, "Could not open a hosting account"),
                         }
                     },
-                    Err(error) => tracing::warn!(%error, "Could not read the hosting account directory"),
+                    Ok(Err(error)) => tracing::warn!(%error, "Could not read the hosting account directory"),
+                    Err(error) => tracing::warn!(%error, "Could not join hosting account scan task"),
                 }
             }
         }
@@ -135,9 +154,9 @@ impl AccountHost {
     }
 
     async fn observe(self: Arc<Self>) {
-        if !self.pending_revocation { self.controller.boot().await; }
+        if !self.pending_revocation { Box::pin(self.controller.boot()).await; }
         loop {
-            let _ = self.controller.runtime().process_revocation().await;
+            let _ = Box::pin(self.controller.runtime().process_revocation()).await;
             self.controller.observe_transition();
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
@@ -145,8 +164,8 @@ impl AccountHost {
 
     async fn shutdown(self: Arc<Self>) {
         loop {
-            let result = match self.controller.runtime().drain_enrollment(false).await {
-                Ok(()) => self.controller.shutdown().await,
+            let result = match Box::pin(self.controller.runtime().drain_enrollment(false)).await {
+                Ok(()) => Box::pin(self.controller.shutdown()).await,
                 Err(code) => Err(code),
             };
             if result.is_ok() { break; }
@@ -378,7 +397,7 @@ where
     let custody = tokio::select! {
         biased;
         _=control.cancelled()=>return Err(HostError::Code("daemon_enrollment_cancelled")),
-        result=SdkCustody::reauthenticate(&directory,&origin,Some(owner),executor.client_id(),open_url)=>result?,
+        result=Box::pin(SdkCustody::reauthenticate(&directory,&origin,Some(owner),executor.client_id(),open_url))=>result?,
     };
     custody.fence_on_logout(home);
     // Claim native custody before publishing a hostable enrollment. Browser
@@ -396,15 +415,15 @@ where
     let existing_executor = matches!(executor, Executor::InPlace { .. });
     // Enrollment is durable, so Desktop can now suspend the previous owner
     // under this exact assignment. Wait briefly for its original OS locks.
-    let opened = wait_for_registration_handoff(|| {
+    let opened = Box::pin(wait_for_registration_handoff(|| {
         let (home, enrollment, custody, control) = (home.to_path_buf(), enrollment.clone(), custody.clone(), control.clone());
         async move {
             if super::revocation::load(&home)?.is_some() {
                 return Err("daemon_logout_pending");
             }
-            open_for_registration(&enrollment, &custody, control).await
+            Box::pin(open_for_registration(&enrollment, &custody, control)).await
         }
-    }).await;
+    })).await;
     let report = match opened {
         Ok(native) => {
             if super::revocation::load(home)
@@ -470,22 +489,21 @@ async fn open_for_registration(
             None
         };
         if let Some(selection) = selection {
-            return selection
-                .open_with_matrix_guarded(
-                    root,
-                    &enrollment.origin,
-                    &enrollment.owner,
-                    custody.tokens(),
-                    move |owner| {
-                        control.register(owner);
-                        Ok(())
-                    },
-                )
-                .await
-                .map_err(|e| registration_code(&e.code));
+            return Box::pin(selection.open_with_matrix_guarded(
+                root,
+                &enrollment.origin,
+                &enrollment.owner,
+                custody.tokens(),
+                move |owner| {
+                    control.register(owner);
+                    Ok(())
+                },
+            ))
+            .await
+            .map_err(|e| registration_code(&e.code));
         }
     }
-    NativeOwner::open_with_matrix_guarded(
+    Box::pin(NativeOwner::open_with_matrix_guarded(
         root,
         &enrollment.origin,
         &enrollment.owner,
@@ -494,7 +512,7 @@ async fn open_for_registration(
             control.register(owner);
             Ok(())
         },
-    )
+    ))
     .await
     .map_err(|e| registration_code(&e.code))
 }
@@ -519,7 +537,7 @@ fn registration_code(code: &str) -> &'static str {
 /// SDK grant is revoked last. The owner root and its registration remain, so
 /// enrolling again finds the same root.
 pub async fn sign_out(home: &Path) -> Result<(), HostError> {
-    if let Presence::Running(_) = probe(home).await {
+    if let Presence::Running(_) = Box::pin(probe(home)).await {
         let enrollment = Enrollment::load(home)?.ok_or(EnrollmentError::Missing)?;
         super::revocation::request(home, &enrollment.origin, &enrollment.owner)
             .map_err(HostError::Code)?;
@@ -529,8 +547,7 @@ pub async fn sign_out(home: &Path) -> Result<(), HostError> {
             enrollment.origin,
             1,
         );
-        let result = client
-            .sign_out()
+        let result = Box::pin(client.sign_out())
             .await
             .map_err(|_| HostError::Code("daemon_logout_pending"));
         client.retire();
@@ -541,7 +558,7 @@ pub async fn sign_out(home: &Path) -> Result<(), HostError> {
     if runtime.owner().is_none() {
         return Err(EnrollmentError::Missing.into());
     }
-    runtime.sign_out().await.map_err(HostError::Code)
+    Box::pin(runtime.sign_out()).await.map_err(HostError::Code)
 }
 
 #[cfg(test)]

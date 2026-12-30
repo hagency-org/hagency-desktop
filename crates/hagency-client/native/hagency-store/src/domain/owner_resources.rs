@@ -384,6 +384,20 @@ impl OwnerResourceRegistry {
         crate::private::open(&root.join("domain.sqlite3"), false)?;
         Self::open_root(&root)
     }
+    /// Observe the existing writer without opening a registry or taking its OS lock.
+    pub fn held_in_this_process(root: &Path) -> bool {
+        let path = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+        REGISTRIES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&path)
+            .and_then(Weak::upgrade)
+            .is_some_and(|inner| inner.store.writer_open())
+    }
+    pub fn writer_open(&self) -> bool {
+        self.0.store.writer_open()
+    }
+
     fn open_root(root: &Path) -> Result<Self, Error> {
         #[cfg(feature = "test-support")]
         REGISTRY_OPEN_ATTEMPTED.store(true, Ordering::Release);

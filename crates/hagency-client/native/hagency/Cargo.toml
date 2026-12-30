@@ -78,6 +78,11 @@ tempfile.workspace = true
 # Used by TLS fixtures in daemon lifecycle tests.
 tokio-rustls = { workspace = true, features = ["ring", "tls12"] }
 
+# Headless per-user Owner Daemon binary (no Makepad GUI / WebView dependencies).
+[[bin]]
+name = "hagency-daemon"
+path = "src/bin/hagency-daemon.rs"
+
 [[bin]]
 name = "hagency-document-probe"
 path = "tests/fixtures/document_peer.rs"

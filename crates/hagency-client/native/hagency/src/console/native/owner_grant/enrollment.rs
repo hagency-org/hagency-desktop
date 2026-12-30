@@ -313,8 +313,16 @@ impl OwnerGrantIntents {
         let c = reply.admission.contribution;
         let resource = registry.resource(&io.profile, c.resource_id.clone()).await.map_err(storage)?;
         io.check().await?;
-        if resource.revision != c.resource_revision || resource.framework != c.runtime {
+        if resource.framework != c.runtime {
             return Err(failure(409, "management_enrollment_changed"));
+        }
+        if resource.revision != c.resource_revision {
+            tracing::warn!(
+                stage = "publication_form",
+                code = "owner_resource_revision_changed",
+                "Local resource revision changed after the pool admission was created"
+            );
+            return Err(failure(409, "owner_resource_revision_changed"));
         }
         let calendar = registry.resource_calendar(io.profile.clone(), c.resource_id.clone()).await.map_err(storage)?
             .or_else(|| shared_limit_calendar(&resource.budget));
@@ -656,10 +664,16 @@ impl OwnerGrantIntents {
             _ => return Err(failure(409, "management_enrollment_changed")),
         }
         .map_err(storage)?;
-        if resource.resource_revision() != revision
-            || resource.runtime() != framework
-        {
+        if resource.runtime() != framework {
             return Err(failure(409, "management_enrollment_changed"));
+        }
+        if resource.resource_revision() != revision {
+            tracing::warn!(
+                stage = "bind_witness",
+                code = "owner_resource_revision_changed",
+                "Local resource revision changed after the pool admission was created"
+            );
+            return Err(failure(409, "owner_resource_revision_changed"));
         }
         Ok(resource)
     }

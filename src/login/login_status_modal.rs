@@ -17,10 +17,10 @@ script_mod! {
         }
 
         buttons_view := ModalButtonsRow {
-            button := RobrixIconButton {
-                align: Align{x: 0.5, y: 0.5}
-                width: Fit, height: Fit
-                padding: 12
+            button := RinxModalPrimaryButton {
+                width: Fit{min: FitBound.Abs(108.0)}
+                spacing: 0
+                icon_walk: Walk{width: 0, height: 0, margin: 0}
                 text: #(crate::i18n::tr("Cancel")) i18n_text: "Cancel"
             }
         }

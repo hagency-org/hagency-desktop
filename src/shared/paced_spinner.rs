@@ -53,6 +53,16 @@ impl PacedLoadingSpinner {
         self.timer_due_at = now + UPDATE_SECONDS;
     }
 
+    fn stop(&mut self, cx: &mut Cx) {
+        if !self.timer.is_empty() {
+            cx.stop_timer(self.timer);
+            self.timer = Timer::empty();
+        }
+        self.started_at = None;
+        self.timer_due_at = 0.0;
+        self.next_visibility_check = 0.0;
+    }
+
     fn is_attached(&self, cx: &Cx) -> bool {
         let Some(area) = self.view.draw_bg.draw_vars.area.valid_instance(cx) else { return false };
         let Some(pass_id) = cx.draw_lists[area.draw_list_id].draw_pass_id else { return false };
@@ -62,11 +72,16 @@ impl PacedLoadingSpinner {
 
 impl Widget for PacedLoadingSpinner {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        if !self.view.visible {
+            if !self.timer.is_empty() || self.started_at.is_some() {
+                self.stop(cx);
+            }
+            self.view.handle_event(cx, event, scope);
+            return;
+        }
         if !self.timer.is_empty() && self.timer.is_event(event).is_some() {
             self.timer = Timer::empty();
-            if !self.view.visible {
-                self.started_at = None;
-            } else if let Some(started_at) = self.started_at {
+            if let Some(started_at) = self.started_at {
                 let now = Cx::monotonic_now();
                 // Hidden dock pages can retain valid draw calls that are no
                 // longer attached to the window's draw tree.
@@ -81,21 +96,30 @@ impl Widget for PacedLoadingSpinner {
                     self.view.draw_bg.draw_vars.set_uniform_on_area(cx, id!(clock), &[elapsed]);
                     // A one-shot timer expires naturally if this widget is removed.
                     self.schedule(cx, now);
+                } else {
+                    // Detached from the active draw tree (e.g. hidden parent view
+                    // or background dock tab): stop and clear `started_at` so
+                    // unrelated Event::Actions cannot repeatedly wake a 30Hz timer.
+                    self.stop(cx);
                 }
             }
         }
         // A Dock can reattach a cached draw list without calling draw_walk on
-        // its children. A navigation action gets one delayed visibility check;
-        // it resumes a reattached spinner and expires for a still-hidden one.
+        // its children. Only resume when the spinner is actually attached to
+        // the active draw tree; otherwise clear `started_at` so hidden parents
+        // do not repeatedly arm a 30Hz timer on unrelated actions.
         if self.started_at.is_some() && self.view.visible
             && matches!(event, Event::Actions(_) | Event::Custom(_))
         {
             let now = Cx::monotonic_now();
             if self.timer.is_empty() || now > self.timer_due_at + 0.1 {
-                // A covered parent may not have forwarded the last timeout.
-                cx.stop_timer(self.timer);
-                self.next_visibility_check = 0.0;
-                self.schedule(cx, now);
+                if self.is_attached(cx) {
+                    cx.stop_timer(self.timer);
+                    self.next_visibility_check = now + VISIBILITY_CHECK_SECONDS;
+                    self.schedule(cx, now);
+                } else {
+                    self.stop(cx);
+                }
             }
         }
         self.view.handle_event(cx, event, scope);
@@ -114,10 +138,47 @@ impl Widget for PacedLoadingSpinner {
                 self.schedule(cx, now);
             }
         } else {
-            cx.stop_timer(self.timer);
-            self.timer = Timer::empty();
-            self.started_at = None;
+            self.stop(cx);
         }
         self.view.draw_walk(cx, scope, walk)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn new_spinner(cx: &mut Cx) -> PacedLoadingSpinner {
+        cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::shared::paced_spinner::script_mod(vm);
+            let value = script_eval!(vm, { mod.widgets.PacedLoadingSpinner {} });
+            PacedLoadingSpinner::script_from_value(vm, value)
+        })
+    }
+
+    #[test]
+    fn hidden_or_detached_spinner_stops_timer_and_resets_started_at() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut spinner = new_spinner(&mut cx);
+        let now = Cx::monotonic_now();
+        spinner.started_at = Some(now);
+        spinner.schedule(&mut cx, now);
+        assert!(!spinner.timer.is_empty());
+
+        // Hiding the spinner resets `started_at` and stops the timer on the next event.
+        spinner.view.set_visible(&mut cx, false);
+        spinner.handle_event(&mut cx, &Event::Actions(Vec::new()), &mut Scope::empty());
+        assert!(spinner.timer.is_empty());
+        assert!(spinner.started_at.is_none());
+
+        // Visible spinner whose parent is not attached to any draw tree must not
+        // restart a 30Hz timer when unrelated Actions arrive.
+        spinner.view.set_visible(&mut cx, true);
+        spinner.started_at = Some(now);
+        spinner.timer = Timer::empty();
+        spinner.handle_event(&mut cx, &Event::Actions(Vec::new()), &mut Scope::empty());
+        assert!(spinner.timer.is_empty());
+        assert!(spinner.started_at.is_none());
     }
 }

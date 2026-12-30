@@ -51,8 +51,10 @@ impl Default for ImageViewerZoomConfig {
 /// Error types for image loading operations
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum ImageViewerError {
-    #[error("Image is too large to preview or image memory is busy. Download the original file instead.")]
+    #[error("Image is too large to preview. Download the original file instead.")]
     TooLarge,
+    #[error("Image memory is busy. Please try again shortly.")]
+    Busy,
     #[error("Image appears to be empty or corrupted")]
     BadData,
     #[error("Full image was not found")]
@@ -70,6 +72,19 @@ pub enum ImageViewerError {
     #[error("Please reconnect your internet to load the image")]
     Offline,
 }
+
+impl ImageViewerError {
+    pub(crate) fn admission(bytes: usize) -> Self {
+        if bytes > crate::memory_budget::IMAGE_FILE_BYTES { Self::TooLarge } else { Self::Busy }
+    }
+}
+
+#[test]
+fn viewer_distinguishes_pressure_from_a_file_limit() {
+    assert_eq!(ImageViewerError::admission(crate::memory_budget::IMAGE_FILE_BYTES), ImageViewerError::Busy);
+    assert_eq!(ImageViewerError::admission(crate::memory_budget::IMAGE_FILE_BYTES + 1), ImageViewerError::TooLarge);
+}
+
 
 /// The Drag state of the image viewer modal
 struct DragState {
@@ -155,11 +170,11 @@ script_mod! {
                 image_viewer_loading_spinner_view := View {
                     width: Fit, height: Fit
 
-                    loading_spinner := LoadingSpinner {
+                    loading_spinner := PacedLoadingSpinner {
                         width: 40, height: 40,
                         draw_bg +: {
                             color: (COLOR_TEXT)
-                            border_size: 3.0
+                            stroke_width: 3.0
                         }
                     }
                 }
@@ -454,6 +469,8 @@ struct ImageViewer {
     #[rust] downloadable: Option<DownloadableAttachment>,
     /// A reference to the image being shown so we can easily save it to storage.
     #[rust] loaded_bytes: Option<Arc<[u8]>>,
+    /// Last overlay margins applied in `draw_walk`, avoiding per-frame script evals.
+    #[rust] applied_overlay_margins: Option<[u64; 6]>,
 }
 
 impl Widget for ImageViewer {
@@ -614,6 +631,9 @@ impl Widget for ImageViewer {
                 Ok(Ok((image_buffer, permit))) => {
                     self.image_permit = Some(permit);
                     let texture = image_buffer.into_new_texture(cx);
+                    // Rotation and zoom sample the GPU texture. Resizing uses
+                    // its dimensions, never a readback of the pixel array.
+                    crate::memory_budget::discard_static_pixels_after_upload(cx, &texture);
                     self.texture = Some(texture);
                     self.next_frame = cx.new_next_frame();
                     remove_receiver = true;
@@ -707,19 +727,27 @@ impl Widget for ImageViewer {
         let meta_bottom_visible = 20.0_f64.max(insets.bottom);
         let button_top = button_top_visible - (slide * 220.0); // visible → -200
         let meta_bottom = meta_bottom_visible - (slide * 320.0); // visible → -300
-        let mut bg = self.view(cx, ids!(button_group_view));
-        script_apply_eval!(cx, bg, {
-            margin +: { top: #(button_top), right: #(button_right) }
-        });
-        let mut mv = self.view(cx, ids!(metadata_view));
-        script_apply_eval!(cx, mv, {
-            margin +: {
-                top: #(meta_top),
-                left: #(meta_left),
-                right: #(meta_right),
-                bottom: #(meta_bottom),
+        let margins = [
+            button_top.to_bits(),
+            button_right.to_bits(),
+            meta_top.to_bits(),
+            meta_left.to_bits(),
+            meta_right.to_bits(),
+            meta_bottom.to_bits(),
+        ];
+        if self.applied_overlay_margins != Some(margins) {
+            self.applied_overlay_margins = Some(margins);
+            if let Some(mut bg) = self.view(cx, ids!(button_group_view)).borrow_mut() {
+                bg.walk.margin.top = button_top;
+                bg.walk.margin.right = button_right;
             }
-        });
+            if let Some(mut mv) = self.view(cx, ids!(metadata_view)).borrow_mut() {
+                mv.walk.margin.top = meta_top;
+                mv.walk.margin.left = meta_left;
+                mv.walk.margin.right = meta_right;
+                mv.walk.margin.bottom = meta_bottom;
+            }
+        }
 
         self.view.draw_walk(cx, scope, walk)
     }
@@ -863,7 +891,8 @@ impl ImageViewer {
             if let Some(texture) = self.texture.take() {
                 texture.release(cx);
                 match texture.get_format(cx) {
-                    TextureFormat::VecBGRAu8_32 {data, ..} | TextureFormat::VecMipBGRAu8_32 {data, ..} => *data = None,
+                    TextureFormat::VecBGRAu8_32 {data, ..} => *data = None,
+                    TextureFormat::VecMipBGRAu8_32 {data, ..} => *data = None,
                     _ => {}
                 }
             }
@@ -929,13 +958,18 @@ impl ImageViewer {
         // Formats without a bounded raster preview remain downloadable.
         if !crate::memory_budget::admit_encoded(image_bytes) {
             self.loaded_bytes = None;
-            cx.action(ImageViewerAction::Show(LoadState::Error(ImageViewerError::TooLarge)));
+            cx.action(ImageViewerAction::Show(LoadState::Error(ImageViewerError::admission(image_bytes.len()))));
             return;
         }
         let plan = match crate::memory_budget::reserve_viewer_with_downscale(cx, image_bytes) {
             Ok(plan) => plan,
             Err(error) => { self.loaded_bytes = None;
-                let error = if matches!(error, ImageError::UnsupportedFormat) { ImageViewerError::UnsupportedFormat } else { ImageViewerError::TooLarge };
+                let error = match error {
+                    ImageError::UnsupportedFormat => ImageViewerError::UnsupportedFormat,
+                    ImageError::Worker(_) => ImageViewerError::Busy,
+                    ImageError::DataTooLarge { .. } | ImageError::DimensionsTooLarge { .. } => ImageViewerError::TooLarge,
+                    _ => ImageViewerError::BadData,
+                };
                 cx.action(ImageViewerAction::Show(LoadState::Error(error))); return; }
         };
         if let Some(new_value) = self.background_task_id.checked_add(1) {

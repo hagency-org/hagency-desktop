@@ -1,6 +1,8 @@
 //! One-use IO ownership; these endpoints carry data, never process authority.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::io;
 #[cfg(unix)]
-use std::{io, os::fd::OwnedFd};
+use std::os::fd::OwnedFd;
 
 pub struct StdioPipes {
     #[cfg(unix)]
@@ -46,7 +48,7 @@ impl StdioPipes {
         ))
     }
 }
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) struct ChildPipes {
     pub stdin: OwnedFd,
     pub stdout: OwnedFd,
@@ -54,6 +56,7 @@ pub(crate) struct ChildPipes {
 }
 #[cfg(unix)]
 impl StdioPipes {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn pair() -> io::Result<(Self, ChildPipes)> {
         let (child_stdin, stdin) = pipe()?;
         let (stdout, child_stdout) = pipe()?;
@@ -76,7 +79,7 @@ impl StdioPipes {
         (self.stdin, self.stdout, self.stderr)
     }
 }
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     #[cfg(target_os = "linux")]
     {

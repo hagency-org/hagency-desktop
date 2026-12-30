@@ -30,8 +30,10 @@ use hagency_metering::dashboard::collector::{
     CollectorError, DashboardCollector, ResourceRegistration, SnapshotOptions, UsageReport, resource_state,
 };
 use hagency_metering::dashboard::ledger::{
-    ExecutionBinding, IngestOutcome, Runtime, UsageEvent, UsageLedger, UsageQuery,
+    DailyUsage, ExecutionBinding, GroupBy, IngestOutcome, Runtime, UsageAggregate, UsageEvent,
+    UsageLedger, UsageQuery,
 };
+use hagency_metering::dashboard::period::TimeRange;
 use hagency_metering::dashboard::quota::{
     AccountIdentity, AccountRegistration, CodexRateLimitsRead, CodexRateLimitsUpdated, QuotaCapability,
     RefreshPolicy,
@@ -40,8 +42,10 @@ use hagency_metering::dashboard::{ProviderAccount, ResourceState, ResourceUsage,
 use hagency_metering::observation::UsageObservation;
 use hagency_metering::TokenCounts;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -201,6 +205,81 @@ pub struct AttachReport {
     pub carried_over: usize,
 }
 
+const MAX_ARCHIVE_CACHE_ENTRIES: usize = 16;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct StoreFileStamp {
+    path: PathBuf,
+    len: u64,
+    mtime: Option<SystemTime>,
+}
+
+fn store_file_stamp(path: &Path) -> Option<StoreFileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(StoreFileStamp {
+        path: path.to_path_buf(),
+        len: meta.len(),
+        mtime: meta.modified().ok(),
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PartsCacheKey {
+    start_ms: u64,
+    end_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ReportCacheKey {
+    start_ms: u64,
+    end_ms: u64,
+    utc_offset_minutes: i32,
+    account_id: Option<String>,
+    resource_id: Option<String>,
+    model: Option<String>,
+    requester_id: Option<String>,
+    runtime: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct CachedArchiveParts {
+    total: Option<UsageAggregate>,
+    resource_usage: BTreeMap<Option<String>, UsageAggregate>,
+    account_usage: BTreeMap<Option<String>, UsageAggregate>,
+    resource_accounts: BTreeMap<String, BTreeSet<Option<String>>>,
+}
+
+#[derive(Clone, Default)]
+struct CachedArchiveReport {
+    total: Option<UsageAggregate>,
+    by_account: BTreeMap<Option<String>, UsageAggregate>,
+    by_resource: BTreeMap<Option<String>, UsageAggregate>,
+    by_model: BTreeMap<Option<String>, UsageAggregate>,
+    by_requester: BTreeMap<Option<String>, UsageAggregate>,
+    daily: Vec<DailyUsage>,
+}
+
+#[derive(Default)]
+struct ArchiveCache {
+    epoch: u64,
+    stamp: Option<StoreFileStamp>,
+    parts: HashMap<PartsCacheKey, CachedArchiveParts>,
+    reports: HashMap<ReportCacheKey, CachedArchiveReport>,
+    #[cfg(test)]
+    archive_scans: u64,
+    #[cfg(test)]
+    cache_hits: std::sync::atomic::AtomicU64,
+}
+
+impl ArchiveCache {
+    fn reset(&mut self, epoch: u64, stamp: Option<StoreFileStamp>) {
+        self.epoch = epoch;
+        self.stamp = stamp;
+        self.parts.clear();
+        self.reports.clear();
+    }
+}
+
 struct Inner {
     // Live current-account metadata is deliberately separate from immutable
     // historical execution attribution. Re-observe after daemon restart.
@@ -218,6 +297,10 @@ struct Inner {
     hot_size: Option<usize>,
     /// Compaction checks since the size was last measured.
     hot_size_skips: u32,
+    /// Monotonic generation bumped on every archive mutation so read views
+    /// reuse parsed archive summaries while remaining snapshot-isolated.
+    archive_epoch: u64,
+    archive_cache: Arc<Mutex<ArchiveCache>>,
 }
 
 // Historical projections use a read transaction separate from the live hook.
@@ -228,6 +311,9 @@ struct ReadView {
     store: Option<store::Store>,
     history_incomplete: bool,
     has_unsaved: bool,
+    archive_epoch: u64,
+    store_stamp: Option<StoreFileStamp>,
+    archive_cache: Arc<Mutex<ArchiveCache>>,
 }
 /// The telemetry as one read saw it (`OwnerTelemetry::view`).
 pub struct TelemetryView(ReadView);
@@ -240,18 +326,31 @@ impl TelemetryView {
             .period
             .resolve(now_ms, options.utc_offset_minutes)
             .map_err(CollectorError::from)?;
-        use hagency_metering::dashboard::ledger::{GroupBy, UsageAggregate};
-        let mut total = inner.collector.ledger().aggregate(&UsageQuery::range(range));
-        let mut resource_usage: std::collections::BTreeMap<Option<String>, UsageAggregate> = Default::default();
-        let mut account_usage: std::collections::BTreeMap<Option<String>, UsageAggregate> = Default::default();
-        let mut resource_accounts: std::collections::BTreeMap<String, std::collections::BTreeSet<Option<String>>> = Default::default();
-        let mut first = true;
-        inner.visit_ledgers(range, |ledger| {
-            if !first { total.merge(&ledger.aggregate(&UsageQuery::range(range))); } first = false;
-            merge_groups(&mut resource_usage, ledger.aggregate_by(&UsageQuery::range(range), GroupBy::Resource));
-            merge_groups(&mut account_usage, ledger.aggregate_by(&UsageQuery::range(range), GroupBy::Account));
-            for binding in ledger.bindings() { resource_accounts.entry(binding.resource_id.clone()).or_default().insert(binding.account_id.clone()); }
-        })?;
+        let query = UsageQuery::range(range);
+        let hot = inner.collector.ledger();
+        let mut total = hot.aggregate(&query);
+        let mut resource_usage = hot.aggregate_by(&query, GroupBy::Resource);
+        let mut account_usage = hot.aggregate_by(&query, GroupBy::Account);
+        let mut resource_accounts: BTreeMap<String, BTreeSet<Option<String>>> = Default::default();
+        for binding in hot.bindings() {
+            resource_accounts
+                .entry(binding.resource_id.clone())
+                .or_default()
+                .insert(binding.account_id.clone());
+        }
+        if let Some(archived) = inner.cached_archive_parts(range)? {
+            if let Some(archive_total) = &archived.total {
+                total.merge(archive_total);
+            }
+            merge_groups(&mut resource_usage, archived.resource_usage);
+            merge_groups(&mut account_usage, archived.account_usage);
+            for (resource_id, accounts) in archived.resource_accounts {
+                resource_accounts
+                    .entry(resource_id)
+                    .or_default()
+                    .extend(accounts);
+            }
+        }
         let mut resources: Vec<String> = resource_accounts.keys().cloned().collect();
         resources.extend(inner.current_accounts.keys().cloned());
         resources.sort(); resources.dedup();
@@ -302,23 +401,25 @@ impl TelemetryView {
     ) -> Result<UsageReport, TelemetryError> {
         let inner = &self.0;
         let mut report = inner.collector.usage_report(now_ms, options, filter.clone())?;
-        if let Some(store) = &inner.store {
-            let mut failure = None;
-            store.visit_archives(report.range, |ledger| {
-                match DashboardCollector::new(ledger.clone(), inner.collector.quotas().policy()).usage_report(now_ms, options, filter.clone()) {
-                    Ok(shard) => {
-                        report.total.merge(&shard.total);
-                        for (target, values) in [(&mut report.by_account, shard.by_account), (&mut report.by_resource, shard.by_resource), (&mut report.by_model, shard.by_model), (&mut report.by_requester, shard.by_requester)] {
-                            let mut grouped = std::mem::take(target).into_iter().collect();
-                            merge_groups(&mut grouped, values.into_iter().collect());
-                            *target = grouped.into_iter().collect();
-                        }
-                        for (target, day) in report.daily.iter_mut().zip(shard.daily) { target.usage.merge(&day.usage); }
-                    },
-                    Err(error) => failure = Some(error),
-                }
-            })?;
-            if let Some(error) = failure { return Err(error.into()); }
+        if let Some(archived) =
+            inner.cached_archive_report(report.range, options.utc_offset_minutes, filter)?
+        {
+            if let Some(archive_total) = &archived.total {
+                report.total.merge(archive_total);
+            }
+            for (target, values) in [
+                (&mut report.by_account, archived.by_account),
+                (&mut report.by_resource, archived.by_resource),
+                (&mut report.by_model, archived.by_model),
+                (&mut report.by_requester, archived.by_requester),
+            ] {
+                let mut grouped = std::mem::take(target).into_iter().collect();
+                merge_groups(&mut grouped, values);
+                *target = grouped.into_iter().collect();
+            }
+            for (target, day) in report.daily.iter_mut().zip(archived.daily) {
+                target.usage.merge(&day.usage);
+            }
         }
         if inner.history_incomplete || inner.has_unsaved {
             report.total.complete = false;
@@ -332,10 +433,165 @@ impl TelemetryView {
 }
 
 impl ReadView {
-    fn visit_ledgers(&self, range: hagency_metering::dashboard::period::TimeRange, mut visit: impl FnMut(&UsageLedger)) -> Result<(), TelemetryError> {
-        visit(self.collector.ledger());
-        if let Some(store) = &self.store { store.visit_archives(range,visit)?; }
-        Ok(())
+    fn cached_archive_parts(
+        &self,
+        range: TimeRange,
+    ) -> Result<Option<CachedArchiveParts>, TelemetryError> {
+        let Some(store) = &self.store else {
+            return Ok(None);
+        };
+        let key = PartsCacheKey {
+            start_ms: range.start_ms,
+            end_ms: range.end_ms,
+        };
+        if let Ok(cache) = self.archive_cache.lock()
+            && cache.epoch == self.archive_epoch
+            && cache.stamp == self.store_stamp
+            && let Some(hit) = cache.parts.get(&key).cloned()
+        {
+            #[cfg(test)]
+            cache.cache_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(Some(hit));
+        }
+        let query = UsageQuery::range(range);
+        let mut summary = CachedArchiveParts::default();
+        store.visit_archives(range, |ledger| {
+            let agg = ledger.aggregate(&query);
+            match &mut summary.total {
+                Some(total) => total.merge(&agg),
+                None => summary.total = Some(agg),
+            }
+            merge_groups(
+                &mut summary.resource_usage,
+                ledger.aggregate_by(&query, GroupBy::Resource),
+            );
+            merge_groups(
+                &mut summary.account_usage,
+                ledger.aggregate_by(&query, GroupBy::Account),
+            );
+            for binding in ledger.bindings() {
+                summary
+                    .resource_accounts
+                    .entry(binding.resource_id.clone())
+                    .or_default()
+                    .insert(binding.account_id.clone());
+            }
+        })?;
+        if let Ok(mut cache) = self.archive_cache.lock() {
+            #[cfg(test)]
+            {
+                cache.archive_scans += 1;
+            }
+            if cache.epoch == self.archive_epoch {
+                if cache.stamp != self.store_stamp {
+                    cache.reset(self.archive_epoch, self.store_stamp.clone());
+                }
+                if cache.parts.len() >= MAX_ARCHIVE_CACHE_ENTRIES {
+                    cache.parts.clear();
+                }
+                cache.parts.insert(key, summary.clone());
+            }
+        }
+        Ok(Some(summary))
+    }
+
+    fn cached_archive_report(
+        &self,
+        range: TimeRange,
+        utc_offset_minutes: i32,
+        filter: Option<UsageQuery>,
+    ) -> Result<Option<CachedArchiveReport>, TelemetryError> {
+        let Some(store) = &self.store else {
+            return Ok(None);
+        };
+        let query = match filter {
+            Some(filter) => UsageQuery { range, ..filter },
+            None => UsageQuery::range(range),
+        };
+        let key = ReportCacheKey {
+            start_ms: range.start_ms,
+            end_ms: range.end_ms,
+            utc_offset_minutes,
+            account_id: query.account_id.clone(),
+            resource_id: query.resource_id.clone(),
+            model: query.model.clone(),
+            requester_id: query.requester_id.clone(),
+            runtime: query.runtime.map(|r| format!("{r:?}")),
+        };
+        if let Ok(cache) = self.archive_cache.lock()
+            && cache.epoch == self.archive_epoch
+            && cache.stamp == self.store_stamp
+            && let Some(hit) = cache.reports.get(&key).cloned()
+        {
+            #[cfg(test)]
+            cache.cache_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(Some(hit));
+        }
+        let mut summary = CachedArchiveReport::default();
+        let mut failure: Option<CollectorError> = None;
+        store.visit_archives(range, |ledger| {
+            if failure.is_some() {
+                return;
+            }
+            let daily = if range == TimeRange::ALL {
+                Vec::new()
+            } else {
+                match ledger.daily_series(&query, utc_offset_minutes) {
+                    Ok(daily) => daily,
+                    Err(error) => {
+                        failure = Some(error.into());
+                        return;
+                    }
+                }
+            };
+            let agg = ledger.aggregate(&query);
+            match &mut summary.total {
+                Some(total) => total.merge(&agg),
+                None => summary.total = Some(agg),
+            }
+            merge_groups(
+                &mut summary.by_account,
+                ledger.aggregate_by(&query, GroupBy::Account),
+            );
+            merge_groups(
+                &mut summary.by_resource,
+                ledger.aggregate_by(&query, GroupBy::Resource),
+            );
+            merge_groups(
+                &mut summary.by_model,
+                ledger.aggregate_by(&query, GroupBy::Model),
+            );
+            merge_groups(
+                &mut summary.by_requester,
+                ledger.aggregate_by(&query, GroupBy::Requester),
+            );
+            if summary.daily.is_empty() {
+                summary.daily = daily;
+            } else {
+                for (target, day) in summary.daily.iter_mut().zip(daily) {
+                    target.usage.merge(&day.usage);
+                }
+            }
+        })?;
+        if let Some(error) = failure {
+            return Err(error.into());
+        }
+        if let Ok(mut cache) = self.archive_cache.lock() {
+            #[cfg(test)]
+            {
+                cache.archive_scans += 1;
+            }
+            if cache.epoch == self.archive_epoch {
+                if cache.stamp != self.store_stamp {
+                    cache.reset(self.archive_epoch, self.store_stamp.clone());
+                }
+                if cache.reports.len() >= MAX_ARCHIVE_CACHE_ENTRIES {
+                    cache.reports.clear();
+                }
+                cache.reports.insert(key, summary.clone());
+            }
+        }
+        Ok(Some(summary))
     }
 }
 
@@ -380,6 +636,8 @@ impl OwnerTelemetry {
             needs_quarantine: false,
             hot_size: None,
             hot_size_skips: 0,
+            archive_epoch: 0,
+            archive_cache: Arc::new(Mutex::new(ArchiveCache::default())),
         })))
     }
 
@@ -426,6 +684,7 @@ impl OwnerTelemetry {
         inner.hot_size = None;
         inner.unsaved.clear();
         inner.store = Some(store);
+        inner.bump_archive_epoch();
         Ok(AttachReport {
             bindings: loaded.bindings,
             events: loaded.events,
@@ -550,8 +809,26 @@ impl OwnerTelemetry {
 }
 
 impl Inner {
+    fn bump_archive_epoch(&mut self) {
+        self.archive_epoch = self.archive_epoch.wrapping_add(1);
+        let stamp = self.store.as_ref().and_then(|s| store_file_stamp(s.path()));
+        if let Ok(mut cache) = self.archive_cache.lock() {
+            cache.reset(self.archive_epoch, stamp);
+        }
+    }
+
     fn read_view(&self) -> Result<ReadView, TelemetryError> {
-        Ok(ReadView {current_accounts:self.current_accounts.clone(),collector:self.collector.clone(),store:self.store.as_ref().map(store::Store::reader).transpose()?,history_incomplete:self.history_incomplete,has_unsaved:self.store.is_some() && !self.unsaved.is_empty()})
+        let store_stamp = self.store.as_ref().and_then(|s| store_file_stamp(s.path()));
+        Ok(ReadView {
+            current_accounts: self.current_accounts.clone(),
+            collector: self.collector.clone(),
+            store: self.store.as_ref().map(store::Store::reader).transpose()?,
+            history_incomplete: self.history_incomplete,
+            has_unsaved: self.store.is_some() && !self.unsaved.is_empty(),
+            archive_epoch: self.archive_epoch,
+            store_stamp,
+            archive_cache: self.archive_cache.clone(),
+        })
     }
 
     fn fail(&mut self, error: &impl std::fmt::Display) {
@@ -575,6 +852,7 @@ impl Inner {
         if self.history_incomplete && let Err(error)=store.mark_incomplete() {self.fail(&error);self.remember(record);return;}
         // Preserve order after a transient SQLite failure. A successful later
         // observation flushes earlier bindings/events before its own record.
+        let had_unsaved = !self.unsaved.is_empty();
         let result = self.unsaved.iter().try_for_each(|pending| persist_record(store, pending));
         if let Err(error) = result {
             self.fail(&error);
@@ -582,6 +860,9 @@ impl Inner {
             return;
         }
         self.unsaved.clear();
+        if had_unsaved {
+            self.bump_archive_epoch();
+        }
         if let Err(error) = persist_record(self.store.as_ref().unwrap(), &record) {
             self.fail(&error);
             self.remember(record);
@@ -595,8 +876,12 @@ impl Inner {
     fn flush_pending(&mut self) -> Result<(),StoreError> {
         if let Some(store)=&self.store {
             if self.history_incomplete {store.mark_incomplete()?;}
+            let had_unsaved = !self.unsaved.is_empty();
             for pending in &self.unsaved {persist_record(store,pending)?;}
             self.unsaved.clear();
+            if had_unsaved {
+                self.bump_archive_epoch();
+            }
         }
         Ok(())
     }
@@ -615,6 +900,7 @@ impl Inner {
         self.unsaved.clear();self.needs_quarantine=false;
         *self.collector.ledger_mut()=retained;
         self.hot_size=None;
+        self.bump_archive_epoch();
         Ok(())
     }
 
@@ -652,7 +938,10 @@ impl Inner {
                 if store.archived_binding(parent)?.is_some() {
                     if let Err(error)=self.flush_pending() {self.fail(&error);self.remember(Unsaved::Binding(binding));return Ok(true);}
                     return match self.store.as_ref().unwrap().put_binding(&binding,binding.started_at_ms) {
-                        Ok(added)=>Ok(added),
+                        Ok(added)=>{
+                            if added { self.bump_archive_epoch(); }
+                            Ok(added)
+                        },
                         Err(StoreError::Unavailable)=>{self.fail(&StoreError::Unavailable);self.remember(Unsaved::Binding(binding));Ok(true)},
                         Err(error)=>Err(error.into()),
                     };
@@ -673,7 +962,10 @@ impl Inner {
             if let Err(error)=self.flush_pending() {self.fail(&error);self.remember(Unsaved::Event(event,epoch.into()));return Err(error.into());}
             if let Some(store) = &self.store {
                 match store.archived_event(&event) {
-                    Ok(Some(outcome)) => return Ok(outcome),
+                    Ok(Some(outcome)) => {
+                        self.bump_archive_epoch();
+                        return Ok(outcome);
+                    },
                     Ok(None) => {},
                     Err(error) => { self.fail(&error); self.remember(Unsaved::Event(event,epoch.into())); return Err(error.into()); }
                 }
@@ -756,4 +1048,114 @@ pub(crate) fn codex_account(subject_digest: Option<&str>, resource_id: &str, pla
 
 fn merge_groups(target: &mut std::collections::BTreeMap<Option<String>, hagency_metering::dashboard::ledger::UsageAggregate>, values: std::collections::BTreeMap<Option<String>, hagency_metering::dashboard::ledger::UsageAggregate>) {
     for (key, value) in values { target.entry(key).and_modify(|existing| existing.merge(&value)).or_insert(value); }
+}
+
+#[cfg(test)]
+mod archive_cache_tests {
+    use super::*;
+    use hagency_metering::dashboard::ledger::{CountMode, CountScope, UsageSource};
+    use hagency_metering::dashboard::period::UsagePeriod;
+
+    #[test]
+    fn archive_summary_cache_hits_on_repeated_polls_and_invalidates_on_archive_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("telemetry");
+        let store = store::Store::open(&path, 0).unwrap();
+        let mut old = UsageLedger::new(0);
+        let binding = ExecutionBinding {
+            execution_id: "archived-1".into(),
+            parent_execution_id: None,
+            resource_id: "res-1".into(),
+            account_id: Some("acct-1".into()),
+            allocation_id: None,
+            agent_id: None,
+            requester_id: Some("@u:s".into()),
+            room_id: None,
+            runtime: Runtime::Codex,
+            runtime_version: None,
+            model: Some("gpt-5".into()),
+            started_at_ms: 100,
+        };
+        old.bind_execution(binding).unwrap();
+        let ev = UsageEvent {
+            execution_id: "archived-1".into(),
+            stream: "main".into(),
+            event_id: None,
+            sequence: Some(1),
+            observed_at_ms: 200,
+            measured_at_ms: None,
+            mode: CountMode::Cumulative {
+                epoch: "epoch".into(),
+            },
+            scope: CountScope::Own,
+            counts: TokenCounts {
+                input: Some(120),
+                output: Some(30),
+                cache_read: Some(0),
+                cache_write: Some(0),
+            },
+            reasoning_output: None,
+            complete: true,
+            source: UsageSource::CodexRuntime,
+        };
+        old.ingest(&ev).unwrap();
+        store.archive(&old, &UsageLedger::new(0), false).unwrap();
+        drop(store);
+
+        let telemetry = OwnerTelemetry::new(0);
+        telemetry.attach_store(&path).unwrap();
+        let options = SnapshotOptions {
+            period: UsagePeriod::Range {
+                start_ms: 0,
+                end_ms: 86_400_000,
+            },
+            ..Default::default()
+        };
+
+        // First poll populates parts + report archive caches (2 scans, 0 hits).
+        let view1 = telemetry.view().unwrap();
+        let parts1 = view1.parts(1_000, options).unwrap();
+        let report1 = view1.usage_report(1_000, options, None).unwrap();
+        assert_eq!(parts1.usage.counts.input, Some(120));
+        assert_eq!(report1.total.counts.input, Some(120));
+        {
+            let scans = telemetry.0.lock().unwrap().archive_cache.lock().unwrap().archive_scans;
+            assert_eq!(scans, 2);
+        }
+
+        // Subsequent polls hit the cache with zero additional SQLite archive scans.
+        for _ in 0..3 {
+            let view = telemetry.view().unwrap();
+            assert_eq!(view.parts(2_000, options).unwrap(), parts1);
+            assert_eq!(view.usage_report(2_000, options, None).unwrap(), report1);
+        }
+        {
+            let inner = telemetry.0.lock().unwrap();
+            let cache = inner.archive_cache.lock().unwrap();
+            assert_eq!(cache.archive_scans, 2);
+            assert_eq!(cache.cache_hits.load(std::sync::atomic::Ordering::Relaxed), 6);
+        }
+
+        // Pin a view BEFORE an archive mutation, then mutate the archived execution.
+        let pinned_before = telemetry.view().unwrap();
+        let mut ev2 = ev;
+        ev2.counts.input = Some(200);
+        ev2.sequence = Some(2);
+        ev2.observed_at_ms = 300;
+        telemetry.0.lock().unwrap().event(ev2, "epoch").unwrap();
+
+        // New view sees updated archive total immediately (epoch bumped).
+        let report_after = telemetry.usage_report(3_000, options, None).unwrap();
+        assert_eq!(report_after.total.counts.input, Some(200));
+
+        // Earlier pinned view stays isolated to its original snapshot and never poisons the cache.
+        assert_eq!(
+            pinned_before.usage_report(1_000, options, None).unwrap().total.counts.input,
+            Some(120)
+        );
+        assert_eq!(
+            telemetry.usage_report(3_000, options, None).unwrap().total.counts.input,
+            Some(200)
+        );
+    }
 }

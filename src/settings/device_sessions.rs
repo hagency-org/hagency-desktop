@@ -167,7 +167,18 @@ script_mod! {
   width: Fill height: Fit flow: Down spacing: 12 padding: 12
   Label {width: Fill height: Fit flow: Flow.Right{wrap:true} text:#(crate::i18n::tr("Devices and sessions")) i18n_text:"Devices and sessions" draw_text.color:mod.widgets.RINX_INK}
   Label {width: Fill height: Fit flow: Flow.Right{wrap:true} text:#(crate::i18n::tr("Verification protects encryption identity. Revoking a session stops future authenticated requests; it cannot erase data already downloaded.")) i18n_text:"Verification protects encryption identity. Revoking a session stops future authenticated requests; it cannot erase data already downloaded." draw_text.color:mod.widgets.RINX_MUTED}
-  devices := DropDown {width: Fill labels:[]}
+  devices := mod.widgets.RobrixSettingsDropDown {
+   width: Fill height: 40 margin: 0 labels: []
+   popup_menu_position: PopupMenuPosition.BelowInput
+   popup_max_height: 288.0
+   draw_text +: {
+    max_lines: 1
+    text_overflow: TextOverflow.Ellipsis
+   }
+   popup_menu: mod.widgets.RobrixSettingsPopupMenu {
+    menu_item: mod.widgets.RobrixWrappingSettingsPopupMenuItem {}
+   }
+  }
   details := Label {width: Fill height: Fit flow: Flow.Right{wrap:true} draw_text.color:mod.widgets.RINX_INK}
   notice := Label {width: Fill height: Fit flow: Flow.Right{wrap:true} draw_text.color:mod.widgets.RINX_MUTED}
   View {width: Fill height: Fit flow: Flow.Right{wrap:true} spacing: 8
@@ -180,8 +191,10 @@ script_mod! {
   cancel := Button {visible:false text:#(crate::i18n::tr("Cancel")) i18n_text:"Cancel"}
  }
 }
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct DeviceSessions {
+    #[source]
+    source: ScriptObjectRef,
     #[deref]
     view: View,
     #[rust]
@@ -200,6 +213,23 @@ pub struct DeviceSessions {
     task: Option<tokio::task::JoinHandle<()>>,
     #[rust]
     notice: String,
+    #[rust]
+    menu_width: f64,
+    #[rust]
+    dirty: bool,
+}
+impl ScriptHook for DeviceSessions {
+    fn on_after_apply(
+        &mut self,
+        _vm: &mut ScriptVm,
+        _apply: &Apply,
+        _scope: &mut Scope,
+        _value: ScriptValue,
+    ) {
+        // Rebaking theme or text scale resets DropDown labels and popup overrides.
+        self.menu_width = 0.0;
+        self.dirty = true;
+    }
 }
 impl DeviceSessions {
     fn clear(&mut self, cx: &mut Cx) {
@@ -253,8 +283,10 @@ impl DeviceSessions {
         }));
         self.render(cx);
     }
-    fn render(&mut self, cx: &mut Cx) {
-        self.view.drop_down(cx, ids!(devices)).set_labels(
+    fn sync_controls(&mut self, cx: &mut Cx) {
+        self.dirty = false;
+        let picker = self.view.drop_down(cx, ids!(devices));
+        picker.set_labels(
             cx,
             self.rows
                 .iter()
@@ -272,9 +304,14 @@ impl DeviceSessions {
                 })
                 .collect(),
         );
-        self.view
-            .drop_down(cx, ids!(devices))
-            .set_selected_item(cx, self.selected);
+        picker.set_selected_item(cx, self.selected);
+        if !self.rows.is_empty() {
+            crate::shared::dropdown::fit_wrapping_dropdown_menu(
+                cx,
+                picker,
+                &mut self.menu_width,
+            );
+        }
         let detail = self
             .rows
             .get(self.selected)
@@ -321,6 +358,9 @@ impl DeviceSessions {
                     .get(self.selected)
                     .is_some_and(|r| safe_target(self.current.as_deref(), &r.id)),
         );
+    }
+    fn render(&mut self, cx: &mut Cx) {
+        self.sync_controls(cx);
         self.view.redraw(cx);
     }
 }
@@ -328,6 +368,17 @@ impl Widget for DeviceSessions {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         if self.pin.as_ref().is_some_and(|p| !p.is_current()) {
             self.clear(cx);
+        }
+        if self.dirty {
+            self.sync_controls(cx);
+        }
+        if !self.rows.is_empty() {
+            let picker = self.view.drop_down(cx, ids!(devices));
+            crate::shared::dropdown::fit_wrapping_dropdown_menu(
+                cx,
+                picker,
+                &mut self.menu_width,
+            );
         }
         self.view.handle_event(cx, event, scope);
         if let Event::Actions(actions) = event {
@@ -402,6 +453,12 @@ impl Widget for DeviceSessions {
         }
     }
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        if self.dirty {
+            self.dirty = false;
+            if !self.rows.is_empty() || !self.notice.is_empty() || self.confirmation.is_some() {
+                self.sync_controls(cx);
+            }
+        }
         self.view.draw_walk(cx, scope, walk)
     }
 }
@@ -566,5 +623,184 @@ mod tests {
         assert!(confirmed.authorized_for(&original));
         assert!(!confirmed.authorized_for(&fresh));
         assert!(Operation::Refresh.authorized_for(&fresh));
+    }
+
+    #[test]
+    fn device_dropdown_popup_matches_field_width_places_below_and_wraps_long_labels() {
+        use makepad_widgets::{
+            makepad_draw::cx_2d::TextRun,
+            ui_checks::UiCheckTarget,
+        };
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let root = cx.with_vm(|vm| {
+            let selection = crate::theme::Selection::default();
+            desktop_style::install(vm, selection.stylesheet(desktop_style::DesktopStyle::Macos));
+            makepad_widgets::theme_mod(vm);
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            crate::apple_fonts::install_over_theme_builds(vm);
+            makepad_widgets::widgets_mod(vm);
+            desktop_style::apply_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            crate::app::register_widgets(vm);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "widget registration errors: {errors:?}");
+            let value = script_eval!(vm, {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                DeviceSessions {}
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+
+        let long_tail = " · Hagency Desktop Office Workstation Session".repeat(3);
+        {
+            let mut widget = root.borrow_mut::<DeviceSessions>().expect("DeviceSessions");
+            widget.current = Some("N0LshSWjds".into());
+            widget.rows = vec![
+                DeviceRow {
+                    id: "N0LshSWjds".into(),
+                    name: "运行在未知设备 的 Hagency Desktop".into(),
+                    ip: "—".into(),
+                    seen: "1797993596091".into(),
+                    trust: "Locally verified device",
+                    fingerprint: "2MS/UyyDdo722K3Wp+e3BIhdiNIYvuHWhuT/Y3Xc8LM".into(),
+                },
+                DeviceRow {
+                    id: "HlYZwJFBh6".into(),
+                    name: format!("运行在未知设备 的 Hagency Desktop{long_tail}"),
+                    ip: "—".into(),
+                    seen: "1797990000000".into(),
+                    trust: "Not verified",
+                    fingerprint: "—".into(),
+                },
+            ];
+            widget.selected = 1;
+            widget.render(&mut cx);
+        }
+
+        let mut target = UiCheckTarget::new(&mut cx);
+        for pane in [dvec2(800.0, 600.0), dvec2(360.0, 600.0)] {
+            {
+                let mut widget = root.borrow_mut::<DeviceSessions>().expect("DeviceSessions");
+                widget.selected = 1;
+                widget.render(&mut cx);
+            }
+            // Draw closed state first so the field has its laid-out geometry.
+            let _ = target.draw(&mut cx, &root, pane);
+            // Event pass syncs the overlay popup width to the rendered field width.
+            root.handle_event(&mut cx, &Event::Actions(Vec::new()), &mut Scope::empty());
+            let closed_runs: Vec<TextRun> = target.draw(&mut cx, &root, pane);
+
+            let picker_widget = root.widget(&cx, ids!(devices));
+            let picker_uid = picker_widget.widget_uid().0;
+            let closed_picker_runs = closed_runs
+                .iter()
+                .filter(|r| r.owner == picker_uid)
+                .count();
+            assert_eq!(closed_picker_runs, 1, "expected 1 closed face TextRun");
+
+            picker_widget
+                .borrow_mut::<DropDown>()
+                .expect("DropDown")
+                .set_active(&mut cx);
+            let runs: Vec<TextRun> = target.draw(&mut cx, &root, pane);
+
+            let picker_rect = picker_widget.area().rect(&cx);
+            assert!(
+                (picker_rect.size.x - (pane.x - 24.0)).abs() <= 1.0,
+                "devices dropdown must fill container width on pane {pane:?}, got {picker_rect:?}"
+            );
+            assert!(
+                (picker_rect.size.y - 40.0).abs() <= 0.5,
+                "devices dropdown must use 40px settings control height, got {picker_rect:?}"
+            );
+
+            // While open, DropDown owns 1 closed-face run followed by the 2 PopupMenuItem runs.
+            let picker_runs: Vec<&TextRun> = runs
+                .iter()
+                .filter(|r| r.owner == picker_uid)
+                .collect();
+            assert_eq!(
+                picker_runs.len(),
+                3,
+                "expected 1 closed face + 2 popup item TextRuns, got {picker_runs:?}"
+            );
+
+            let face_run = picker_runs[0];
+            assert!(
+                face_run.rect.pos.x + face_run.rect.size.x
+                    <= picker_rect.pos.x + picker_rect.size.x - 24.0,
+                "closed dropdown label must ellipsize before the right chevron on pane {pane:?}: face={:?} picker={picker_rect:?}",
+                face_run.rect
+            );
+
+            let popup_runs = &picker_runs[1..3];
+            for run in popup_runs {
+                assert!(
+                    !run.truncated,
+                    "popup item text must not be truncated on pane {pane:?}, got {run:?}"
+                );
+                // PopupMenu draws in its own overlay turtle of width == picker_rect.size.x.
+                assert!(
+                    run.rect.pos.x >= 28.0
+                        && run.rect.pos.x + run.rect.size.x <= picker_rect.size.x - 12.0,
+                    "popup item text must stay horizontally inside full-width popup ({}) on pane {pane:?}, got {:?}",
+                    picker_rect.size.x,
+                    run.rect
+                );
+            }
+
+            if pane.x >= 800.0 {
+                assert!(
+                    popup_runs[0].rect.size.x > 260.0,
+                    "wide viewport popup must show untruncated device label wider than the old 150/260px cap, got {:?}",
+                    popup_runs[0].rect
+                );
+            } else {
+                assert!(
+                    popup_runs[1].rect.size.y > 28.0,
+                    "narrow viewport popup must wrap long device display names onto multiple lines, got {:?}",
+                    popup_runs[1].rect
+                );
+            }
+
+            // Clicking below the input near the right edge of the full-width dropdown
+            // must hit item 0 (proving BelowInput placement and full-width popup hit area).
+            let click_at = dvec2(
+                picker_rect.pos.x + picker_rect.size.x - 32.0,
+                picker_rect.pos.y + picker_rect.size.y + 18.0,
+            );
+            for event in [
+                Event::MouseDown(MouseDownEvent {
+                    abs: click_at,
+                    button: MouseButton::PRIMARY,
+                    window_id: WindowId(0, 0),
+                    modifiers: KeyModifiers::default(),
+                    handled: std::cell::Cell::new(Area::Empty),
+                    time: 0.0,
+                }),
+                Event::MouseUp(MouseUpEvent {
+                    abs: click_at,
+                    button: MouseButton::PRIMARY,
+                    window_id: WindowId(0, 0),
+                    modifiers: KeyModifiers::default(),
+                    time: 0.1,
+                }),
+            ] {
+                let actions = cx.capture_actions(|cx| {
+                    root.handle_event(cx, &event, &mut Scope::empty());
+                });
+                if !actions.is_empty() {
+                    root.handle_event(&mut cx, &Event::Actions(actions), &mut Scope::empty());
+                }
+            }
+            assert_eq!(
+                root.borrow::<DeviceSessions>().expect("DeviceSessions").selected,
+                0,
+                "clicking below input near the right edge at {click_at:?} on pane {pane:?} must select item 0"
+            );
+        }
     }
 }

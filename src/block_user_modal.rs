@@ -25,32 +25,23 @@ script_mod! {
         }
 
         buttons_view := ModalButtonsRow {
-            cancel_button := RobrixNeutralIconButton {
-                width: Fit{min: FitBound.Abs(120.0)},
-                align: Align{x: 0.5, y: 0.5}
-                padding: 15,
+            cancel_button := RinxModalNeutralButton {
+                width: Fit{min: FitBound.Abs(108.0)}
                 draw_icon.svg: (ICON_CLOSE)
-                icon_walk: Walk{width: 16, height: 16, margin: Inset{left: -2, right: -1} }
                 text: #(crate::i18n::tr("Cancel")) i18n_text: "Cancel"
             }
 
-            block_button := RobrixNegativeIconButton {
-                // Grows past 120 for the longer "Reject & Block" label.
-                width: Fit{min: FitBound.Abs(120)},
-                align: Align{x: 0.5, y: 0.5}
-                padding: 15,
+            block_button := RinxModalNegativeButton {
+                // Grows past 108 for the longer "Reject & Block" label.
+                width: Fit{min: FitBound.Abs(108.0)}
                 draw_icon.svg: (ICON_FORBIDDEN)
-                icon_walk: Walk{width: 16, height: 16, margin: Inset{left: -2, right: -1} }
                 text: #(crate::i18n::tr("Block")) i18n_text: "Block"
             }
 
-            unblock_button := RobrixPositiveIconButton {
-                visible: false,
-                width: Fit{min: FitBound.Abs(120)},
-                align: Align{x: 0.5, y: 0.5}
-                padding: 15,
+            unblock_button := RinxModalPositiveButton {
+                visible: false
+                width: Fit{min: FitBound.Abs(108.0)}
                 draw_icon.svg: (ICON_CHECKMARK)
-                icon_walk: Walk{width: 16, height: 16, margin: Inset{left: -2, right: -1} }
                 text: #(crate::i18n::tr("Unblock")) i18n_text: "Unblock"
             }
         }

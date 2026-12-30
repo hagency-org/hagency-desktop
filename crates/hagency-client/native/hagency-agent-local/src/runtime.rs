@@ -415,7 +415,7 @@ async fn spawn_inner(
     if kind == Kind::Codex {
         let guardian = match guardian {
             Some(path) => path.to_path_buf(),
-            None => hagency_platform::helper_executable()?,
+            None => hagency_platform::guardian_executable()?,
         };
         return Ok(Process {
             session: Session::Codex(Box::new(codex::Owned::spawn(profile, &guardian)?)),
@@ -549,7 +549,7 @@ async fn spawn_inner(
     }
     let guardian = match guardian {
         Some(path) => path.to_path_buf(),
-        None => hagency_platform::helper_executable()?,
+        None => hagency_platform::guardian_executable()?,
     };
     let launch = hagency_platform::Launch {
         executable: profile.executable.clone(),
@@ -1028,7 +1028,12 @@ impl Session {
                     .await
                     .map_err(|error| antigravity_session_open_error(error, profile))?;
                 }
-                antigravity_apply_model_and_effort(wire, profile).await?;
+                wire.apply_model_and_effort(&profile.model, &profile.effort)
+                    .await
+                    .map_err(|err| match err {
+                        acp::Error::Unsupported => Error::Profile("Antigravity model or effort unavailable"),
+                        _ => Error::Protocol("Antigravity model or effort selection failed"),
+                    })?;
                 *bound = Some(scope.clone());
                 Ok(())
             }
@@ -1273,6 +1278,7 @@ impl Session {
             status,
             requests,
             returns,
+            denied_tools,
             cumulative,
             late_failure,
             octos,
@@ -1288,6 +1294,7 @@ impl Session {
                 elapsed_seconds: began.elapsed().as_secs(),
                 tool_requests: requests,
                 tool_returns: returns,
+                denied_tools,
                 late_failure,
             });
         }
@@ -1375,6 +1382,7 @@ impl Session {
             elapsed_seconds: began.elapsed().as_secs(),
             tool_requests: requests,
             tool_returns: returns,
+            denied_tools,
             late_failure: None,
         })
     }
@@ -1491,70 +1499,6 @@ pub fn antigravity_uses_default_config(home: &Path, config: &Path) -> bool {
             .as_deref()
             == Some(config)
             || home.join(".gemini").canonicalize().ok().as_deref() == Some(config))
-}
-
-async fn antigravity_apply_model_and_effort(
-    wire: &mut Antigravity,
-    profile: &Profile,
-) -> Result<()> {
-    let effort = match profile.effort.as_str() {
-        "" | "none" => None,
-        other => Some(other),
-    };
-    if let Some(state) = wire.models().cloned() {
-        let target = if let Some(eff) = effort {
-            let suffixed = format!("{}-{eff}", profile.model);
-            if state.available_models.iter().any(|m| m.model_id == suffixed) {
-                Some(suffixed)
-            } else if state
-                .available_models
-                .iter()
-                .any(|m| m.model_id == profile.model)
-            {
-                Some(profile.model.clone())
-            } else {
-                None
-            }
-        } else if state
-            .available_models
-            .iter()
-            .any(|m| m.model_id == profile.model)
-        {
-            Some(profile.model.clone())
-        } else {
-            ["medium", "high", "low", "xhigh", "max"]
-                .iter()
-                .map(|pref| format!("{}-{pref}", profile.model))
-                .find(|cand| state.available_models.iter().any(|m| &m.model_id == cand))
-        };
-        if let Some(target) = target {
-            if state.current_model_id.as_deref() != Some(target.as_str()) {
-                let _ = wire.session_set_model(&target).await;
-            }
-            return Ok(());
-        }
-    }
-    if wire
-        .config_options()
-        .iter()
-        .any(|o| o.id == "model" || o.category.as_deref() == Some("model"))
-    {
-        let _ = wire
-            .session_set_config_option("model", serde_json::json!(profile.model), None)
-            .await;
-    }
-    if let Some(eff) = effort {
-        if wire
-            .config_options()
-            .iter()
-            .any(|o| o.id == "thought_level" || o.category.as_deref() == Some("thought_level"))
-        {
-            let _ = wire
-                .session_set_config_option("thought_level", serde_json::json!(eff), None)
-                .await;
-        }
-    }
-    Ok(())
 }
 
 struct PersonalAntigravityHost<'a> {
@@ -2090,21 +2034,17 @@ async fn permission_within(
         }
         Ok(ToolPolicy::AskOwner) => {
             let (pending, decision) = codex::pending_approval(proposal.clone());
-            if !queue.offer(pending) {
-                return ToolAnswer::Deny;
-            }
-            match tokio::time::timeout(Duration::from_secs(wait_secs), decision).await {
-                // The owner never answered: nobody refused.
-                Err(_) => ToolAnswer::Unanswered,
-                Ok(Ok(true)) => ToolAnswer::allowed(
+            let _ = queue.offer(pending);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
+            match codex::owner_answer(deadline, decision).await {
+                codex::ApprovalOutcome::TimedOut => ToolAnswer::Unanswered,
+                codex::ApprovalOutcome::Denied => ToolAnswer::Deny,
+                codex::ApprovalOutcome::Approved => ToolAnswer::allowed(
                     ledger
                         .approve_tool(owner, &proposal, now())
                         .and_then(|_| ledger.authorize_tool(&proposal, now()))
                         .is_ok(),
                 ),
-                // Let go by the host once it expired: still nobody answered.
-                Ok(Err(_)) if now() >= proposal.expires => ToolAnswer::Unanswered,
-                Ok(_) => ToolAnswer::Deny,
             }
         }
         _ => ToolAnswer::Deny,
@@ -2434,7 +2374,7 @@ fn octos_room_tools(tools: hagency_runtime::room_tools::RoomTools) -> Result<Vec
             name: format!("hagency.{name}"),
             description: description.into(),
             input_schema: definition["inputSchema"].clone(),
-            read_only: matches!(name, "read_room_history" | "list_received_files" | "get_file_delivery"),
+            read_only: definition["annotations"]["readOnlyHint"] == true,
         })
     }).collect()
 }
@@ -2593,6 +2533,8 @@ async fn run_octos(
     }
     let mut requests = std::collections::BTreeSet::new();
     let mut returns = std::collections::BTreeSet::new();
+    let mut denied_tools = Vec::new();
+    let mut approval_timed_out = false;
     let mut buffered = std::collections::VecDeque::new();
     let mut stopping = false;
     let mut steers = OctosSteers::default();
@@ -2621,6 +2563,7 @@ async fn run_octos(
                 ..
             } => {
                 if stopping { continue; }
+                let tool_label = octos_turn::octos_approval_label(&params);
                 let directory = approval_directory(&profile.cwd, &params);
                 let decision = permission(
                     ledger,
@@ -2636,7 +2579,7 @@ async fn run_octos(
                 tokio::pin!(decision);
                 let allow = loop {
                     match octos_wait(wire, decision.as_mut(), &mut controls).await? {
-                        OctosWait::Host(answer) => break Some(answer == claude_turn::ToolAnswer::Allow),
+                        OctosWait::Host(answer) => break Some(answer),
                         OctosWait::Control(action) => {
                             if octos_control(wire, action, &mut steers).await? {
                                 stopping = true;
@@ -2660,10 +2603,16 @@ async fn run_octos(
                 let Some(allow) = allow else {
                     continue;
                 };
+                // Octos has only a binary wire decision. Fail closed, but
+                // never report a missing answer as an owner refusal.
+                approval_timed_out |= allow == claude_turn::ToolAnswer::Unanswered;
+                if allow == claude_turn::ToolAnswer::Deny && !stopping {
+                    claude_turn::record_denied_tool(&mut denied_tools, &tool_label);
+                }
                 let mut prepared = wire
                     .prepare_approval(
                         &approval_id,
-                        if allow {
+                        if allow == claude_turn::ToolAnswer::Allow {
                             octos::session::PermissionDecision::Allow
                         } else {
                             octos::session::PermissionDecision::Deny
@@ -2758,7 +2707,11 @@ async fn run_octos(
                     session: evidence.session_totals().map(octos_usage).transpose()?,
                 };
                 return Ok(TurnResult {
-                    text: idle.reply.unwrap_or_default(),
+                    text: if approval_timed_out {
+                        crate::codex::APPROVAL_TIMEOUT_REPLY.into()
+                    } else {
+                        idle.reply.unwrap_or_default()
+                    },
                     usage: crate::unreported_usage(),
                     status: match idle.outcome {
                         octos::Outcome::Completed => TurnStatus::Completed,
@@ -2767,6 +2720,7 @@ async fn run_octos(
                     },
                     requests: requests.len(),
                     returns: returns.len(),
+                    denied_tools,
                     cumulative: false,
                     late_failure: None,
                     octos: Some(counters),
@@ -3136,6 +3090,7 @@ fn approval_directory(cwd: &Path, arguments: &Value) -> std::path::PathBuf {
     let target = arguments["typed_details"]["command"]["cwd"]
         .as_str()
         .or_else(|| arguments["file_path"].as_str())
+        .or_else(|| arguments["notebook_path"].as_str())
         .or_else(|| arguments["path"].as_str())
         .or_else(|| arguments["cwd"].as_str())
         .or_else(|| arguments["working_directory"].as_str());
@@ -3158,6 +3113,19 @@ fn approval_directory(cwd: &Path, arguments: &Value) -> std::path::PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn notebook_approval_uses_the_notebook_parent_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().canonicalize().unwrap();
+        let notebooks = cwd.join("notebooks");
+        std::fs::create_dir(&notebooks).unwrap();
+        for path in [PathBuf::from("notebooks/demo.ipynb"), notebooks.join("demo.ipynb")] {
+            let input = serde_json::json!({"notebook_path": path});
+            assert_eq!(approval_directory(&cwd, &input), notebooks);
+        }
+        assert_eq!(approval_directory(&cwd, &serde_json::json!({})), cwd);
+    }
+
     #[test]
     fn personal_claude_agent_never_loads_the_owners_own_customizations() {
         for web in [false, true] {

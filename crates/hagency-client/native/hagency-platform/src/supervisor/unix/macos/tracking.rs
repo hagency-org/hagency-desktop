@@ -20,6 +20,18 @@ impl std::fmt::Display for Refusal {
 }
 impl std::error::Error for Refusal {}
 
+/// Outcome of incrementally observing a single process row via `EVFILT_PROC`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ObserveOutcome {
+    /// A previously unseen birth whose parent is proven owned was adopted.
+    NewlyAdopted,
+    /// The birth was already known as owned and its snapshot was refreshed.
+    AlreadyOwned,
+    /// The process is known foreign or its ancestry cannot be proven from this
+    /// single row alone.
+    ForeignOrUnplaced,
+}
+
 /// Above this many remembered births a successful census forgets the foreign
 /// ones it can no longer need. The hard 65536 bound below stays as the backstop.
 const PRUNE_ABOVE: usize = 8192;
@@ -65,6 +77,91 @@ impl Tracking {
     }
     pub fn owned(&self) -> Vec<Snapshot> {
         self.owned.values().copied().collect()
+    }
+    /// Owned rows not yet known to have exited (`status != 5`).
+    pub fn live_owned(&self) -> Vec<Snapshot> {
+        self.owned
+            .values()
+            .copied()
+            .filter(|row| row.status != 5)
+            .collect()
+    }
+    /// Mark an owned birth as exited so idle heartbeats stop re-probing its
+    /// historical PID while `known[birth] = true` stays intact for ancestry.
+    pub fn mark_exited(&mut self, birth: u64) {
+        if let Some(row) = self.owned.get_mut(&birth) {
+            row.status = 5;
+        }
+    }
+    /// Mark owned rows for `pid` as exited, except `still_live_birth` when the
+    /// PID is currently occupied by a live process with that birth. Preserves
+    /// `known[birth] = true` so ancestry proofs stay intact.
+    pub fn mark_pid_exited(&mut self, pid: i32, still_live_birth: Option<u64>) {
+        for (&birth, row) in &mut self.owned {
+            if row.pid == pid && still_live_birth != Some(birth) {
+                row.status = 5;
+            }
+        }
+    }
+    /// Incrementally adopt or refresh a single process discovered via kernel
+    /// `EVFILT_PROC` (`NOTE_CHILD` / `NOTE_FORK`).
+    ///
+    /// Preserves the exact ancestry proof invariants of [`Tracking::update`]:
+    /// only adopts a new birth when its `parent_birth` is already proven owned,
+    /// and never weakens PID/birth consistency checks. Returns
+    /// [`ObserveOutcome::ForeignOrUnplaced`] when ancestry cannot be
+    /// established from this single row alone so the caller can fall back to a
+    /// full census.
+    pub fn observe_descendant(&mut self, row: Snapshot) -> io::Result<ObserveOutcome> {
+        if row.birth == 0 || row.pid <= 0 || self.known.len() >= 65536 {
+            self.failed = true;
+            return Err(gap());
+        }
+        match self.known.get(&row.birth).copied() {
+            Some(true) => {
+                if self
+                    .owned
+                    .get(&row.birth)
+                    .is_none_or(|old| old.pid != row.pid)
+                {
+                    self.failed = true;
+                    return Err(gap());
+                }
+                self.owned.insert(row.birth, row);
+                Ok(ObserveOutcome::AlreadyOwned)
+            }
+            Some(false) => Ok(ObserveOutcome::ForeignOrUnplaced),
+            None => {
+                if self.known.get(&row.parent_birth) == Some(&true) {
+                    self.known.insert(row.birth, true);
+                    self.owned.insert(row.birth, row);
+                    self.previous.insert(row.birth);
+                    Ok(ObserveOutcome::NewlyAdopted)
+                } else {
+                    Ok(ObserveOutcome::ForeignOrUnplaced)
+                }
+            }
+        }
+    }
+    /// Refresh an already-owned process snapshot (for example after `NOTE_EXEC`
+    /// updates its audit version or during an idle owned-PID heartbeat).
+    pub fn refresh_owned_snapshot(&mut self, row: Snapshot) -> io::Result<()> {
+        if row.birth == 0 || row.pid <= 0 {
+            self.failed = true;
+            return Err(gap());
+        }
+        if self.known.get(&row.birth) == Some(&true) {
+            if self
+                .owned
+                .get(&row.birth)
+                .is_none_or(|old| old.pid != row.pid)
+            {
+                self.failed = true;
+                return Err(gap());
+            }
+            self.owned.insert(row.birth, row);
+        }
+        Ok(())
     }
     pub fn update(&mut self, rows: &[Snapshot]) -> io::Result<Vec<Snapshot>> {
         let result = self.update_inner(rows);
@@ -164,6 +261,11 @@ impl Tracking {
                 if row.status != 5 {
                     live.push(row);
                 }
+            }
+        }
+        for (&birth, row) in &mut self.owned {
+            if !births.contains(&birth) {
+                row.status = 5;
             }
         }
         self.prune(rows, births);
@@ -560,6 +662,131 @@ mod tests {
         t.update(&[init, root, parent]).unwrap();
         let orphan = row(4243, birth + 3, parent.birth);
         assert!(t.update(&[init, root, orphan]).unwrap().len() == 1);
+        assert!(!t.failed());
+    }
+    #[test]
+    fn native_macos_incremental_descendant_adoption_preserves_invariants() {
+        let root = row(10, 100, 1);
+        let foreign = row(20, 200, 1);
+        let child = row(30, 300, 100);
+        let grandchild = row(40, 400, 300);
+        let mut t = Tracking::new(&[root, foreign], root);
+
+        // Direct child of owned root is adopted without full census.
+        assert_eq!(
+            t.observe_descendant(child).unwrap(),
+            ObserveOutcome::NewlyAdopted
+        );
+        assert_eq!(t.owned().len(), 2);
+        // Re-observing an already-owned child reports AlreadyOwned, not NewlyAdopted.
+        assert_eq!(
+            t.observe_descendant(child).unwrap(),
+            ObserveOutcome::AlreadyOwned
+        );
+        // Grandchild of newly adopted child is also adopted incrementally.
+        assert_eq!(
+            t.observe_descendant(grandchild).unwrap(),
+            ObserveOutcome::NewlyAdopted
+        );
+        assert_eq!(
+            t.observe_descendant(grandchild).unwrap(),
+            ObserveOutcome::AlreadyOwned
+        );
+        assert_eq!(t.owned().len(), 3);
+
+        // Exec update refreshes version for an owned birth.
+        let mut execd = child;
+        execd.version += 1;
+        t.refresh_owned_snapshot(execd).unwrap();
+        assert_eq!(
+            t.owned().iter().find(|s| s.birth == child.birth).unwrap().version,
+            execd.version
+        );
+
+        // Foreign and unplaced processes are NEVER adopted incrementally.
+        assert_eq!(
+            t.observe_descendant(foreign).unwrap(),
+            ObserveOutcome::ForeignOrUnplaced
+        );
+        assert_eq!(
+            t.observe_descendant(row(50, 500, 999)).unwrap(),
+            ObserveOutcome::ForeignOrUnplaced
+        );
+        assert_eq!(t.owned().len(), 3);
+        assert!(!t.failed());
+
+        // Contradictory PID for an owned birth fails closed with Refusal::Gap.
+        let mut bogus = child;
+        bogus.pid = 9999;
+        assert!(t.observe_descendant(bogus).is_err());
+        assert!(t.failed());
+    }
+    #[test]
+    fn native_macos_mark_exited_skips_live_owned_while_preserving_ancestry() {
+        let root = row(10, 100, 1);
+        let foreign = row(20, 200, 1);
+        let child = row(30, 300, 100);
+        let grandchild = row(40, 400, 300);
+        let mut t = Tracking::new(&[root, foreign], root);
+
+        assert_eq!(
+            t.observe_descendant(child).unwrap(),
+            ObserveOutcome::NewlyAdopted
+        );
+        assert_eq!(t.live_owned().len(), 2);
+
+        // Marking `child` exited removes it from live_owned while retaining
+        // `known[child.birth] = true` so a late grandchild is still adopted.
+        t.mark_exited(child.birth);
+        assert_eq!(
+            t.live_owned().iter().map(|s| s.birth).collect::<Vec<_>>(),
+            vec![root.birth]
+        );
+        assert_eq!(
+            t.owned()
+                .iter()
+                .find(|s| s.birth == child.birth)
+                .unwrap()
+                .status,
+            5
+        );
+        assert_eq!(
+            t.observe_descendant(grandchild).unwrap(),
+            ObserveOutcome::NewlyAdopted
+        );
+        assert_eq!(
+            t.live_owned().iter().map(|s| s.birth).collect::<Vec<_>>(),
+            vec![root.birth, grandchild.birth]
+        );
+
+        // PID reuse on `child.pid`: `mark_pid_exited` with the new live birth
+        // keeps the live process active while keeping older historical births dead.
+        let reused_owned = row(child.pid, 350, root.birth);
+        assert_eq!(
+            t.observe_descendant(reused_owned).unwrap(),
+            ObserveOutcome::NewlyAdopted
+        );
+        t.mark_pid_exited(child.pid, Some(reused_owned.birth));
+        assert!(t.live_owned().iter().any(|s| s.birth == reused_owned.birth));
+        t.mark_pid_exited(child.pid, None);
+        assert!(!t.live_owned().iter().any(|s| s.birth == reused_owned.birth));
+
+        // A full census without `grandchild` marks it exited while keeping its
+        // ancestry proof so a later great-grandchild is still adopted.
+        let live = t.update(&[root, foreign]).unwrap();
+        assert_eq!(
+            live.iter().map(|s| s.birth).collect::<Vec<_>>(),
+            vec![root.birth]
+        );
+        assert_eq!(
+            t.live_owned().iter().map(|s| s.birth).collect::<Vec<_>>(),
+            vec![root.birth]
+        );
+        let great_grandchild = row(50, 500, grandchild.birth);
+        assert_eq!(
+            t.observe_descendant(great_grandchild).unwrap(),
+            ObserveOutcome::NewlyAdopted
+        );
         assert!(!t.failed());
     }
 }

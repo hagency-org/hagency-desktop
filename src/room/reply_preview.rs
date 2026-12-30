@@ -340,6 +340,11 @@ impl ScriptHook for CollapsiblePreview {
     }
 
     fn on_after_reload(&mut self, _vm: &mut ScriptVm) {
+        self.is_expanded = false;
+        self.collapsible = false;
+        self.last_drawn_height = 0.0;
+        self.toggle_button_rect = Rect::default();
+        self.next_frame = NextFrame::default();
         self.child_refs = None;
     }
 }

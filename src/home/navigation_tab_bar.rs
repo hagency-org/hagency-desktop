@@ -9,7 +9,7 @@
 //! [`NavigationBarButton`](crate::shared::navigation_bar_button::NavigationBarButton)
 //! base widget, which provides hover and "selected" background animations.
 //!
-//! Mobile uses four persistent roots: Chats, Contacts, Discover, and Me.
+//! Mobile uses five persistent roots: Chats, Agents, Contacts, Discover, and Me.
 //! Room navigation pushes above these roots and preserves the selected tab.
 //!
 //! The order in Desktop view (vertically from top to bottom) is:
@@ -18,7 +18,7 @@
 //!    Contacts, Moments, Mini apps and File Transfer (see `navigation_tab_bar_more`)
 //! 3. More
 //! 4. ----- separator -----
-//! 5. Settings (the user's avatar) and Account (appearance is in Settings → Preferences)
+//! 5. Account menu (the user’s avatar), including Account Settings
 //!
 //! "New or Join" is not a rail button: it is the "+" beside the chat list's
 //! search field (see `rooms_sidebar`). Explore Rooms, which its menu opens,
@@ -29,7 +29,7 @@ use crate::theme::Snapshot as ThemeSnapshot;
 use makepad_widgets::*;
 use serde::{Deserialize, Serialize};
 use crate::{
-    home::account_menu::{is_desktop_layout, AccountMenuAction},
+    home::account_menu::{is_desktop_layout, AccountMenuAction, AccountMenuClosed},
     settings::app_preferences::ViewModeOverride,
     shared::navigation_bar_button::NavigationBarButtonWidgetExt,
     utils::RoomNameId,
@@ -66,6 +66,7 @@ pub struct NavigationTabBar {
 
     /// Whether the group behind "More" is open.
     #[rust] more_open: bool,
+    #[rust] avatar_menu_open: bool,
 
     /// The most recently applied view-mode override,
     #[rust] applied_view_mode: ViewModeOverride,
@@ -75,6 +76,9 @@ pub struct NavigationTabBar {
     #[rust] mobile_palette: Option<(WidgetUid, SelectedTab)>,
     /// Whether the Agent tab currently shows the pending-permission alert.
     #[rust] approval_alert: Option<bool>,
+    #[rust] mobile_approval_alert: Option<(bool, bool)>,
+    #[rust] applied_tooltips_lang: Option<crate::i18n::Language>,
+    #[rust] applied_tab_after_draw: Option<SelectedTab>,
 }
 
 impl ScriptHook for NavigationTabBar {
@@ -82,16 +86,22 @@ impl ScriptHook for NavigationTabBar {
         self.appearance = crate::theme::snapshot_for_vm(vm);
         self.mobile_palette = None;
         self.approval_alert = None;
+        self.mobile_approval_alert = None;
+        self.applied_tooltips_lang = None;
+        self.applied_tab_after_draw = None;
     }
     fn on_after_new(&mut self, vm: &mut ScriptVm) {
         vm.with_cx_mut(|cx| {
+            self.apply_view_mode(cx.global::<crate::settings::app_preferences::AppPreferencesGlobal>().0.view_mode);
             self.apply_selected_tab(cx, None);
         });
     }
 
     fn on_after_reload(&mut self, vm: &mut ScriptVm) {
         vm.with_cx_mut(|cx| {
+            self.apply_view_mode(cx.global::<crate::settings::app_preferences::AppPreferencesGlobal>().0.view_mode);
             self.mobile_palette = None;
+            self.mobile_approval_alert = None;
             self.apply_selected_tab(cx, None);
         });
     }
@@ -105,6 +115,7 @@ impl Widget for NavigationTabBar {
         if let Event::Actions(actions) = event {
             for (id, tab) in [
                 (ids!(chats_tab), SelectedTab::Home),
+                (ids!(agents_tab), SelectedTab::Agents),
                 (ids!(contacts_tab), SelectedTab::Contacts),
                 (ids!(discover_tab), SelectedTab::Discover),
                 (ids!(me_tab), SelectedTab::Me),
@@ -120,25 +131,18 @@ impl Widget for NavigationTabBar {
                 self.apply_selected_tab(cx, Some(SelectedTab::Home));
                 cx.action(NavigationBarAction::GoToHome);
             }
-            else {
-                // ProfileIcon's inner NavigationBarButton emits the click action,
-                // and ProfileIcon derefs into it, so the same `clicked()` check works.
-                let profile_icon_ref = self.view.profile_icon(cx, ids!(profile_icon));
-                let profile_clicked = profile_icon_ref
-                    .borrow()
-                    .is_some_and(|p| p.inner.clicked(actions));
-                if profile_clicked {
-                    self.apply_selected_tab(cx, Some(SelectedTab::Settings));
-                    cx.action(NavigationBarAction::OpenSettings);
-                }
-            }
 
-            // The bottom account button opens the AccountMenu, anchored so the card's
-            // BOTTOM-left sits at the button's bottom-right (the App grows it upward).
-            if is_desktop_layout(cx)
-                && self.view.navigation_bar_button(cx, ids!(account_switcher_button)).clicked(actions)
-            {
-                let rect = self.view.widget(cx, ids!(account_switcher_button)).area().rect(cx);
+            if self.avatar_menu_open && actions.iter().any(|a| a.downcast_ref::<AccountMenuClosed>().is_some()) {
+                self.avatar_menu_open = false;
+                self.apply_selected_tab(cx, None);
+            }
+            let profile = self.view.profile_icon(cx, ids!(profile_icon));
+            let clicked = profile.borrow().is_some_and(|p| p.inner.clicked(actions));
+            if clicked && is_desktop_layout(cx) {
+                // Opening the menu keeps the current page and tab selected.
+                self.avatar_menu_open = true;
+                profile.set_selected(cx, true);
+                let rect = profile.area().rect(cx);
                 cx.action(AccountMenuAction::Open {
                     pos: dvec2(rect.pos.x + rect.size.x + 4.0, rect.pos.y + rect.size.y),
                 });
@@ -157,24 +161,38 @@ impl Widget for NavigationTabBar {
         if let Some(state) = scope.data.get::<crate::app::AppState>() {
             self.selected_tab = state.selected_tab.clone();
         }
-        self.apply_selected_tab(cx, None);
+        let variant_before = self.view.active_variant();
+        let tab_changed = self.applied_tab_after_draw.as_ref() != Some(&self.selected_tab);
+        if tab_changed {
+            self.apply_selected_tab(cx, None);
+        }
         let step = self.view.draw_walk(cx, scope, walk);
-        // AdaptiveView creates its variant during draw. Apply again after that
-        // first draw so a new mobile bar doesn't remain visually unselected
-        // until a tap or an unrelated sync signal arrives.
-        self.apply_selected_tab(cx, None);
+        let variant_after = self.view.active_variant();
+        let variant_changed = variant_after != variant_before;
+        let mobile_needs_palette =
+            variant_after == Some(id!(Mobile)) && self.mobile_palette.is_none();
+        // AdaptiveView creates or switches its variant during draw. Apply again
+        // only when the selection or active variant changed, or the mobile bar
+        // has not been styled yet.
+        if tab_changed || variant_changed || mobile_needs_palette {
+            self.apply_selected_tab(cx, None);
+            self.applied_tab_after_draw = Some(self.selected_tab.clone());
+        }
         self.apply_approval_alert(cx);
         self.apply_more_open(cx);
-        // Every rail tooltip follows the interface language, including after a switch.
-        let primary: [(&[LiveId; 1], &str); 4] = [
-            (ids!(home_button), "Chats"),
-            (ids!(agent_button), "Agents"),
-            (ids!(more_button), "More"),
-            (ids!(account_switcher_button), "Account"),
-        ];
-        for (id, english) in primary.into_iter().chain(more::MORE_ITEMS) {
-            if let Some(mut button) = self.view.navigation_bar_button(cx, id).borrow_mut() {
-                button.set_tooltip_text(crate::i18n::tr(english));
+        // Every rail tooltip follows the interface language, updating only on language switch.
+        let lang = crate::i18n::language();
+        if self.applied_tooltips_lang != Some(lang) {
+            self.applied_tooltips_lang = Some(lang);
+            let primary: [(&[LiveId; 1], &str); 3] = [
+                (ids!(home_button), "Chats"),
+                (ids!(agent_button), "Agents"),
+                (ids!(more_button), "More"),
+            ];
+            for (id, english) in primary.into_iter().chain(more::MORE_ITEMS) {
+                if let Some(mut button) = self.view.navigation_bar_button(cx, id).borrow_mut() {
+                    button.set_tooltip_text(crate::i18n::tr(english));
+                }
             }
         }
         step
@@ -187,6 +205,7 @@ impl Widget for NavigationTabBar {
 pub enum SelectedTab {
     #[default]
     Home,
+    Agents,
     Contacts,
     Discover,
     Me,
@@ -271,4 +290,6 @@ pub enum NavigationBarAction {
     /// This is only applicable in the Mobile view mode, because the SpacesBar
     /// is always shown in Desktop view mode.
     ToggleSpacesBar,
+    /// Collapse or expand the entire desktop left sidebar (navigation rail + rooms list).
+    SetSidebarCollapsed(bool),
 }

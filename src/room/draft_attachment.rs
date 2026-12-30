@@ -114,26 +114,24 @@ fn classify_paste_keystroke_for_platform(
     None
 }
 
-/// Inspects `ClipboardContent` in strict priority order without bailing out when `content.text`
-/// is non-empty:
-/// 1. `content.image` (`Png` or `Rgba`)
-/// 2. Raster image file paths in `content.files` (`text/uri-list` / `public.file-url`)
-/// 3. `file://` raster image URIs in `content.text` (only when pointing to an existing regular file)
+/// Finder may supply a generic document icon alongside the actual image files.
+/// Prefer existing files, then pixels, then missing paths for staging errors,
+/// and finally any explicit file URLs in plain text.
 pub fn extract_clipboard_image_sources(content: &ClipboardContent) -> Option<ClipboardImageSource> {
+    let (existing, missing): (Vec<_>, Vec<_>) = content
+        .files
+        .iter()
+        .map(|file| PathBuf::from(&file.path))
+        .filter(|path| path.is_absolute() && is_supported_raster_path(path))
+        .partition(|path| path.is_file());
+    if !existing.is_empty() {
+        return Some(ClipboardImageSource::Paths(existing));
+    }
     if let Some(image) = content.image.clone() {
         return Some(ClipboardImageSource::Image(image));
     }
-
-    let file_paths: Vec<PathBuf> = content
-        .files
-        .iter()
-        .filter_map(|file| {
-            let path = PathBuf::from(&file.path);
-            (path.is_absolute() && is_supported_raster_path(&path)).then_some(path)
-        })
-        .collect();
-    if !file_paths.is_empty() {
-        return Some(ClipboardImageSource::Paths(file_paths));
+    if !missing.is_empty() {
+        return Some(ClipboardImageSource::Paths(missing));
     }
 
     if let Some(text) = content.text.as_deref() {
@@ -204,7 +202,7 @@ pub fn spawn_stage_clipboard_source(
 /// Spawns a Linux-only background worker that probes `wl-paste` (Wayland) or `arboard` (X11)
 /// for non-PNG clipboard image formats (`image/webp`, `image/jpeg`, `image/gif`, `image/bmp`, etc.).
 /// Returns `true` if the worker thread was spawned successfully.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 pub fn spawn_stage_linux_clipboard_fallback(
     epoch: u64,
     bar_uid: WidgetUid,
@@ -230,7 +228,7 @@ pub fn spawn_stage_linux_clipboard_fallback(
         .is_ok()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 fn run_wl_paste_with_timeout(
     args: &[&str],
     max_bytes: u64,
@@ -286,7 +284,7 @@ fn run_wl_paste_with_timeout(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 fn read_linux_clipboard_image() -> Result<Vec<StagedAttachment>, String> {
     use std::time::Duration;
 
@@ -361,17 +359,11 @@ fn read_linux_clipboard_image() -> Result<Vec<StagedAttachment>, String> {
     {
         let width = u32::try_from(img.width).map_err(|_| "Pasted image is too wide.".to_string())?;
         let height = u32::try_from(img.height).map_err(|_| "Pasted image is too tall.".to_string())?;
-        let pixels = ::image::RgbaImage::from_raw(width, height, img.bytes.into_owned())
-            .ok_or_else(|| "The pasted image has an unexpected size.".to_string())?;
-        let mut out = Cursor::new(Vec::new());
-        pixels
-            .write_to(&mut out, ::image::ImageFormat::Png)
-            .map_err(|e| format!("Failed to encode the pasted image: {e}"))?;
         let filename = format!(
             "pasted-image-{}.png",
             chrono::Local::now().format("%Y%m%d-%H%M%S")
         );
-        let staged = stage_encoded_image_bytes(filename, "image/png".to_string(), out.into_inner())?;
+        let staged = stage_rgba_image_bytes(filename, width, height, img.bytes.into_owned())?;
         return Ok(vec![staged]);
     }
 
@@ -388,33 +380,26 @@ fn stage_clipboard_source(
     }
     match source {
         ClipboardImageSource::Image(image) => {
-            let bytes = match image {
-                ClipboardImage::Png(png) => (*png).clone(),
-                ClipboardImage::Rgba { width, height, rgba } => {
-                    let pixels = ::image::RgbaImage::from_raw(width, height, (*rgba).clone())
-                        .ok_or_else(|| "The pasted image has an unexpected size.".to_string())?;
-                    let mut out = Cursor::new(Vec::new());
-                    pixels
-                        .write_to(&mut out, ::image::ImageFormat::Png)
-                        .map_err(|e| format!("Failed to encode the pasted image: {e}"))?;
-                    out.into_inner()
-                }
-            };
-            if bytes.is_empty() {
-                return Err("The pasted image is empty.".into());
-            }
-            if bytes.len() as u64 > MAX_CLIPBOARD_IMAGE_BYTES {
-                return Err("The pasted image exceeds the 32 MiB limit.".into());
-            }
             let filename = format!(
                 "pasted-image-{}.png",
                 chrono::Local::now().format("%Y%m%d-%H%M%S")
             );
-            Ok(vec![stage_encoded_image_bytes(
-                filename,
-                "image/png".to_string(),
-                bytes,
-            )?])
+            let staged = match image {
+                ClipboardImage::Png(png) => {
+                    let bytes = (*png).clone();
+                    if bytes.is_empty() {
+                        return Err("The pasted image is empty.".into());
+                    }
+                    if bytes.len() as u64 > MAX_CLIPBOARD_IMAGE_BYTES {
+                        return Err("The pasted image exceeds the 32 MiB limit.".into());
+                    }
+                    stage_encoded_image_bytes(filename, "image/png".to_string(), bytes)?
+                }
+                ClipboardImage::Rgba { width, height, rgba } => {
+                    stage_rgba_image_bytes(filename, width, height, (*rgba).clone())?
+                }
+            };
+            Ok(vec![staged])
         }
         ClipboardImageSource::Paths(paths) => {
             let mut staged = Vec::new();
@@ -489,6 +474,48 @@ pub fn stage_encoded_image_bytes(
         size,
         width,
         height,
+        source,
+        preview_bytes: Arc::from(bytes),
+        thumb_png: Arc::from(thumb_png),
+    })
+}
+
+/// Stages raw RGBA clipboard pixels without encoding to PNG and immediately
+/// decoding that PNG back just to generate the draft thumbnail.
+fn stage_rgba_image_bytes(
+    filename: String,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+) -> Result<StagedAttachment, String> {
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || w.saturating_mul(h) > MAX_DECODED_PIXELS {
+        return Err(format!("Pasted image {filename} is empty or too large."));
+    }
+    let thumb_png = make_thumbnail_png(w, h, &rgba, DRAFT_THUMB_MAX_SIDE)?;
+    let pixels = ::image::RgbaImage::from_raw(width, height, rgba)
+        .ok_or_else(|| "The pasted image has an unexpected size.".to_string())?;
+    let mut out = Cursor::new(Vec::new());
+    pixels
+        .write_to(&mut out, ::image::ImageFormat::Png)
+        .map_err(|e| format!("Failed to encode the pasted image: {e}"))?;
+    let bytes = out.into_inner();
+    if bytes.is_empty() {
+        return Err("The pasted image is empty.".into());
+    }
+    if bytes.len() as u64 > MAX_CLIPBOARD_IMAGE_BYTES {
+        return Err("The pasted image exceeds the 32 MiB limit.".into());
+    }
+    let size = bytes.len() as u64;
+    let source = robius_file_picker::LocalFile::from_bytes(&filename, Some("image/png"), &bytes)
+        .map_err(|e| format!("Failed to save pasted image: {e}"))?;
+    Ok(StagedAttachment {
+        id: next_staged_attachment_id(),
+        filename,
+        mime_type: "image/png".to_string(),
+        size,
+        width: w,
+        height: h,
         source,
         preview_bytes: Arc::from(bytes),
         thumb_png: Arc::from(thumb_png),
@@ -685,6 +712,40 @@ mod tests {
             files: Vec::new(),
         };
         assert!(extract_clipboard_image_sources(&plain_path).is_none());
+    }
+
+    #[test]
+    fn finder_image_file_beats_its_icon_and_stages_the_original_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        let shot = dir.path().join("Screenshot 01.png");
+        let pixels = ::image::Rgba([20, 140, 220, 255]);
+        ::image::RgbaImage::from_pixel(320, 160, pixels).save(&shot).unwrap();
+        let mut icon = Cursor::new(Vec::new());
+        ::image::RgbaImage::from_pixel(32, 32, ::image::Rgba([255, 0, 0, 255]))
+            .write_to(&mut icon, ::image::ImageFormat::Png).unwrap();
+        let file = |path: &Path| ClipboardFile {
+            url: url::Url::from_file_path(path).unwrap().to_string(),
+            path: path.to_string_lossy().into_owned(),
+        };
+        let content = ClipboardContent {
+            supported: true,
+            text: Some("Screenshot 01.png".into()),
+            image: Some(ClipboardImage::Png(Arc::new(icon.into_inner()))),
+            files: vec![file(&dir.path().join("missing.png")), file(&shot)],
+        };
+        let source = extract_clipboard_image_sources(&content).unwrap();
+        assert!(matches!(&source, ClipboardImageSource::Paths(paths)
+            if paths.as_slice() == std::slice::from_ref(&shot)));
+        let staged = stage_clipboard_source(source, 1).unwrap();
+        assert_eq!(staged[0].filename, "Screenshot 01.png");
+        assert_eq!(std::fs::read(staged[0].source.path()).unwrap(), std::fs::read(&shot).unwrap());
+        let thumb = ::image::load_from_memory(&staged[0].thumb_png).unwrap().to_rgba8();
+        assert_eq!(thumb.dimensions(), (96, 48));
+        assert_eq!(*thumb.get_pixel(48, 24), pixels);
+
+        std::fs::remove_file(shot).unwrap();
+        assert!(matches!(extract_clipboard_image_sources(&content),
+            Some(ClipboardImageSource::Image(ClipboardImage::Png(_)))));
     }
 
     #[test]

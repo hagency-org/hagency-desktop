@@ -1,6 +1,5 @@
 //! Widgets, types, and functions related to a Matrix room.
 
-use std::sync::Arc;
 use makepad_widgets::ScriptVm;
 use matrix_sdk::{RoomDisplayName, RoomHeroWithProfile, RoomState, SuccessorRoom, room_preview::RoomPreview};
 use ruma::{OwnedMxcUri, OwnedRoomAliasId, OwnedRoomId, OwnedUserId, room::{JoinRuleSummary, RoomType}};
@@ -14,6 +13,7 @@ pub mod room_input_bar;
 mod speech_input;
 pub mod room_display_filter;
 pub mod typing_notice;
+pub mod voice_message;
 
 pub fn script_mod(vm: &mut ScriptVm) {
     reply_preview::script_mod(vm);
@@ -206,7 +206,7 @@ impl PartialEq for FetchedRoomAvatar {
             (FetchedRoomAvatar::Text(t1), FetchedRoomAvatar::Text(t2)) => t1 == t2,
             (FetchedRoomAvatar::Members(m1), FetchedRoomAvatar::Members(m2)) => m1 == m2,
             (FetchedRoomAvatar::Image(i1), FetchedRoomAvatar::Image(i2)) => {
-                Arc::ptr_eq(&i1.data, &i2.data)
+                i1.uri == i2.uri && i1.data.ptr_eq(&i2.data)
             }
             _ => false,
         }

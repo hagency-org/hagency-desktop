@@ -79,19 +79,25 @@ script_mod! {
     }
 
     let ChatSwitchButton = NavigationBarButton {
-        width: Fill height: 32
-        draw_bg +: {color_hover: mod.widgets.RINX_HOVER color_active: mod.widgets.RINX_SURFACE border_radius: 5}
+        width: Fill height: Fill
+        draw_bg +: {color_hover: mod.widgets.RINX_HOVER color_active: mod.widgets.RINX_SURFACE border_radius: mod.widgets.RINX_RADIUS_XS}
         label := Label {
             draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular {font_size: (11.5 * mod.widgets.RINX_TEXT_SCALE)}}
         }
     }
     let ChatViewSwitch = SolidView {
         width: Fill height: 46 flow: Right
-        padding: Inset{left: 12 right: 12 bottom: 10 top: 2}
-        draw_bg.color: MOBILE_BG
+        padding: Inset{left: 12 right: 12 bottom: 10 top: 4}
+        draw_bg +: {color: instance(MOBILE_BG)}
         RoundedView {
             width: Fill height: Fill flow: Right padding: 2
-            draw_bg +: {color: mod.widgets.RINX_FIELD border_radius: 6}
+            align: Align{y: 0.5}
+            draw_bg +: {
+                color: mod.widgets.RINX_FIELD
+                border_color: mod.widgets.RINX_BORDER
+                border_size: 1.0
+                border_radius: mod.widgets.RINX_RADIUS_SM
+            }
             all_chats := ChatSwitchButton {label.text: #(crate::i18n::tr("All Chats")) label.i18n_text: "All Chats"}
             joined_spaces_tab := ChatSwitchButton {label.text: #(crate::i18n::tr("Spaces")) label.i18n_text: "Spaces"}
         }
@@ -103,7 +109,7 @@ script_mod! {
             flow: Down, spacing: 5
             width: Fill, height: Fill
 
-            draw_bg.color: (RBX_BG_CANVAS)
+            draw_bg +: {color: instance((RBX_BG_CANVAS))}
 
             AccountCachedWidget {
                 rooms_list_header := RoomsListHeader {}
@@ -133,26 +139,43 @@ script_mod! {
 
         Mobile := SolidView {
             width: Fill height: Fill flow: Down
-            draw_bg.color: mod.widgets.RINX_SURFACE
+            draw_bg +: {color: instance(mod.widgets.RINX_SURFACE)}
             title_bar := MobileTitle {
                 title.text: #(crate::i18n::tr("Chats")) title.i18n_text: "Chats"
                 controls.right.visible: true
             }
             search_area := SolidView {
-                width: Fill height: 48
-                padding: Inset{left: 10 right: 10 bottom: 10}
-                draw_bg.color: MOBILE_BG
+                width: Fill height: 44
+                padding: Inset{left: 12 right: 12 top: 2 bottom: 6}
+                draw_bg +: {color: instance(MOBILE_BG)}
                 room_filter_input_bar := RoomFilterInputBar {
                     height: 36
-                    draw_bg +: {color: mod.widgets.RINX_SURFACE border_size: 0 border_radius: 5}
+                    draw_bg +: {
+                        color: mod.widgets.RINX_SURFACE
+                        border_color: mod.widgets.RINX_BORDER
+                        border_size: 1.0
+                        border_radius: mod.widgets.RINX_RADIUS_SM
+                    }
                     input +: {
                         empty_text: #(crate::i18n::tr("Search")) i18n_empty_text: "Search"
-                        draw_text.text_style.font_size: (11.5 * mod.widgets.RINX_TEXT_SCALE)
-                        draw_bg +: {color: mod.widgets.RINX_SURFACE color_hover: mod.widgets.RINX_SURFACE color_focus: mod.widgets.RINX_SURFACE color_empty: mod.widgets.RINX_SURFACE}
+                        draw_text +: {
+                            text_style: REGULAR_TEXT {font_size: (11.5 * mod.widgets.RINX_TEXT_SCALE)}
+                        }
+                        draw_bg +: {
+                            color: mod.widgets.RINX_SURFACE
+                            color_hover: mod.widgets.RINX_SURFACE
+                            color_focus: mod.widgets.RINX_SURFACE
+                            color_down: mod.widgets.RINX_SURFACE
+                            color_empty: mod.widgets.RINX_SURFACE
+                        }
                     }
                 }
             }
-            room_filter_bubbles := RoomFilterBubbles {margin: Inset{left: 10, right: 10}}
+            room_filter_bubbles := RoomFilterBubbles {
+                show_bg: true
+                draw_bg +: {color: instance(MOBILE_BG)}
+                bubbles +: {padding: Inset{left: 12, right: 12}}
+            }
             ChatViewSwitch {}
             conversations := View {
                 width: Fill height: Fill
@@ -273,6 +296,13 @@ impl Widget for RoomsSideBar {
                 cx.action(crate::home::navigation_tab_bar::NavigationBarAction::GoToTab(
                     crate::home::navigation_tab_bar::SelectedTab::Contacts,
                 ));
+            }
+            if actions.iter().any(|a| a.downcast_ref::<super::search_messages::FocusRoomSearch>().is_some()) {
+                if super::home_screen::effective_is_desktop(cx) {
+                    self.view.text_input(cx, ids!(room_filter_input_bar.input)).set_key_focus(cx);
+                } else {
+                    self.open_mobile_search(cx);
+                }
             }
             if self.view.button(cx, ids!(title_bar.controls.search)).clicked(actions) {
                 self.open_mobile_search(cx);
@@ -410,7 +440,7 @@ mod tests {
         let pass = DrawPass::new(cx);
         pass.set_size(cx, WINDOW);
         let mut list = DrawList2d::new(cx);
-        let event = DrawEvent::default();
+        let event = std::mem::take(&mut cx.new_draw_event);
         let list_id;
         {
             let mut draw = CxDraw::new(cx, &event);
@@ -510,7 +540,8 @@ mod tests {
             let conversations = rect(&mut cx, &sidebar, ids!(conversations));
             let search = rect(&mut cx, &sidebar, ids!(room_filter_input_bar));
             assert!(conversations.size.y > 400.0, "{layout:?}: the list keeps the column: {conversations:?}");
-            assert!((filters.size.y - 32.0).abs() < 0.5 && filters.pos.y >= search.pos.y + search.size.y - 0.5,
+            // Keep the 10-point scrollbar hit area below the 28-point filter buttons.
+            assert!((filters.size.y - (28.0 + 10.0)).abs() < 0.5 && filters.pos.y >= search.pos.y + search.size.y - 0.5,
                 "{layout:?}: the filter row stays bounded below search: {filters:?}");
             assert!(conversations.pos.y >= filters.pos.y + filters.size.y - 0.5 && conversations.pos.y - (filters.pos.y + filters.size.y) < 60.0,
                 "{layout:?}: only the mobile tabs separate filters and list: {filters:?} {conversations:?}");
@@ -649,5 +680,39 @@ mod tests {
         let emitted = deliver(&mut cx, &mut sidebar, clicked);
         assert!(emitted.iter().any(|action| matches!(action.downcast_ref(), Some(NavigationBarAction::GoToTab(SelectedTab::Contacts)))));
         assert!(!emitted.iter().any(|action| action.downcast_ref::<SidebarMenuAction>().is_some()));
+    }
+
+    #[test]
+    fn mobile_ios_and_android_stylesheets_keep_search_text_and_filter_tags_unclipped() {
+        use makepad_widgets::desktop_style::{self, DesktopStyle};
+        for style in [DesktopStyle::Ios, DesktopStyle::Android] {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            let (mut sidebar, mut menu) = cx.with_vm(|vm| {
+                desktop_style::install(vm, Selection::default().stylesheet(style));
+                makepad_widgets::script_mod(vm);
+                crate::theme::script_mod(vm);
+                crate::app::register_widgets(vm);
+                let value = script_eval!(vm, {mod.widgets.RoomsSideBar {}});
+                let sidebar = RoomsSideBar::script_from_value(vm, value);
+                let value = script_eval!(vm, {mod.widgets.SidebarActionMenu {}});
+                let menu = SidebarActionMenu::script_from_value(vm, value);
+                (sidebar, menu)
+            });
+            draw(&mut cx, &mut sidebar, &mut menu, id!(Mobile), 393.0);
+            let field = rect(&mut cx, &sidebar, ids!(room_filter_input_bar));
+            let input = rect(&mut cx, &sidebar, ids!(room_filter_input_bar.input));
+            let filters = rect(&mut cx, &sidebar, ids!(room_filter_bubbles));
+            let unreads = rect(&mut cx, &sidebar, ids!(room_filter_bubbles.unreads));
+            assert!(
+                input.pos.y >= field.pos.y - 0.5 && input.pos.y + input.size.y <= field.pos.y + field.size.y + 0.5,
+                "{style:?}: search input fits vertically inside 36pt bar: {input:?} in {field:?}"
+            );
+            assert!(
+                (unreads.size.y - 26.0).abs() < 0.5
+                    && unreads.pos.y >= filters.pos.y - 0.5
+                    && unreads.pos.y + unreads.size.y <= filters.pos.y + filters.size.y + 0.5,
+                "{style:?}: filter tag stays 26pt inside 38pt row without bottom clipping: {unreads:?} in {filters:?}"
+            );
+        }
     }
 }

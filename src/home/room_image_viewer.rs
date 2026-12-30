@@ -49,6 +49,15 @@ pub fn get_image_name_and_filesize(event_tl_item: &EventTimelineItem) -> (String
                     .map_or(0, u64::from);
                 return (name, size);
             }
+            MessageType::Video(video_content) => {
+                let name = video_content.filename().to_string();
+                let size = video_content
+                    .info
+                    .as_ref()
+                    .and_then(|info| info.size)
+                    .map_or(0, u64::from);
+                return (name, size);
+            }
             _ => {}
         }
     }
@@ -75,7 +84,7 @@ pub enum ImageViewerFetchAction {
 }
 
 fn show_fetched_image_in_viewer(
-    _destination: &Mutex<MediaCacheEntry>,
+    _destination: &crate::media_cache::MediaCacheEntryRef,
     request: MediaRequestParameters,
     data: matrix_sdk::Result<Vec<u8>>,
     _update_sender: Option<crate::timeline_updates::Sender>,
@@ -87,7 +96,7 @@ fn show_fetched_image_in_viewer(
         Ok(data) => {
             let data: Arc<[u8]> = data.into();
             if crate::memory_budget::admit_encoded(&data) { ImageViewerFetchAction::Loaded {source: source.clone(), scope, data} }
-            else { ImageViewerFetchAction::Failed {source:source.clone(),scope,error:ImageViewerError::TooLarge} }
+            else { ImageViewerFetchAction::Failed {source:source.clone(),scope,error:ImageViewerError::admission(data.len())} }
         },
         Err(e) => ImageViewerFetchAction::Failed {source, scope, error:
             match error_to_media_cache_entry(e, &request) {

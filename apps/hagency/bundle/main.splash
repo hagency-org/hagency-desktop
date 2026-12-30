@@ -70,9 +70,10 @@ let {who_people=nil}=H
 if who_people==nil {who_people={rid:"" known:[] knownState:"idle" query:"" found:[] exact:nil state:"idle" epoch:0}}
 H.who_people=who_people
 let {local_list_epoch=0}=H H.local_list_epoch=local_list_epoch
-let {local_list=nil,local_status=nil,local_pending="",local_confirm="",local_error="",local_discard="",local_models=nil,local_model_current=nil,local_model_epoch=0,local_after="",local_effort_note="",bar_past=false,local_epoch=0,local_failure="",local_failure_reason="",local_failure_code="",local_kept=nil,local_rechecked=false,local_poll_armed=false,local_list_sig=""}=H
+let {local_list=nil,local_status=nil,local_pending="",local_confirm="",local_error="",local_discard="",local_models=nil,local_model_current=nil,local_model_epoch=0,local_after="",local_effort_note="",bar_past=false,local_epoch=0,local_failure="",local_failure_reason="",local_failure_code="",local_kept=nil,local_rechecked=false,local_poll_armed=false,local_list_sig="",local_roles=nil,local_roles_epoch=0,local_roles_error="",local_roles_notice="",local_role_draft=nil,local_roles_saving=false}=H
 H.local_list=local_list H.local_status=local_status H.local_pending=local_pending H.local_confirm=local_confirm H.local_error=local_error H.local_discard=local_discard H.local_models=local_models H.local_model_current=local_model_current H.local_model_epoch=local_model_epoch
 H.local_after=local_after H.local_effort_note=local_effort_note H.bar_past=bar_past H.local_epoch=local_epoch H.local_failure=local_failure H.local_failure_reason=local_failure_reason H.local_failure_code=local_failure_code H.local_kept=local_kept H.local_rechecked=local_rechecked H.local_poll_armed=local_poll_armed H.local_list_sig=local_list_sig
+H.local_roles=local_roles H.local_roles_epoch=local_roles_epoch H.local_roles_error=local_roles_error H.local_roles_notice=local_roles_notice H.local_role_draft=local_role_draft H.local_roles_saving=local_roles_saving
 let {account_detail=nil,account_id="",account_resource_after=nil}=H
 H.account_detail=account_detail H.account_id=account_id H.account_resource_after=account_resource_after
 let {enrollment_draft=nil}=H
@@ -117,7 +118,8 @@ let {onboarding=nil,onboarding_connections=[],onboarding_after=nil,onboarding_re
 H.onboarding=onboarding H.onboarding_connections=onboarding_connections H.onboarding_after=onboarding_after H.onboarding_result=onboarding_result
 let {allocation_list=nil,allocation_project="",allocation_after=nil,allocation_page=1,allocation_detail=nil,allocation_id="",allocation_confirmation="",allocation_from_inbox=false}=H
 H.allocation_list=allocation_list H.allocation_project=allocation_project H.allocation_after=allocation_after H.allocation_page=allocation_page H.allocation_detail=allocation_detail H.allocation_id=allocation_id H.allocation_confirmation=allocation_confirmation H.allocation_from_inbox=allocation_from_inbox
-let {needs_signin=false}=H
+let {needs_signin=false,matrix_login=false}=H
+H.matrix_login=matrix_login
 H.needs_signin=needs_signin
 let {execution_page=nil,execution_after=nil,execution_result=nil}=H
 H.execution_page=execution_page H.execution_after=execution_after H.execution_result=execution_result
@@ -250,7 +252,7 @@ A.error_text = fn(code){
     if code=="pool_containers_unavailable" {return A.t("This computer could not keep the container choice, so the pool was not created. Check the Hosting dashboard, or turn containers off and create it again.","这台电脑无法保存容器选项，因此没有创建资源池。请查看托管控制台，或关闭容器后重新创建。")}
     if code == "authorization_time_window_unavailable" {return A.t("The server authorization is outside its time window. Check the device and server clocks, then retry.","服务器授权不在有效时间内。请核对本机和服务器的时钟后重试。")}
     if code=="pool_agent_resource_mismatch" && H.entry_role=="owner" {return A.t("This request is above the pool’s current per-request limit, so it can’t be approved. Decline it, or raise the per-request limit first.","这个申请超过了资源池现在的每次申请上限，不能批准。可以拒绝，或先调高每次申请上限。")}
-    if code == "native_resume_missing" || code == "native_resume_revoked" {return A.t("Sign in again with this Matrix account to restore Hagency access. Existing records and saved requests stay on this device.", "请使用当前 Matrix 账号重新登录以恢复 Hagency 访问。此设备上的已有记录和已保存请求会保留。")}
+    if code == "native_resume_missing" || code == "native_resume_revoked" {return A.t("Reauthorize this device with your current Matrix session. Existing records and requests stay on this device.", "请使用当前 Matrix 登录状态重新授权此设备。已有记录和已保存的请求将保留。")}
 
     if code == "invalid_project_request" {return A.t("Check the project name, purpose and requested monthly tokens before submitting again.", "请检查项目名称、用途与申请的每月 token 数量后重新提交。")}
     if code == "contribution_not_admitted" {return A.t("This resource is no longer admitted. Refresh and review the resource's latest status.", "此资源已不再获准，请刷新并查看资源的最新状态。")}
@@ -284,6 +286,7 @@ A.error_text = fn(code){
     if code == "invalid_management_payload" { return A.t("This server rejected the request format. If you are publishing a newer provider such as Antigravity, upgrade the server first.", "服务器拒收了这个请求格式。如果你在发布 Antigravity 等新支持的模型服务，请先升级服务器后再试。") }
     if code == "management_outcome_unknown" { return A.t("The reply was interrupted. Your original request is saved; retry it to recover the recorded result.", "响应中断，原请求已保存。请重试原请求以恢复已记录的结果。") }
     if code == "management_permission_required" || code == "management_scope_changed" || code == "management_access_required" { return A.t("Authorization changed. Reopen Hagency from your signed-in account.", "授权已变化，请使用已登录的账号重新打开 Hagency。") }
+    if code == "owner_daemon_platform_unsupported" { return A.t("Background hosting is macOS-only for now and isn’t available on Windows or Linux. Open Hosting for details, or chat with Agents hosted on another device.", "后台托管服务目前仅支持 macOS，暂不支持 Windows 和 Linux。可打开「资源托管」查看详情，或与托管在其他设备上的 Agent 聊天。") }
     if code == "owner_daemon_unavailable" || code == "owner_daemon_management_required" { return A.t("The Hagency hosting service on this computer isn’t running. Click Hosting at the top right to start it, then try again.", "这台电脑上的 Hagency 托管服务未运行。请点击右上角「资源托管」启动服务后重试。") }
     if code == "owner_daemon_hosting_required" { return A.t("Hagency hosting on this computer isn’t ready or is paused. Open Hosting to check or resume it, then try again.", "这台电脑上的 Hagency 托管服务尚未就绪或已暂停。请打开「资源托管」查看或恢复托管后重试。") }
     if code == "owner_resource_registry_busy" || code == "native_owner_root_busy" { return A.t("Another Hagency background service or window is using this computer’s hosting data. Open Hosting and choose Take over hosting, or close the other window, then try again.", "另一个 Hagency 后台服务或窗口正在占用本机托管数据。请打开「资源托管」一键接管本机托管，或关闭另一个窗口后重试。") }
@@ -297,7 +300,7 @@ A.error_text = fn(code){
 }
 // Connect failures that the Hosting page explains and can fix.
 A.hosting_error = fn(code){
-    for known in ["owner_daemon_unavailable","owner_daemon_management_required","owner_daemon_hosting_required","owner_resource_registry_busy","native_owner_root_busy","daemon_setup_required","daemon_owner_root_unregistered","owner_root_not_registered","daemon_other_owner_enrolled","daemon_owner_root_conflict","daemon_owner_scope_mismatch","daemon_stopping","busy"] {if code==known {return true}}
+    for known in ["owner_daemon_platform_unsupported","owner_daemon_unavailable","owner_daemon_management_required","owner_daemon_hosting_required","owner_resource_registry_busy","native_owner_root_busy","daemon_setup_required","daemon_owner_root_unregistered","owner_root_not_registered","daemon_other_owner_enrolled","daemon_owner_root_conflict","daemon_owner_scope_mismatch","daemon_stopping","busy"] {if code==known {return true}}
     return false
 }
 // Navigation only: the host switches this surface to its Hosting page.
@@ -306,7 +309,7 @@ A.notice_inline = fn(){return H.page=="resources" || H.page=="resource_detail" |
 A.notice_text = fn(){
     let {connecting=false,connect_hold=false}=H
     if !H.needs_signin && (connecting || connect_hold) {return A.t("Connecting…", "正在连接…")}
-    if H.needs_signin && H.notice == A.error_text("native_resume_missing") {return A.t("A fresh sign-in is needed for Hagency.", "Hagency 需要重新登录。")}
+    if H.needs_signin && H.notice == A.error_text("native_resume_missing") {return A.t("Hagency needs device authorization.", "Hagency 需要设备授权。")}
     return H.notice
 }
 A.onboarding_reason = fn(code){
@@ -1243,11 +1246,15 @@ A.full_trust_tool = fn(framework){return framework=="codex" || framework=="claud
 // A pooled Agent of either tool has its own web search switch.
 A.shared_web_tool = fn(framework){return framework=="codex" || framework=="claude" || framework=="octos" || framework=="antigravity"}
 A.standard_hint = fn(framework){
-    if framework=="codex" {return A.t("Works inside its workspace; the person who sent the message approves changes there, and anything beyond is refused","在工作区内工作；工作区内的修改由发消息的人批准，超出范围的请求直接拒绝")}
+    if framework=="codex" {return A.t("Can read and write inside its workspace; requests approval from the person who sent the message when additional access is needed, and refuses out-of-scope requests","可在分配的工作区内读写文件；需要额外权限时会向发消息的人请求批准，超出范围的请求直接拒绝")}
     if framework=="claude" {return A.t("Works in its own work folder; asks the person who sent the message before it runs a command or changes a file","在自己的工作文件夹内工作；运行命令或修改文件前会先请求发消息的人批准")}
     if framework=="antigravity" {return A.t("Works in its own work folder inside the Antigravity sandbox; asks the person who sent the message before it runs a command or changes a file","在 Antigravity 沙箱和自己的工作文件夹内工作；运行命令或修改文件前会先请求发消息的人批准")}
     if framework=="octos" {return A.t("Works in its own folder; asks before each command, including interactive terminal sessions","在自己的文件夹内工作；运行命令（包括交互式终端）前会先请求你批准")}
     return A.t("Keeps this runtime’s normal approval rules","沿用此运行环境的常规审批规则")
+}
+A.policy_standard_hint = fn(row){
+    if row.framework=="codex" && A.shared_mode(row)==nil {return A.t("Can read and write inside its workspace; requests approval when additional access is needed","可在工作区内读写文件；需要额外权限时会先请求批准")}
+    return A.standard_hint(row.framework)
 }
 A.full_trust_hint = fn(framework,codex_text){
     if framework=="codex" {return codex_text}
@@ -1546,7 +1553,7 @@ A.nav_unwind=fn(key){
 // Deep links: the hub opens at the section that was tapped, once its rows are in.
 A.nav_scroll=fn(){let n=H.nav if n.anchor=="" {return} let name=n.anchor n.anchor="" ui.content.scroll_to(name)}
 A.read_error=fn(code){
-    if code=="native_resume_missing" || code=="native_resume_revoked" {return A.t("Sign in again to continue.","需要重新登录后才能继续。")}
+    if code=="native_resume_missing" || code=="native_resume_revoked" {return A.t("Reauthorize this device to continue.","请重新授权此设备后继续。")}
     if code=="management_permission_required" || code=="management_scope_changed" || code=="management_access_required" {return A.t("Your access changed. Reopen Hagency from your account.","你的访问权限已变化，请从你的账号重新打开 Hagency。")}
     if code=="management_not_found" || code=="management_resource_unavailable" {return A.t("This pool isn’t available on this device any more.","这台电脑上已经没有这个资源池了。")}
     if code=="management_busy" {return A.t("The service is busy. Try again in a moment.","服务正忙，请稍后再试。")}
@@ -3118,9 +3125,10 @@ A.open_personal_agent = fn(id){
 }
 A.open_personal_agent_page = fn(id){
     if H.busy {return}
-    if H.personal_id != id {H.personal_result=nil H.personal_observed=nil H.personal_config.result=nil H.personal_detail=nil H.local_status=nil H.local_models=nil H.local_model_current=nil}
+    if H.personal_id != id {H.personal_result=nil H.personal_observed=nil H.personal_config.result=nil H.personal_detail=nil H.local_status=nil H.local_models=nil H.local_model_current=nil H.local_roles=nil H.local_role_draft=nil H.local_roles_error="" H.local_roles_notice=""}
     H.personal_id=id H.page="personal_agent" H.personal_mode="detail" H.personal_draft=nil
     A.local_status_load(id)
+    A.local_roles_load(id)
     A.request("hagency.personal_agents.get",{id:id},fn(data){
         if data.protocol != "hagency-personal-settings-v1" || data.agent.id != id {H.notice=A.personal_reason("personal_agent_settings_invalid") return}
         H.personal_detail=data
@@ -3404,8 +3412,20 @@ A.scroll_route = fn(){
     return route + "/" + A.route_identity()
 }
 A.connect_pending = fn(){let {connecting=false,connect_hold=false}=H return !H.needs_signin && (connecting || connect_hold)}
+// Queue once per event turn. Read live state when the callback runs, never
+// a captured form, route or locale. Keep the queue local to this script load.
+A.redraw_pending=false
+A.defer_redraw=fn(done){start_timeout(0.001,done)}
 A.redraw = fn(){
     H.redraw_seq=H.redraw_seq+1
+    if A.redraw_pending {return}
+    A.redraw_pending=true
+    A.defer_redraw(||{
+        A.redraw_pending=false
+        A.paint()
+    })
+}
+A.paint=fn(){
     let {sig_head="",sig_nav="",vis_bar=true,vis_alert=true}=H
     let workspace=H.ready && H.entry_role!="" && !H.entry_choosing
     let bar_vis=A.page_bar_visible()
@@ -3450,8 +3470,12 @@ A.save_soon = fn(){
 A.reauthenticate = fn(){
     if H.busy || !H.needs_signin {return}
     A.request("hagency.account.reauthenticate",{},fn(data){
-        if data.state == "cancelled" {H.notice=A.t("Sign-in cancelled. Your existing records and requests are unchanged.", "已取消重新登录，已有记录和请求保持不变。")}
-        else {H.notice=A.t("Continue signing in with the same account in Rinx.", "请在 Rinx 中继续使用同一账号登录。")}
+        if data.state == "cancelled" {H.notice=A.t("Cancelled. Your existing records and requests are unchanged.", "已取消，已有记录和请求保持不变。")}
+        else if data.state == "authorized" {
+            H.needs_signin=false H.matrix_login=false H.connect_hold=false
+            A.connect()
+        }
+        else if data.state == "signing_in" {H.notice=A.t("Continue signing in with the same Matrix account.", "请继续使用同一 Matrix 账号登录。")}
     })
 }
 A.request = fn(service, args, done){
@@ -3465,7 +3489,11 @@ A.request = fn(service, args, done){
         H.ux.errorCode=if r.is_ok{""}else{r.error}
         if !r.is_ok && H.page=="overview" {H.ux.dashboardError=true}
         if !r.is_ok && H.page=="inbox" {H.ux.inboxError=true H.ux.inboxReady=false}
-        if !r.is_ok && (r.error == "native_resume_missing" || r.error == "native_resume_revoked") {H.needs_signin=true H.connect_hold=false}
+        if !r.is_ok && (r.error == "native_resume_missing" || r.error == "native_resume_revoked") {H.needs_signin=true H.matrix_login=false H.connect_hold=false}
+        if !r.is_ok && (service=="hagency.session" || service=="hagency.account.reauthenticate") && (r.error=="matrix_oauth_sign_in_required" || r.error=="matrix_authorization_required" || r.error=="matrix_sign_in_required") {
+            H.needs_signin=true H.matrix_login=true H.connect_hold=false
+        }
+        if !r.is_ok && service=="hagency.account.reauthenticate" && A.hosting_error(r.error) {H.needs_signin=false H.ready=false}
         if r.is_ok { H.notice = "" done(r.data) } else { H.notice = if service=="hagency.connections.history" || H.page=="connection_reoffer" {A.readmission_error(r.error)} else if service == "hagency.agents.settlement.get" {A.settlement_reason(r.error)} else if H.page == "agent_budget" || H.page == "agent_topup" {A.budget_reason(r.error)} else if H.page == "agent_control" {A.control_reason(r.error)} else if H.page == "device_execution" {A.execution_reason(r.error)} else if H.page == "onboarding" {A.onboarding_reason(r.error)} else if H.page == "project_setup" {A.setup_reason(r.error)} else if H.page == "allocations" || H.page == "allocation_action" {A.allocation_reason(r.error)} else if H.page=="stopped_task" || H.page=="stopped_tasks" {A.stopped_error(r.error)} else if H.page=="workspace" || H.page=="workspaces" {A.workspace_error(r.error)} else if H.page=="execution_policy" || H.page=="execution_policies" || H.page=="tool_request" || H.page=="tool_approvals" || H.page=="tool_grants" || H.page=="tool_grant_review" || H.page=="tool_grant_result" {A.tool_error(r.error)} else if H.page=="approval_bindings" || H.page=="approval_binding_review" || H.page=="approval_binding_result" {A.binding_error(r.error)} else if H.page=="resource_alerts" || H.page=="resource_alert" {A.alert_error(r.error)} else if H.page == "resource_detail" && service=="hagency.grants.review" {A.pool_grant_error(r.error)} else if H.page == "resource_detail" {A.resource_error(r.error)} else if H.page == "personal_agents" || H.page == "personal_agent" {A.personal_reason(r.error)} else if H.page == "agents" || H.page == "agent_action" || H.page == "agent_wizard" || H.page == "agent_status" || H.page == "agent_work" || H.page == "agent_work_list" || H.page == "agent_removals" || H.page == "agent_removal" {A.agent_reason(r.error)} else {A.error_text(r.error)} }
         A.redraw()
     })
@@ -4095,6 +4123,30 @@ A.web_refresh_plan=fn(){let w=H.web let c=H.webConnection
     if H.page=="provider_account"{let q={id:H.account_id} if H.account_resource_after!=nil{q.after=H.account_resource_after} return {service:"hagency.accounts.get" args:q done:fn(v){if v.protocol=="hagency-management-v1" && v.account.id==H.account_id{H.account_detail=v}}}}
     return nil
 }
+// Only compare the fields written by this automatic observation. Never
+// suppress a user redraw. Unknown plans and multi-step form flows repaint.
+A.web_refresh_data=fn(){
+    let page=H.page let w=H.web let c=H.webConnection
+    if page=="web_overview" {return {data:w.data}.to_json()}
+    if page=="web_connections" {return {list:c.list}.to_json()}
+    if page=="web_connection" {return {detail:c.detail tokens:c.tokens}.to_json()}
+    if page=="web_catalog" {return {catalog:w.catalog rate:w.rate}.to_json()}
+    if page=="agent_control" {return {control:H.agent_control detail:H.pool_detail}.to_json()}
+    if page=="pool_agent" {return {detail:H.pool_detail calls:H.pool_calls}.to_json()}
+    if page=="connections" {return {items:H.connections after:H.connection_after}.to_json()}
+    if page=="resources" {return {items:H.resources ready:H.owner.poolsReady}.to_json()}
+    if page=="pools" {return {items:H.pool_rows}.to_json()}
+    if page=="pool_agents" {return {items:H.pool_agents after:H.pool_agent_after ready:H.ux.inboxReady}.to_json()}
+    if page=="projects" {return {items:H.projects after:H.project_after}.to_json()}
+    if page=="agents" {return {items:H.agents after:H.agent_after}.to_json()}
+    if page=="agent_action" {return {agent:H.agent_selected}.to_json()}
+    if page=="agent_status" {return {status:H.agent_status agent:H.agent_selected project:H.agent_project_id}.to_json()}
+    if page=="tool_approvals" && H.tools_resource=="" {return {rows:H.shared_approvals state:H.shared_state}.to_json()}
+    if page=="resource_alerts" {return {list:H.alert_page}.to_json()}
+    if page=="resource_alert" {return {detail:H.alert_detail}.to_json()}
+    if page=="provider_account" {return {detail:H.account_detail}.to_json()}
+    return nil
+}
 A.web_refresh_now=fn(){let r=H.webRefresh
     if !H.ready || H.needs_signin || !r.visible || H.busy || r.inFlight{return}
     let plan=A.web_refresh_plan() if plan==nil{return}
@@ -4107,7 +4159,12 @@ A.web_refresh_now=fn(){let r=H.webRefresh
         r.inFlight=false
         let current=A.web_refresh_plan()
         if r.epoch!=epoch || !r.visible || H.busy || H.read_epoch!=read_epoch || current==nil || signature!={page:H.page service:current.service args:current.args}.to_json(){return}
-        if reply.is_ok{H.ux.errorCode="" plan.done(reply.data)}else{
+        if reply.is_ok{
+            let before=if H.ux.errorCode=="" {A.web_refresh_data()} else {nil}
+            H.ux.errorCode=""
+            plan.done(reply.data)
+            if before!=nil && before==A.web_refresh_data() {return}
+        }else{
             H.ux.errorCode=reply.error
             if H.page=="overview"{H.ux.dashboardError=true}
             if H.page=="inbox"{H.ux.inboxReady=false H.ux.inboxError=true}
@@ -4434,7 +4491,7 @@ A.connect = fn(){
     A.request("hagency.session", {}, fn(data){
         H.connecting = false H.connect_hold = false
         if data.protocol != "hagency-management-v1" { H.notice = A.t("This server needs a compatible Hagency update.", "此服务器需要更新到兼容的 Hagency 版本。") return }
-        H.session = data H.ready = true H.needs_signin=false
+        H.session = data H.ready = true H.needs_signin=false H.matrix_login=false
         if !H.restored {
             H.restored = true
             A.pool_dels_load() A.my_hidden_load()
@@ -9520,6 +9577,65 @@ A.local_status_read=fn(item,epoch,tries,round,next){
         if next!=nil {next()}
     })
 }
+A.local_roles_load=fn(id){
+    H.local_roles_epoch+=1 let roles_epoch=H.local_roles_epoch
+    H.local_roles_error=""
+    host.request("hagency.personal_agents.room_roles.list",{id:id},fn(r){
+        if H.personal_id!=id || H.local_roles_epoch!=roles_epoch {return}
+        if r.is_ok {H.local_roles=r.data H.local_roles_error=""} else {H.local_roles_error=r.error}
+        A.redraw()
+    })
+}
+A.local_roles_open=fn(){
+    H.personal_mode="roles" H.local_role_draft=nil H.local_roles_error="" H.local_roles_notice=""
+    A.local_roles_load(H.personal_id)
+    A.redraw()
+}
+A.local_role_edit_open=fn(roomId,roomName,text,hadExisting){
+    H.local_role_draft={roomId:roomId roomName:roomName text:text hadExisting:hadExisting}
+    H.local_roles_error="" H.local_roles_notice=""
+    H.personal_mode="role_edit"
+    A.redraw()
+}
+A.local_role_has_owner=fn(roomId){
+    if H.local_roles==nil {return false}
+    for r in H.local_roles.roles {if r.roomId==roomId && r.isOwner {return true}}
+    return false
+}
+A.local_role_error_text=fn(code){
+    if code=="invalid_room_role" {return A.t("Room role must be at most 2000 bytes without NUL characters.","\u623f\u95f4\u89d2\u8272\u4e0d\u80fd\u8d85\u8fc7 2000 \u5b57\u8282\u4e14\u4e0d\u80fd\u5305\u542b\u7a7a\u5b57\u7b26\u3002")}
+    if code=="room_role_room_unknown" {return A.t("This room is not linked to this Agent.","\u8be5\u623f\u95f4\u672a\u7ed1\u5b9a\u5230\u6b64 Agent\u3002")}
+    if code=="personal_agent_not_on_this_device" {return A.t("Room roles are stored on the Agent's execution device and must be edited there.","\u623f\u95f4\u89d2\u8272\u4fdd\u5b58\u5728 Agent \u7684\u6267\u884c\u8bbe\u5907\u4e0a\uff0c\u8bf7\u5728\u8be5\u8bbe\u5907\u4e0a\u4fee\u6539\u3002")}
+    return A.local_reason(code)
+}
+A.local_role_save_req=fn(roomId,givenBy,text){
+    if H.local_roles_saving {return}
+    let id=H.personal_id
+    let args=if givenBy!="" {{id:id roomId:roomId givenBy:givenBy role:text}} else {{id:id roomId:roomId role:text}}
+    H.local_roles_saving=true H.local_roles_error="" H.local_roles_notice="" A.redraw()
+    host.request("hagency.personal_agents.room_roles.save",args,fn(r){
+        H.local_roles_saving=false
+        if H.personal_id!=id {A.redraw() return}
+        if r.is_ok {
+            H.local_roles=r.data
+            H.local_role_draft=nil
+            H.personal_mode="roles"
+            H.local_roles_notice=if text=="" {A.t("Role cleared. Takes effect on the next turn.","\u89d2\u8272\u5df2\u6e05\u9664\uff0c\u4e0b\u4e00\u8f6e\u5bf9\u8bdd\u7acb\u5373\u751f\u6548\u3002")} else {A.t("Role saved. Takes effect on the next turn.","\u89d2\u8272\u5df2\u4fdd\u5b58\uff0c\u4e0b\u4e00\u8f6e\u5bf9\u8bdd\u7acb\u5373\u751f\u6548\u3002")}
+        } else {
+            H.local_roles_error=r.error
+        }
+        A.redraw()
+    })
+}
+A.local_role_save=fn(){
+    let d=H.local_role_draft
+    if d==nil || H.local_roles_saving {return}
+    A.local_role_save_req(d.roomId,"",d.text)
+}
+A.local_role_clear=fn(roomId,givenBy){
+    if H.local_roles_saving {return}
+    A.local_role_save_req(roomId,givenBy,"")
+}
 A.local_status_load=fn(id){
     H.local_confirm="" H.local_error="" H.local_discard=""
     H.local_model_epoch+=1 let model_epoch=H.local_model_epoch
@@ -9797,6 +9913,8 @@ A.page_bar_mode=fn(){
     if H.personal_mode=="edit" {return "edit"}
     if H.personal_mode=="review" {return "review"}
     if H.personal_mode=="observe_review" {return "observe"}
+    if H.personal_mode=="roles" {return "roles"}
+    if H.personal_mode=="role_edit" {return "role_edit"}
     return "detail"
 }
 // The compact title stays centred and clear of the back label, however long that is.
@@ -9822,6 +9940,8 @@ A.page_bar_title=fn(){
     if mode=="resource_create" {return A.t("Another Pool","再建一个资源池")}
     if mode=="edit" {return A.t("Limits and Approvals","额度与审批")}
     if mode=="review" {return A.t("Review Changes","确认修改")}
+    if mode=="roles" {return A.t("Room Roles","\u623f\u95f4\u89d2\u8272")}
+    if mode=="role_edit" {return A.t("Edit Room Role","\u7f16\u8f91\u623f\u95f4\u89d2\u8272")}
     if mode=="observe" {return A.t("Sync Settings","同步设置")}
     // Detail pages keep their title in the navigation bar to leave room for work.
     if mode=="detail" && H.bar_past && H.personal_detail!=nil {return H.personal_detail.agent.displayName}
@@ -10079,7 +10199,7 @@ A.pool_catalog_observed=fn(v,rows,cursors,epoch,read_epoch,account){
     let {items=nil,nextAfter=nil}=v
     if items==nil {return}
     for p in items {rows.push(p)}
-    if nextAfter==nil {H.pool_rows=rows A.redraw() return}
+    if nextAfter==nil {if H.pool_rows.to_json()!=rows.to_json() {H.pool_rows=rows A.redraw()} return}
     for cursor in cursors {if cursor==nextAfter {return}}
     if cursors.len()>=15 {return}
     cursors.push(nextAfter)
@@ -10409,8 +10529,8 @@ A.pool_calls_load=fn(r){
     let agent=r.agentId
     host.request("hagency.agents.calls.list",{agentId:agent},fn(reply){
         if H.page!="pool_agent" || H.pool_detail==nil || H.pool_detail.agentId!=agent {return}
-        H.pool_calls=if reply.is_ok {reply.data} else {nil}
-        A.redraw()
+        let calls=if reply.is_ok {reply.data} else {nil}
+        if {calls:H.pool_calls}.to_json()!={calls:calls}.to_json() {H.pool_calls=calls A.redraw()}
     })
 }
 A.pool_call_state=fn(row){
@@ -11861,8 +11981,8 @@ A.render_page = fn(){
     }
     if H.needs_signin {mod.widgets.HagencyCard{
         mod.widgets.HagencyTitle{text:A.t("Restore Hagency access", "恢复 Hagency 访问")}
-        mod.widgets.HagencyCopy{text:A.error_text("native_resume_missing")}
-        mod.widgets.HagencyActions{signin_again := mod.widgets.RinxKeyPrimaryButton{enabled:!H.busy text:A.t("Sign in again", "重新登录") on_click: || A.reauthenticate()}}
+        mod.widgets.HagencyCopy{text:if H.matrix_login {A.error_text("matrix_authorization_required")} else {A.error_text("native_resume_missing")}}
+        mod.widgets.HagencyActions{signin_again := mod.widgets.RinxKeyPrimaryButton{enabled:!H.busy text:if H.matrix_login {A.t("Sign in again", "重新登录")} else {A.t("Reauthorize device", "重新授权此设备")} on_click: || A.reauthenticate()}}
     }}
     if !H.ready {
         mod.widgets.HagencyCard{
@@ -13960,7 +14080,7 @@ A.render_page = fn(){
                             mod.widgets.HagencyRowIcon{draw_bg.color:mod.widgets.RINX_SUCCESS_FG mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.shield}}
                             mod.widgets.HagencyListText{
                                 mod.widgets.HagencyListTitle{text:A.t("Standard permissions","标准权限")}
-                                mod.widgets.HagencyWrapSubtitle{text:A.standard_hint(row.framework)}
+                                mod.widgets.HagencyWrapSubtitle{text:A.policy_standard_hint(row)}
                             }
                             if !full && !chat {mod.widgets.HagencyCheck{}}
                         }
@@ -17388,6 +17508,16 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                                 mod.widgets.HagencyChevron{}
                             }
                         }
+                        mod.widgets.HagencyListDivider{}
+                        mod.widgets.HagencyListRow{
+                            local_room_roles := mod.widgets.HagencyListTap{enabled:!H.busy && !alert on_click: || A.local_roles_open()}
+                            mod.widgets.HagencyListBody{
+                                mod.widgets.HagencyRowIcon{draw_bg.color:mod.widgets.RINX_WARNING_FG mod.widgets.HagencyRowGlyph{draw_icon.svg:mod.rinx_icons.adjust}}
+                                mod.widgets.HagencyListTitle{text:A.t("Room Roles","\u623f\u95f4\u89d2\u8272")}
+                                mod.widgets.HagencyListValue{text:if H.local_roles==nil {""} else if H.local_roles.roles.len()==0 {A.t("None","\u65e0")} else {""+H.local_roles.roles.len()}}
+                                mod.widgets.HagencyChevron{}
+                            }
+                        }
                     }
                     mod.widgets.HagencyListNote{text:if st==nil {""} else if chat==nil {A.t("The private chat isn’t set up yet.","私聊尚未建立。")} else if encrypted {A.t("Only your devices and this Agent’s device can read the private chat.","只有你的设备和此 Agent 的设备能读取私聊内容。")} else {A.t("The private chat isn’t encrypted. Once on, only your devices and this Agent’s device can read it, and it can’t be turned off.","私聊目前未加密。开启后，只有你的设备和此 Agent 的设备能读取，且无法再关闭。")}}
 
@@ -17470,7 +17600,7 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                                     mod.widgets.HagencyListTitle{text:A.t("Used","已用")}
                                     mod.widgets.HagencyListValue{text:A.local_tokens(o.knownConsumedTokens)+if o.budget.kind=="tokens" {" / "+A.local_tokens(o.budget.tokens)} else {""}+A.t(" tokens"," token")}
                                 }
-                                if o.budget.kind=="tokens" {View{width:Fill height:Fit padding:Inset{left:41} mod.widgets.HagencyProgress{value:A.progress_ratio(o.knownConsumedTokens,o.budget.tokens) draw_bg +: {track_color:#x7f8b9c}}}}
+                                if o.budget.kind=="tokens" {View{width:Fill height:Fit padding:Inset{left:41} mod.widgets.HagencyProgress{value:A.progress_ratio(o.knownConsumedTokens,o.budget.tokens) draw_bg +: {track_color:mod.widgets.RINX_BORDER}}}}
                             }
                             mod.widgets.HagencyListDivider{}
                             mod.widgets.HagencySwitchRow{
@@ -17532,6 +17662,67 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                     }
                 }}
 
+                else if H.personal_mode == "roles" {View{width:Fill height:Fit flow:Down spacing:8 padding:Inset{top:6}
+                    let can_edit_roles=st!=nil && st.here && retired=="" && !H.local_roles_saving
+                    if H.local_roles_error!="" {mod.widgets.HagencyListNote{text:A.local_role_error_text(H.local_roles_error) draw_text.color:mod.widgets.RINX_DANGER_FG}}
+                    if H.local_roles_notice!="" {mod.widgets.HagencyListNote{text:H.local_roles_notice draw_text.color:mod.widgets.RINX_SUCCESS_FG}}
+                    if st!=nil && !st.here {mod.widgets.HagencyListNote{text:A.t("Standing room roles are sealed on this Agent's execution device. Open Hagency there to view or edit them.","\u5e38\u9a7b\u623f\u95f4\u89d2\u8272\u52a0\u5bc6\u4fdd\u5b58\u5728\u6b64 Agent \u7684\u6267\u884c\u8bbe\u5907\u4e0a\uff0c\u8bf7\u5728\u8be5\u8bbe\u5907\u4e0a\u67e5\u770b\u6216\u4fee\u6539\u3002")}}
+                    mod.widgets.HagencyListLabel{text:A.t("SAVED ROOM ROLES","\u5df2\u4fdd\u5b58\u7684\u623f\u95f4\u89d2\u8272")}
+                    mod.widgets.HagencyList{
+                        if H.local_roles==nil {mod.widgets.HagencyListRow{mod.widgets.HagencyListBody{mod.widgets.HagencyListValue{text:if H.local_roles_error!="" {A.t("Couldn't load room roles.","\u6682\u65f6\u65e0\u6cd5\u8bfb\u53d6\u623f\u95f4\u89d2\u8272\u3002")} else {A.t("Loading\u2026","\u6b63\u5728\u8bfb\u53d6\u2026")}}}}}
+                        if H.local_roles!=nil && H.local_roles.roles.len()==0 {mod.widgets.HagencyListRow{mod.widgets.HagencyListBody{mod.widgets.HagencyListValue{text:A.t("No standing room roles saved yet.","\u5c1a\u672a\u4fdd\u5b58\u4efb\u4f55\u623f\u95f4\u5e38\u9a7b\u89d2\u8272\u3002")}}}}
+                        if H.local_roles!=nil {for index r in H.local_roles.roles {View{width:Fill height:Fit flow:Down
+                            if index>0 {mod.widgets.HagencyListDivider{margin:Inset{left:14}}}
+                            View{width:Fill height:Fit flow:Down spacing:6 padding:Inset{left:14 right:14 top:12 bottom:12}
+                                mod.widgets.HagencyListTitle{text:r.roomName}
+                                mod.widgets.HagencyListSubtitle{text:A.t("Set by ","\u8bbe\u7f6e\u8005\uff1a")+r.givenBy+" \u00b7 "+if r.isOwner {A.t("Every conversation in this room","\u6b64\u623f\u95f4\u6240\u6709\u5bf9\u8bdd")} else {A.t("This member's conversations only","\u4ec5\u6b64\u6210\u5458\u7684\u5bf9\u8bdd")}+if r.savedAtLocal!="" {" \u00b7 "+r.savedAtLocal} else {""}}
+                                mod.widgets.HagencyCopy{text:r.role}
+                                if can_edit_roles {mod.widgets.HagencyActions{
+                                    if r.isOwner {room_role_edit_btn := mod.widgets.HagencyButton{text:A.t("Edit","\u7f16\u8f91") enabled:!H.local_roles_saving on_click: || A.local_role_edit_open(r.roomId,r.roomName,r.role,true)}}
+                                    room_role_clear_btn := mod.widgets.HagencyButton{text:A.t("Clear","\u6e05\u9664") enabled:!H.local_roles_saving on_click: || A.local_role_clear(r.roomId,r.givenBy)}
+                                }}
+                            }
+                        }}}
+                    }
+                    mod.widgets.HagencyListNote{text:A.t("Saved roles are injected before every request in that room. Clearing or editing a role takes effect on the next turn.","\u5df2\u4fdd\u5b58\u7684\u89d2\u8272\u4f1a\u5728\u8be5\u623f\u95f4\u7684\u6bcf\u6b21\u8bf7\u6c42\u524d\u6ce8\u5165\u3002\u6e05\u9664\u6216\u4fee\u6539\u540e\u5c06\u5728\u4e0b\u4e00\u8f6e\u5bf9\u8bdd\u7acb\u5373\u751f\u6548\u3002")}
+                    if can_edit_roles && H.local_roles!=nil && H.local_roles.rooms.len()>0 {View{width:Fill height:Fit flow:Down spacing:6 padding:Inset{top:6}
+                        mod.widgets.HagencyListLabel{text:A.t("BOUND ROOMS","\u5df2\u7ed1\u5b9a\u623f\u95f4")}
+                        mod.widgets.HagencyList{
+                            for index rm in H.local_roles.rooms {View{width:Fill height:Fit flow:Down
+                                if index>0 {mod.widgets.HagencyListDivider{margin:Inset{left:14}}}
+                                mod.widgets.HagencyListRow{
+                                    room_role_add := mod.widgets.HagencyListTap{enabled:!H.local_roles_saving on_click: || {
+                                        let existing="" let had=false
+                                        for r in H.local_roles.roles {if r.roomId==rm.roomId && r.isOwner {existing=r.role had=true}}
+                                        A.local_role_edit_open(rm.roomId,rm.name,existing,had)
+                                    }}
+                                    mod.widgets.HagencyListBody{
+                                        mod.widgets.HagencyListTitle{text:rm.name}
+                                        mod.widgets.HagencyListValue{text:if A.local_role_has_owner(rm.roomId) {A.t("Edit owner role","\u7f16\u8f91\u5168\u5c40\u89d2\u8272")} else {A.t("Set owner role","\u8bbe\u7f6e\u5168\u5c40\u89d2\u8272")}}
+                                        mod.widgets.HagencyChevron{}
+                                    }
+                                }
+                            }}
+                        }
+                    }}
+                }}
+
+                else if H.personal_mode == "role_edit" && H.local_role_draft != nil {View{width:Fill height:Fit flow:Down spacing:8 padding:Inset{top:6}
+                    let d=H.local_role_draft
+                    if H.local_roles_error!="" {mod.widgets.HagencyListNote{text:A.local_role_error_text(H.local_roles_error) draw_text.color:mod.widgets.RINX_DANGER_FG}}
+                    mod.widgets.HagencyListLabel{text:d.roomName}
+                    mod.widgets.HagencyList{View{width:Fill height:Fit flow:Down spacing:10 padding:14
+                        mod.widgets.HagencyListSubtitle{text:A.t("Standing role for every conversation in this room (up to 2000 bytes; leave empty to clear).","\u6b64\u623f\u95f4\u6240\u6709\u5bf9\u8bdd\u7684\u5e38\u9a7b\u89d2\u8272\uff08\u6700\u591a 2000 \u5b57\u8282\uff1b\u7559\u7a7a\u5219\u6e05\u9664\uff09\u3002")}
+                        personal_role_input := mod.widgets.HagencyInput{height:140 is_multiline:true text:d.text empty_text:A.t("Describe this Agent's standing role in this room","\u63cf\u8ff0\u6b64 Agent \u5728\u8be5\u623f\u95f4\u4e2d\u7684\u5e38\u9a7b\u89d2\u8272") on_change:|text|{d.text=text}}
+                    }}
+                    if d.hadExisting {View{width:Fill height:Fit padding:Inset{top:10}
+                        mod.widgets.HagencyList{mod.widgets.HagencyListRow{
+                            personal_role_clear_confirm := mod.widgets.HagencyListTap{enabled:!H.local_roles_saving on_click: || A.local_role_clear(d.roomId,"")}
+                            View{width:Fill height:Fill align:Align{x:0.5 y:0.5} mod.widgets.HagencyDangerText{text:A.t("Clear Standing Role","\u6e05\u9664\u5e38\u9a7b\u89d2\u8272")}}
+                        }}
+                    }}
+                }}
+
                 else if H.personal_mode == "observe_review" && H.personal_draft != nil {View{width:Fill height:Fit flow:Down spacing:6 padding:Inset{top:6}
                     mod.widgets.HagencyList{View{width:Fill height:Fit padding:14 mod.widgets.HagencyCopy{text:A.t("The execution device will report its current policy, model and usage. Nothing is changed or started.","执行设备将上报当前的策略、模型与用量，不会修改设置或启动 Agent。")}}}
                 }}
@@ -17543,7 +17734,7 @@ View{width:Fill height:Fit flow:Down spacing:(12 * mod.widgets.RINX_SPACING)    
                         mod.widgets.HagencyList{View{width:Fill height:Fit flow:Down spacing:12 padding:14
                             mod.widgets.HagencySegments{for kind in ["unlimited","tokens"] {if d.kind == kind || (kind=="unlimited" && d.kind=="unset") {mod.widgets.HagencySegmentOn{text:A.local_budget_kind(kind) on_click: || {d.kind=kind A.redraw()}}} else {mod.widgets.HagencySegment{text:A.local_budget_kind(kind) on_click: || {d.kind=kind A.redraw()}}}}}
                             if d.kind == "tokens" {View{width:Fill height:Fit flow:Down spacing:12
-                                View{width:Fill height:Fit personal_tokens := mod.widgets.HagencyNumberInput{slider_mode:false millions:A.t(true,false) wan:A.t(false,true) step:100000 minimum:0 input +: {draw_bg +: {color:mod.widgets.RINX_SURFACE color_hover:mod.widgets.RINX_SURFACE color_focus:mod.widgets.RINX_SURFACE border_size:1.0 border_color:#7f8b9c border_color_2:#7f8b9c}} text:d.tokens empty_text:A.t("Limit in millions","上限（万 token）") on_change: |v| {d.tokens=v}}}
+                                View{width:Fill height:Fit personal_tokens := mod.widgets.HagencyNumberInput{slider_mode:false millions:A.t(true,false) wan:A.t(false,true) step:100000 minimum:0 input +: {draw_bg +: {color:mod.widgets.RINX_SURFACE color_hover:mod.widgets.RINX_SURFACE color_focus:mod.widgets.RINX_SURFACE border_size:1.0 border_color:mod.widgets.RINX_MUTED border_color_2:mod.widgets.RINX_MUTED}} text:d.tokens empty_text:A.t("Limit in millions","上限（万 token）") on_change: |v| {d.tokens=v}}}
                                 mod.widgets.HagencyListSubtitle{text:A.t("Resets","重置周期")}
                                 mod.widgets.HagencySegments{for period in ["lifetime","utc_day","utc_month"] {if d.period == period {mod.widgets.HagencySegmentOn{text:A.local_period(period) on_click: || {d.period=period A.redraw()}}} else {mod.widgets.HagencySegment{text:A.local_period(period) on_click: || {d.period=period A.redraw()}}}}}
                             }}
@@ -19365,7 +19556,7 @@ mod.widgets.HAGENCY_FIVE_TABS = "clamp(20% - 2px, (480px - 100%) * 999, 33.333% 
 mod.widgets.HagencySegment = mod.widgets.RinxKeyButton{width:Fill height:28 padding:Inset{left:4 right:4 top:0 bottom:0} align:Align{x:0.5 y:0.5}
     draw_bg +: {border_size:0.0 border_radius:7.0 color:mod.widgets.RINX_FIELD color_focus:mod.widgets.RINX_FIELD color_hover:mod.widgets.RINX_HOVER color_down:mod.widgets.RINX_PRESSED color_disabled:mod.widgets.RINX_FIELD color_2_disabled:mod.widgets.RINX_FIELD}}
 mod.widgets.HagencySegmentOn = mod.widgets.HagencySegment{
-    draw_bg +: {color:mod.widgets.RINX_SURFACE color_focus:mod.widgets.RINX_SURFACE color_hover:mod.widgets.RINX_SURFACE color_disabled:mod.widgets.RINX_SURFACE color_2_disabled:mod.widgets.RINX_SURFACE border_size:1.0 border_color:#xb3becc}
+    draw_bg +: {color:mod.widgets.RINX_SURFACE color_focus:mod.widgets.RINX_SURFACE color_hover:mod.widgets.RINX_SURFACE color_disabled:mod.widgets.RINX_SURFACE color_2_disabled:mod.widgets.RINX_SURFACE border_size:1.0 border_color:mod.widgets.RINX_BORDER}
     draw_text +: {text_style:theme.font_bold{font_size:mod.widgets.RINX_BODY_SIZE}}}
 mod.widgets.HagencyAvatar = RoundedView{width:72 height:72 align:Align{x:0.5 y:0.5} show_bg:true draw_bg +: {color:mod.widgets.RINX_SELECTED border_radius:36.0}}
 mod.widgets.HagencyAvatarGlyph = Icon{width:36 height:36 icon_walk:Walk{width:36 height:36} draw_icon.svg:mod.rinx_icons.robot draw_icon.color:mod.widgets.RINX_ACCENT}
@@ -19426,8 +19617,8 @@ mod.widgets.HagencyColumn = View{width:Fill{max:720} height:Fit flow:Down spacin
 mod.widgets.HagencyTiles = View{width:Fill height:Fit flow:Right spacing:8 padding:Inset{top:2 bottom:4}}
 // Resource pool pages: count badges, a bar icon button, a wrapping hero name,
 // one-line tile labels, quick-pick amounts and 44pt segments.
-mod.widgets.HagencyCountBadge = RoundedView{width:Fit{min:(14+6*mod.widgets.RINX_TEXT_SCALE)} height:(14+6*mod.widgets.RINX_TEXT_SCALE) padding:Inset{left:(3+2*mod.widgets.RINX_TEXT_SCALE) right:(3+2*mod.widgets.RINX_TEXT_SCALE)} align:Align{x:0.5 y:0.5} show_bg:true draw_bg +: {color:#xff3b30 border_radius:(7+3*mod.widgets.RINX_TEXT_SCALE)}}
-mod.widgets.HagencyCountText = mod.widgets.RinxLabel{width:Fit padding:0 draw_text +: {color:#xffffff text_style:theme.font_bold{font_size:(8*mod.widgets.RINX_TEXT_SCALE)}}}
+mod.widgets.HagencyCountBadge = RoundedView{width:Fit{min:(14+6*mod.widgets.RINX_TEXT_SCALE)} height:(14+6*mod.widgets.RINX_TEXT_SCALE) padding:Inset{left:(3+2*mod.widgets.RINX_TEXT_SCALE) right:(3+2*mod.widgets.RINX_TEXT_SCALE)} align:Align{x:0.5 y:0.5} show_bg:true draw_bg +: {color:mod.widgets.RINX_DANGER_FG border_radius:(7+3*mod.widgets.RINX_TEXT_SCALE)}}
+mod.widgets.HagencyCountText = mod.widgets.RinxLabel{width:Fit padding:0 draw_text +: {color:mod.widgets.RINX_DANGER_BG text_style:theme.font_bold{font_size:(8*mod.widgets.RINX_TEXT_SCALE)}}}
 mod.widgets.HagencyTileBadge = View{width:Fill height:Fill align:Align{x:0.0 y:0.0} padding:Inset{top:(3+2*mod.widgets.RINX_TEXT_SCALE) left:(22+6*mod.widgets.RINX_TEXT_SCALE)}}
 mod.widgets.HagencyTileName = mod.widgets.RinxLabel{width:Fill padding:Inset{left:0 right:4} align:Align{x:0.0} max_lines:1 text_overflow:TextOverflow.Ellipsis draw_text +: {text_style:theme.font_regular{font_size:(9.75*mod.widgets.RINX_TEXT_SCALE)} color:mod.widgets.RINX_ACCENT}}
 mod.widgets.HagencyBarIcon = mod.widgets.HagencyBackLink{width:44 height:44 padding:0 spacing:0 align:Align{x:0.5 y:0.5} text:"" icon_walk:Walk{width:(18+4*mod.widgets.RINX_TEXT_SCALE) height:(18+4*mod.widgets.RINX_TEXT_SCALE)}}
@@ -19675,6 +19866,8 @@ shell := View{width:Fill height:Fill flow:Down spacing:6
                     if mode=="edit" {View{width:Fit height:Fit personal_edit_cancel := mod.widgets.HagencyBarText{text:A.t("Cancel","取消") enabled:!H.busy && H.local_discard=="" && H.local_confirm=="" on_click: || A.local_cancel_edit()}}}
                     if mode=="review" {View{width:Fit height:Fit personal_review_back := mod.widgets.HagencyBackLink{text:A.t("Edit","修改") enabled:!H.busy && H.local_discard=="" && H.local_confirm=="" on_click: || {H.personal_mode="edit" A.redraw()}}}}
                     if mode=="observe" {View{width:Fit height:Fit personal_observe_cancel := mod.widgets.HagencyBarText{text:A.t("Cancel","取消") enabled:!H.busy on_click: || {H.personal_mode="detail" H.personal_draft=nil A.redraw()}}}}
+                    if mode=="roles" {View{width:Fit height:Fit personal_roles_back := mod.widgets.HagencyBackLink{text:A.t("Back","\u8fd4\u56de") enabled:!H.local_roles_saving on_click: || {H.personal_mode="detail" H.local_role_draft=nil H.local_roles_error="" H.local_roles_notice="" A.redraw()}}}}
+                    if mode=="role_edit" {View{width:Fit height:Fit personal_role_edit_cancel := mod.widgets.HagencyBarText{text:A.t("Cancel","\u53d6\u6d88") enabled:!H.local_roles_saving on_click: || {H.personal_mode="roles" H.local_role_draft=nil H.local_roles_error="" A.redraw()}}}}
                     if mode=="model" {View{width:Fit height:Fit personal_model_back := mod.widgets.HagencyBarText{text:A.t("Cancel","取消") enabled:!H.busy && H.local_discard=="" && H.local_confirm=="" on_click: || A.local_cancel_model()}}}
                     if mode=="connect" {View{width:Fit height:Fit wizard_back := mod.widgets.HagencyBackLink{text:A.wizard_back_label() enabled:!H.busy && H.command==nil on_click: || A.wizard_leave()}}}
                     if mode=="sub" {View{width:Fit height:Fit sub_back := mod.widgets.HagencyBackLink{text:A.sub_back_label() enabled:A.nav_free() && A.sub_back_enabled() on_click: || {A.read_cancel() A.sub_back()}}}}
@@ -19693,6 +19886,8 @@ shell := View{width:Fill height:Fill flow:Down spacing:6
                     if mode=="resource_edit" {View{width:Fit height:Fit resource_config_review := mod.widgets.HagencyBarDone{text:A.t("Save","保存") enabled:!H.busy && H.command==nil on_click: || A.submit_resource_configuration()}}}
                     if mode=="resource_create" {View{width:Fit height:Fit resource_create_review := mod.widgets.HagencyBarDone{text:A.t("Create","创建") enabled:!H.busy && H.command==nil on_click: || A.submit_resource_creation()}}}
                     if mode=="observe" {View{width:Fit height:Fit personal_observe_submit := mod.widgets.HagencyBarDone{text:A.t("Sync","同步") enabled:!H.busy && H.command == nil on_click: || A.submit_personal_observation()}}}
+                    if mode=="roles" {View{width:Fit height:Fit personal_roles_refresh := mod.widgets.HagencyIconButton{enabled:!H.local_roles_saving draw_icon.svg:mod.rinx_icons.refresh on_click: || A.local_roles_load(H.personal_id)}}}
+                    if mode=="role_edit" {View{width:Fit height:Fit personal_role_edit_save := mod.widgets.HagencyBarDone{text:A.t("Save","\u4fdd\u5b58") enabled:!H.local_roles_saving && H.local_role_draft!=nil on_click: || A.local_role_save()}}}
                     if mode=="model" {View{width:Fit height:Fit personal_model_submit := mod.widgets.HagencyBarDone{text:A.t("Save","保存") enabled:!H.busy && H.local_discard=="" && H.local_confirm=="" && H.command==nil && A.personal_model_valid() && A.local_model_changed() on_click: || A.submit_personal_model()}}}
                 }
             }
@@ -19862,7 +20057,7 @@ alert_layer := View{width:Fill height:Fill flow:Down align:Align{y:1.0} new_batc
             let name=H.policy_detail.agent
             let full=H.policy_draft.executionPolicy.yolo
             mod.widgets.HagencyAlertTitle{text:if full && H.policy_detail.framework=="octos" && A.shared_mode(H.policy_detail)!=nil {A.t("Automatically Approve Commands?","自动批准命令？")} else if full {A.t("Fully Trust “"+name+"”?","要完全信任「"+name+"」吗？")} else {A.t("Use Standard Permissions?","改为标准权限？")}}
-            mod.widgets.HagencyAlertMessage{padding:Inset{left:16 right:16 top:6 bottom:0} text:if full && H.policy_detail.framework=="octos" && A.shared_mode(H.policy_detail)!=nil {A.t("It can run commands without asking. Commands remain confined to its work folder and cannot use the network.","它运行命令时不会先请求批准。命令仍限制在工作文件夹内，不能联网。")} else if full && (H.policy_detail.framework=="claude" || H.policy_detail.framework=="antigravity") {A.t("It uses its tools, shell commands included, without asking anyone first. It still cannot read or change files outside its own work folder.","它使用工具（包括运行命令）时不会先请求任何人批准；仍然不能读写自己工作文件夹以外的文件。")} else if full {A.t("It can read and change files outside its workspace and use the network, without asking anyone first.","它将能读写工作区以外的文件、访问网络，而且不会先请求任何人批准。")} else if H.policy_detail.framework=="octos" {A.t("Its next task works inside its workspace and asks before doing more.","它的下一个任务会在工作区内运行，超出范围前会先请求批准。")} else {A.t("Its next task works inside its workspace. The person who sent the message approves its tool use, requests beyond the workspace are refused, and you are not asked.","它的下一个任务会在工作区内运行：工具使用由发消息的人批准，超出工作区的请求直接拒绝，不会再问你。")}}
+            mod.widgets.HagencyAlertMessage{padding:Inset{left:16 right:16 top:6 bottom:0} text:if full && H.policy_detail.framework=="octos" && A.shared_mode(H.policy_detail)!=nil {A.t("It can run commands without asking. Commands remain confined to its work folder and cannot use the network.","它运行命令时不会先请求批准。命令仍限制在工作文件夹内，不能联网。")} else if full && (H.policy_detail.framework=="claude" || H.policy_detail.framework=="antigravity") {A.t("It uses its tools, shell commands included, without asking anyone first. It still cannot read or change files outside its own work folder.","它使用工具（包括运行命令）时不会先请求任何人批准；仍然不能读写自己工作文件夹以外的文件。")} else if full {A.t("It can read and change files outside its workspace and use the network, without asking anyone first.","它将能读写工作区以外的文件、访问网络，而且不会先请求任何人批准。")} else if H.policy_detail.framework=="codex" && A.shared_mode(H.policy_detail)!=nil {A.t("Its next task can read and write inside its workspace. When additional access is needed, the person who sent the message decides, out-of-scope requests are refused, and you are not asked.","它的下一个任务可在分配的工作区内读写文件；需要额外权限时由发消息的人决定，超出范围的请求直接拒绝，不会再问你。")} else if H.policy_detail.framework=="codex" {A.t("Its next task can read and write inside its workspace and requests approval when additional access is needed.","它的下一个任务可在工作区内读写文件，需要额外权限时会先请求批准。")} else if H.policy_detail.framework=="octos" {A.t("Its next task works inside its workspace and asks before doing more.","它的下一个任务会在工作区内运行，超出范围前会先请求批准。")} else {A.t("Its next task works inside its workspace. The person who sent the message approves its tool use, requests beyond the workspace are refused, and you are not asked.","它的下一个任务会在工作区内运行：工具使用由发消息的人批准，超出工作区的请求直接拒绝，不会再问你。")}}
             mod.widgets.HagencyAlertMessage{text:if full {A.t("Only do this for an Agent you trust. It applies to its next task.","请只对你信任的 Agent 开启。下一个任务开始时生效。")} else {A.t("It applies to its next task.","下一个任务开始时生效。")}}
             mod.widgets.HagencyDivider{}
             View{width:Fill height:44 flow:Right
@@ -19923,7 +20118,7 @@ alert_layer := View{width:Fill height:Fill flow:Down align:Align{y:1.0} new_batc
         if kind=="default_policy" {View{width:Fill height:Fit flow:Down
             let full=H.dpol.ask==true
             mod.widgets.HagencyAlertTitle{text:if full {A.t("Fully Trust New Agents?","新 Agent 默认完全信任？")} else {A.t("Use Standard Permissions?","新 Agent 改为标准权限？")}}
-            mod.widgets.HagencyAlertMessage{padding:Inset{left:16 right:16 top:6 bottom:0} text:if full && (A.dpol_framework()=="claude" || A.dpol_framework()=="antigravity") {A.t("Agents created from now on use their tools, shell commands included, without asking anyone first. They still cannot read or change files outside their own work folders.","以后新建的 Agent 使用工具（包括运行命令）时不会先请求任何人批准；仍然不能读写各自工作文件夹以外的文件。")} else if full {A.t("Agents created from now on can read and change files outside their workspace and use the network, without asking anyone first.","以后新建的 Agent 将能读写工作区以外的文件、访问网络，而且不会先请求任何人批准。")} else {A.t("Agents created from now on work inside their workspace. The person who sent the message approves their tool use, and you are not asked.","以后新建的 Agent 会在工作区内运行，工具使用由发消息的人批准，不会再问你。")}}
+            mod.widgets.HagencyAlertMessage{padding:Inset{left:16 right:16 top:6 bottom:0} text:if full && (A.dpol_framework()=="claude" || A.dpol_framework()=="antigravity") {A.t("Agents created from now on use their tools, shell commands included, without asking anyone first. They still cannot read or change files outside their own work folders.","以后新建的 Agent 使用工具（包括运行命令）时不会先请求任何人批准；仍然不能读写各自工作文件夹以外的文件。")} else if full {A.t("Agents created from now on can read and change files outside their workspace and use the network, without asking anyone first.","以后新建的 Agent 将能读写工作区以外的文件、访问网络，而且不会先请求任何人批准。")} else if A.dpol_framework()=="codex" {A.t("Agents created from now on can read and write inside their workspace. When additional access is needed, the person who sent the message decides, out-of-scope requests are refused, and you are not asked.","以后新建的 Agent 可在分配的工作区内读写文件；需要额外权限时由发消息的人决定，超出范围的请求直接拒绝，不会再问你。")} else {A.t("Agents created from now on work inside their workspace. The person who sent the message approves their tool use, and you are not asked.","以后新建的 Agent 会在工作区内运行，工具使用由发消息的人批准，不会再问你。")}}
             mod.widgets.HagencyAlertMessage{text:if full {A.t("Only do this if you trust everyone who can request this pool. Existing Agents keep their own permissions.","请只在你信任所有申请者时开启。现有 Agent 保持各自的权限。")} else {A.t("Existing Agents keep their own permissions.","现有 Agent 保持各自的权限。")}}
             mod.widgets.HagencyDivider{}
             View{width:Fill height:44 flow:Right

@@ -9,6 +9,12 @@ use sha2::{Digest, Sha256};
 use sigstore_trust_root::{SigstoreInstance, TrustedRoot};
 use sigstore_types::{Bundle, SignatureContent};
 use sigstore_verify::{crypto::FulcioCiClaims, VerificationPolicy};
+use std::sync::LazyLock;
+
+static PUBLIC_GOOD_ROOT: LazyLock<Result<TrustedRoot, String>> = LazyLock::new(|| {
+    TrustedRoot::from_embedded(SigstoreInstance::PublicGood)
+        .map_err(|_| "publisher trust snapshot is invalid".to_owned())
+});
 
 pub const PUBLISHER_SUBJECT: &str = "octosense-app-manifest.json";
 pub const MAX_PROOF_BYTES: usize = 48 * 1024;
@@ -52,8 +58,9 @@ fn verify_attestation(
     }
     let bundle: Bundle =
         serde_json::from_slice(&proof).map_err(|_| "invalid Sigstore publisher bundle")?;
-    let root = TrustedRoot::from_embedded(SigstoreInstance::PublicGood)
-        .map_err(|_| "publisher trust snapshot is invalid")?;
+    let root = PUBLIC_GOOD_ROOT
+        .as_ref()
+        .map_err(Clone::clone)?;
     let policy = VerificationPolicy::new(
         identity.workflow_uri(),
         super::github_catalog::GITHUB_ISSUER,

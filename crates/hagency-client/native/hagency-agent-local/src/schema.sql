@@ -33,3 +33,8 @@ CREATE TRIGGER retain_inbox_scope BEFORE UPDATE ON local_inbox
 
 CREATE TABLE inbox_limits (singleton INTEGER PRIMARY KEY CHECK(singleton=1),max_records INTEGER NOT NULL,max_bytes INTEGER NOT NULL) STRICT;
 INSERT INTO inbox_limits VALUES (1,10000,16777216);
+CREATE INDEX IF NOT EXISTS local_inbox_binding_state_id
+ ON local_inbox (binding, state, id) WHERE state != 'replied';
+CREATE INDEX IF NOT EXISTS local_inbox_pending_received_id
+ ON local_inbox (state, received_at, id)
+ WHERE state IN ('received', 'acknowledged', 'prepared', 'reply_ready', 'unknown');

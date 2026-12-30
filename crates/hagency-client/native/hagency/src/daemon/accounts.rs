@@ -67,3 +67,15 @@ pub(super) fn directories(base: &Path) -> std::io::Result<Vec<(String, PathBuf)>
     }
     Ok(homes)
 }
+
+/// A presentation hint only. Never open a different account's enrollment,
+/// inspect credentials or use this to select an execution endpoint.
+#[cfg(unix)]
+pub fn has_other_enrollment(base: &Path, origin: &str, owner: &str) -> bool {
+    let Ok(selected) = home(base, origin, owner) else { return false };
+    let other = |dir: &Path| {
+        dir != selected && std::fs::symlink_metadata(dir.join(super::ENROLLMENT))
+            .is_ok_and(|entry| entry.is_file())
+    };
+    other(base) || directories(base).is_ok_and(|dirs| dirs.iter().any(|(_, dir)| other(dir)))
+}

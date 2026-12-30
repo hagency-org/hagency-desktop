@@ -1,4 +1,6 @@
 use super::*;
+// Saturation tests deliberately exhaust process-wide transport permits.
+static TRANSPORT_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 // Test-only explicit scope; production fetch always uses the real session fence.
 async fn fetch(client: &Client, request: &MediaRequestParameters) -> matrix_sdk::Result<Vec<u8>> {
     fetch_with_timeout(client, request, Duration::from_secs(30)).await
@@ -179,6 +181,7 @@ fn request(id: &str) -> MediaRequestParameters {
 
 #[tokio::test]
 async fn bounded_transport_preserves_authentication_and_attachment_integrity() {
+    let _turn = TRANSPORT_TEST.lock().await;
     let mut source = std::io::Cursor::new(b"encrypted preview".to_vec());
     let mut encryptor = matrix_sdk_base::crypto::AttachmentEncryptor::new(&mut source);
     let mut ciphertext = Vec::new();
@@ -252,23 +255,21 @@ async fn bounded_transport_preserves_authentication_and_attachment_integrity() {
 }
 
 #[tokio::test]
-async fn preview_deadline_covers_queue_and_body_and_releases_permits() {
+async fn preview_deadline_excludes_queue_and_releases_permits() {
+    let _turn = TRANSPORT_TEST.lock().await;
     let server = Server::new(Vec::new());
     let client = server.client(MatrixVersion::V1_11).await;
     let gate = FETCHES.acquire_many(4).await.unwrap();
-    // More attempts than the request budget catches permits leaked on timeout.
-    for _ in 0..160 {
-        let error = fetch_with_timeout(&client, &request("queued"), Duration::from_millis(1))
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(error, Error::UnknownError(ref error) if error.is::<tokio::time::error::Elapsed>())
-        );
-    }
+    let queued = request("queued");
+    let queued_fetch = fetch_with_timeout(&client, &queued, Duration::from_millis(300));
+    tokio::pin!(queued_fetch);
+    assert!(tokio::time::timeout(Duration::from_millis(350), &mut queued_fetch).await.is_err());
     drop(gate);
+    assert_eq!(queued_fetch.await.unwrap(), b"preview");
     let error = fetch_with_timeout(&client, &request("slow-body"), Duration::from_millis(100))
         .await
         .unwrap_err();
+    assert!(retryable(&error));
     assert!(
         matches!(error, Error::UnknownError(ref error) if error.is::<tokio::time::error::Elapsed>())
     );
@@ -280,6 +281,7 @@ async fn preview_deadline_covers_queue_and_body_and_releases_permits() {
 
 #[tokio::test]
 async fn encrypted_thumbnail_and_full_file_share_one_network_download() {
+    let _turn = TRANSPORT_TEST.lock().await;
     let mut source = std::io::Cursor::new(b"encrypted single download payload".to_vec());
     let mut encryptor = matrix_sdk_base::crypto::AttachmentEncryptor::new(&mut source);
     let mut ciphertext = Vec::new();
@@ -331,6 +333,7 @@ async fn encrypted_thumbnail_and_full_file_share_one_network_download() {
 
 #[tokio::test]
 async fn cache_only_never_hits_network_and_survives_client_restart_via_sqlite() {
+    let _turn = TRANSPORT_TEST.lock().await;
     let mut source = std::io::Cursor::new(b"persisted encrypted image bytes".to_vec());
     let mut encryptor = matrix_sdk_base::crypto::AttachmentEncryptor::new(&mut source);
     let mut ciphertext = Vec::new();
@@ -410,4 +413,28 @@ async fn cache_only_never_hits_network_and_survives_client_restart_via_sqlite() 
         1,
         "cache_only after client restart must issue 0 new media HTTP requests"
     );
+}
+
+#[tokio::test]
+async fn cached_previews_bypass_saturation_and_busy_misses_retry() {
+    let _turn = TRANSPORT_TEST.lock().await;
+    let server = Server::new(Vec::new());
+    let dir = tempfile::tempdir().unwrap();
+    let client = server.client_with_sqlite_store(MatrixVersion::V1_11, dir.path()).await;
+    let cached = request("cached");
+    fetch(&client, &cached).await.unwrap();
+    let queue = REQUESTS.acquire_many(128).await.unwrap();
+    let network = FETCHES.acquire_many(4).await.unwrap();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(3), fetch(&client, &cached)).await.unwrap().unwrap(), b"preview");
+    let missing = request("busy");
+    let error = fetch(&client, &missing).await.unwrap_err();
+    assert!(retryable(&error));
+    assert!(matches!(crate::media_cache::error_to_media_cache_entry(error, &missing), crate::media_cache::MediaCacheEntry::NotCached));
+    assert!(!retryable(&limit()));
+    let retry = fetch_with_retry(&client, &missing, Arc::new(|| true));
+    tokio::pin!(retry);
+    assert!(tokio::time::timeout(Duration::from_millis(100), &mut retry).await.is_err());
+    drop(queue);
+    drop(network);
+    assert_eq!(retry.await.unwrap(), b"preview");
 }

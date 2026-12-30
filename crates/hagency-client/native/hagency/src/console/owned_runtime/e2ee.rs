@@ -24,6 +24,7 @@ use matrix_sdk::{
 };
 use sha2::{Digest, Sha256};
 mod history;
+mod awareness;
 mod recent;
 mod documents;
 mod files;
@@ -79,9 +80,33 @@ pub(in crate::console) struct AgentDevice {
     root: std::path::PathBuf,
     revoked: Arc<AtomicBool>,
     sync: tokio::task::AbortHandle,
+    /// Overlapping turns in the same room share a heartbeat.
+    typing: std::sync::Mutex<HashMap<OwnedRoomId, tokio::sync::mpsc::WeakSender<()>>>,
     /// Encrypted-room memory scans by room, valid while the newest event id holds.
     memory_scans: std::sync::Mutex<HashMap<String, hagency_runtime::room_memory_timeline::TimelineScan>>,
 }
+// The pinned SDK expires typing after 4s and coalesces the first 3s.
+// A stalled homeserver must never hold up a turn or its cancellation.
+async fn typing_heartbeat<F: std::future::Future>(
+    mut ended: tokio::sync::mpsc::Receiver<()>,
+    revoked: &AtomicBool,
+    send: impl Fn(bool) -> F,
+) {
+    let mut renew = tokio::time::interval(Duration::from_millis(3200));
+    renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            _ = ended.recv() => break,
+            _ = renew.tick() => {
+                if revoked.load(Ordering::Acquire) { break; }
+                let _ = tokio::time::timeout(Duration::from_secs(2), send(true)).await;
+            }
+        }
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), send(false)).await;
+}
+
 impl Drop for AgentDevice {
     fn drop(&mut self) {
         self.sync.abort();
@@ -288,6 +313,115 @@ fn store_passphrase(root: &Path) -> Result<String, RuntimeError> {
         Err(_) => Err(RuntimeError::Profile),
     }
 }
+/// Decodes a 64-character hexadecimal store secret into its raw 32-byte key.
+pub(super) fn decode_store_key(passphrase: &str) -> Option<[u8; 32]> {
+    let bytes = passphrase.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let hex_val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut key = [0u8; 32];
+    for (i, slot) in key.iter_mut().enumerate() {
+        let hi = hex_val(bytes[i * 2])?;
+        let lo = hex_val(bytes[i * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(key)
+}
+
+/// One-time atomic migration of an Agent device's existing PBKDF2-wrapped
+/// `kv.cipher` rows to HKDF-SHA256 keyed by the 32-byte raw store key.
+/// Returns `true` when the store directory is ready to open with `.key(...)`.
+fn migrate_agent_store_ciphers_to_hkdf(store_dir: &Path, passphrase: &str, key: &[u8; 32]) -> bool {
+    use matrix_sdk_store_encryption::{Error as CipherError, StoreCipher};
+    use rusqlite::{Connection, OpenFlags, OptionalExtension};
+
+    const DB_FILES: [&str; 4] = [
+        "matrix-sdk-crypto.sqlite3",
+        "matrix-sdk-state.sqlite3",
+        "matrix-sdk-event-cache.sqlite3",
+        "matrix-sdk-media.sqlite3",
+    ];
+
+    let mut pending = Vec::new();
+    let mut saw_hkdf = false;
+    for name in DB_FILES {
+        let db_file = store_dir.join(name);
+        let Ok(meta) = std::fs::symlink_metadata(&db_file) else { continue };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(conn) = Connection::open_with_flags(
+            &db_file,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        ) else {
+            return saw_hkdf;
+        };
+        let _ = conn.busy_timeout(Duration::from_secs(5));
+        let Ok(Some(encoded)) = conn
+            .query_row("SELECT value FROM kv WHERE key = 'cipher'", [], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })
+            .optional()
+        else {
+            continue;
+        };
+        match StoreCipher::import_with_key(key.as_slice(), &encoded) {
+            Ok(_) => {
+                saw_hkdf = true;
+            }
+            Err(CipherError::KdfMismatch) => {
+                let Ok(cipher) = StoreCipher::import(passphrase, &encoded) else {
+                    return saw_hkdf;
+                };
+                let Ok(rewrapped) = cipher.export_with_key(key.as_slice()) else {
+                    return saw_hkdf;
+                };
+                if StoreCipher::import_with_key(key.as_slice(), &rewrapped).is_err() {
+                    return saw_hkdf;
+                }
+                pending.push((db_file, rewrapped));
+            }
+            Err(_) => return saw_hkdf,
+        }
+    }
+    for (db_file, rewrapped) in pending {
+        let Ok(mut conn) = Connection::open_with_flags(
+            &db_file,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        ) else {
+            return saw_hkdf;
+        };
+        let _ = conn.busy_timeout(Duration::from_secs(5));
+        let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+            return saw_hkdf;
+        };
+        if tx
+            .execute(
+                "UPDATE kv SET value = ? WHERE key = 'cipher'",
+                [rewrapped.as_slice()],
+            )
+            .is_err()
+            || tx.commit().is_err()
+        {
+            return saw_hkdf;
+        }
+        saw_hkdf = true;
+    }
+    true
+}
+
 /// File in an Agent's device directory that keeps its last working grant.
 const SAVED_GRANT: &str = "device-grant-v1";
 
@@ -434,13 +568,24 @@ impl AgentDevice {
         // A new execution device generation is a new Matrix device and account.
         let store = root.join(&grant.device_id);
         private_directory(&store)?;
+        let store_config = {
+            #[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
+            let base = matrix_sdk::SqliteStoreConfig::with_low_memory_config(&store);
+            #[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
+            let base = matrix_sdk::SqliteStoreConfig::new(&store)
+                .cache_size(4 * 1024 * 1024)
+                .journal_size_limit(8 * 1024 * 1024);
+            if let Some(raw_key) = decode_store_key(&passphrase)
+                && migrate_agent_store_ciphers_to_hkdf(&store, &passphrase, &raw_key)
+            {
+                base.key(Some(&raw_key))
+            } else {
+                base.passphrase(Some(&passphrase))
+            }
+        };
         let client = Client::builder()
             .homeserver_url(&grant.homeserver)
-            .sqlite_store_with_config_and_cache_path(
-                matrix_sdk::SqliteStoreConfig::with_low_memory_config(&store)
-                    .passphrase(Some(&passphrase)),
-                None::<std::path::PathBuf>,
-            )
+            .sqlite_store_with_config_and_cache_path(store_config, None::<std::path::PathBuf>)
             .build()
             .await
             .map_err(|_| RuntimeError::Profile)?;
@@ -483,6 +628,7 @@ impl AgentDevice {
             root,
             revoked,
             sync,
+            typing: Default::default(),
             memory_scans: Default::default(),
         })
     }
@@ -774,6 +920,26 @@ impl AgentDevice {
         )
         .await
     }
+    /// Each live turn holds a sender. Closing the last one, including on
+    /// cancellation, stops the room's heartbeat without awaiting Matrix I/O.
+    pub(in crate::console) fn typing(&self, id: &str) -> Option<tokio::sync::mpsc::Sender<()>> {
+        let id = OwnedRoomId::try_from(id).ok()?;
+        let room = self.client.get_room(&id)?;
+        if self.is_revoked() { return None; }
+        let mut rooms = self.typing.lock().ok()?;
+        if let Some(lease) = rooms.get(&id).and_then(|w| w.upgrade()) {
+            return Some(lease);
+        }
+        rooms.retain(|_, w| w.strong_count() > 0);
+        let (lease, ended) = tokio::sync::mpsc::channel::<()>(1);
+        rooms.insert(id, lease.downgrade());
+        let revoked = self.revoked.clone();
+        tokio::spawn(async move {
+            typing_heartbeat(ended, &revoked, |typing| room.typing_notice(typing)).await;
+        });
+        Some(lease)
+    }
+
     /// Best effort, like the server's processing reaction for plaintext Rooms.
     pub(super) async fn mark_processing(&self, dispatch: &inbox::Dispatch) {
         let Ok(event) = OwnedEventId::try_from(dispatch.event_id.as_str()) else {
@@ -917,6 +1083,27 @@ fn sync_has_work(response: &matrix_sdk::sync::SyncResponse) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn typing_errors_are_harmless_and_only_the_last_turn_stops_typing() {
+        let (turn, ended) = tokio::sync::mpsc::channel(1);
+        let overlapping = turn.clone();
+        let (notices, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            super::typing_heartbeat(ended, &std::sync::atomic::AtomicBool::new(false), |typing| {
+                notices.send(typing).unwrap();
+                std::future::ready(Err::<(), _>("offline"))
+            }).await;
+        });
+        assert_eq!(observed.recv().await, Some(true));
+        drop(turn);
+        tokio::task::yield_now().await;
+        assert!(observed.try_recv().is_err());
+        drop(overlapping);
+        tokio::time::timeout(std::time::Duration::from_secs(2), task).await.unwrap().unwrap();
+        assert_eq!(observed.recv().await, Some(false));
+        assert_eq!(observed.recv().await, None);
+    }
+
     use super::*;
 
     #[tokio::test]

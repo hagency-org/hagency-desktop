@@ -51,7 +51,7 @@ assert tool.is_file(), f'No makepad-remote tool at {tool}'
 
 with tempfile.TemporaryDirectory(
     prefix='hagency-release-smoke-',
-    ignore_cleanup_errors=(sys.platform == 'win32'),
+    **({'ignore_cleanup_errors': True} if sys.platform == 'win32' else {}),
 ) as temporary:
     temporary = Path(temporary)
     if sys.platform == 'darwin':
@@ -78,6 +78,14 @@ with tempfile.TemporaryDirectory(
         with (app/'Contents/Info.plist').open('rb') as plist:
             assert plistlib.load(plist)['CFBundleExecutable'] == binary.name
         kernel = app/'Contents/MacOS/octos'
+        if (args.source_root/'tools/package-guardian.py').is_file():
+            guardian = app/'Contents/MacOS/hagency-guardian'
+            assert guardian.is_file() and os.access(guardian, os.X_OK), f'Missing packaged guardian at {guardian}'
+        if (args.source_root/'tools/package-daemon.py').is_file():
+            daemon = app/'Contents/MacOS/hagency-daemon'
+            assert daemon.is_file() and os.access(daemon, os.X_OK), f'Missing packaged daemon at {daemon}'
+        pdf_viewer = app/'Contents/Resources/resources/pdf-preview/view.html'
+        assert pdf_viewer.is_file(), f'Missing packaged PDF preview assets at {pdf_viewer}'
         subprocess.run(['codesign','--verify','--deep','--strict',str(app)], check=True)
     elif sys.platform == 'win32':
         install = temporary/'installed'
@@ -150,7 +158,10 @@ with tempfile.TemporaryDirectory(
                 sign_in = any('Sign in to Hagency' in text or '登录 Hagency' in text for text in texts)
                 # The logo is an image file in the package. Text is no proof that the
                 # package's files are found: system fonts stand in for the bundled ones.
-                logo = any(node.get('path', '').endswith('login_screen.logo_image') for node in drawn)
+                logo = any(
+                    node.get('path', '').endswith(('login_screen.logo_image', 'login_screen.login_form.logo_image'))
+                    for node in drawn
+                )
                 pixels = image_readiness(image['png'])
                 seen = dict(signInText=sign_in, bundledLogo=logo, nonBlank=pixels['nonBlank'])
                 ready_frames = ready_frames + 1 if all(seen.values()) else 0

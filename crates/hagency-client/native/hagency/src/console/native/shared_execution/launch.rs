@@ -548,7 +548,7 @@ impl AntigravityLaunch {
         hagency_store::private::directory(&gemini_dir).map_err(store)?;
         antigravity::write_isolated_settings(&gemini_dir, self.policy)
             .map_err(|_| failure(409, "shared_execution_launch_unavailable"))?;
-        let guardian = hagency_platform::helper_executable()
+        let guardian = hagency_platform::guardian_executable()
             .map_err(|_| failure(409, "shared_execution_launch_unavailable"))?;
         let args = SharedAntigravityPolicy::acp_arguments(Some(&gemini_dir));
         let mut env: BTreeMap<std::ffi::OsString, std::ffi::OsString> = BTreeMap::new();
@@ -697,7 +697,7 @@ impl OctosLaunch {
         let expires = until.min(Instant::now() + Duration::from_secs(30));
         let witness = ProfileBinding::observe_model(&self.selection.paths.codex_home, &self.profile_id, &self.model, expires)
             .map_err(|_| failure(409, "provider_account_changed"))?;
-        let guardian = hagency_platform::helper_executable()
+        let guardian = hagency_platform::guardian_executable()
             .map_err(|_| failure(409, "shared_execution_launch_unavailable"))?;
         #[cfg(test)]
         let guardian = self.fixture_guardian.clone().unwrap_or(guardian);
@@ -923,7 +923,7 @@ impl ClaudeLaunch {
             environment,
             require_crash_containment: false,
         };
-        let guardian = hagency_platform::helper_executable()
+        let guardian = hagency_platform::guardian_executable()
             .map_err(|_| failure(409, "shared_execution_launch_unavailable"))?;
         #[cfg(test)]
         let guardian = if self.selection.fixture_mode.is_some() {

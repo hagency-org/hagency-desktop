@@ -72,7 +72,7 @@ script_mod! {
                     }
                     unread := UnreadBadge {}
                 }
-                SolidView {width: Fill height: 0.5 margin: Inset{left: 48} draw_bg.color: mod.widgets.RINX_BORDER}
+                SolidView {width: Fill height: 0.5 margin: Inset{left: 48} draw_bg +: {color: instance(mod.widgets.RINX_BORDER)}}
             }
             Browse := View {
                 width: Fill height: 42 flow: Down
@@ -91,7 +91,7 @@ script_mod! {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Node {
     name: RoomNameId,
     space: bool,
@@ -211,6 +211,7 @@ impl JoinedSpaces {
                     },
                 );
             }
+            aggregate_unreads(&mut nodes);
             Cx::post_action(LoadedSpaces {
                 owner,
                 request,
@@ -221,12 +222,7 @@ impl JoinedSpaces {
     }
 
     fn rebuild(&mut self, cx: &mut Cx) {
-        let hidden = self
-            .nodes
-            .keys()
-            .filter(|id| super::chat_actions::is_hidden(id))
-            .cloned()
-            .collect();
+        let hidden = super::chat_actions::hidden_rooms();
         self.rows = tree_rows(&self.nodes, &self.expanded, &self.query, &hidden);
         self.redraw(cx);
     }
@@ -291,12 +287,17 @@ impl Widget for JoinedSpaces {
                     if loaded.request == self.request
                         && Some(&loaded.owner) == current_user_id().as_ref()
                     {
-                        self.nodes = loaded.nodes.clone();
                         self.pending = false;
-                        self.loaded = true;
-                        self.incomplete = loaded.incomplete;
-                        self.expanded.retain(|id| self.nodes.contains_key(id));
-                        self.rebuild(cx);
+                        let unchanged = self.loaded
+                            && self.incomplete == loaded.incomplete
+                            && self.nodes == loaded.nodes;
+                        if !unchanged {
+                            self.nodes = loaded.nodes.clone();
+                            self.loaded = true;
+                            self.incomplete = loaded.incomplete;
+                            self.expanded.retain(|id| self.nodes.contains_key(id));
+                            self.rebuild(cx);
+                        }
                     }
                 } else if let Some(MainFilterAction::Changed(query)) = action.downcast_ref() {
                     self.query = query.trim().to_lowercase();
@@ -311,6 +312,13 @@ impl Widget for JoinedSpaces {
                     self.rebuild(cx);
                 }
             }
+        }
+        if matches!(event, Event::Background) {
+            cx.stop_timer(self.timer);
+            self.timer = Timer::empty();
+        } else if matches!(event, Event::Foreground) && self.active && self.timer.is_empty() {
+            self.timer = cx.start_interval(3.0);
+            self.refresh(cx);
         }
         if self.timer.is_event(event).is_some() {
             self.refresh(cx);
@@ -358,17 +366,17 @@ fn for_next_visible(
         let node = &nodes[&row.id];
         let item = list.item(cx, index, if row.browse { id!(Browse) } else { id!(Row) });
         let indent = (row.depth.min(6) * 18) as f64;
-        let mut spacer = item.view(cx, ids!(indent));
-        script_apply_eval!(cx, spacer, {width: #(indent)});
+        if let Some(mut spacer) = item.view(cx, ids!(indent)).borrow_mut() {
+            spacer.walk.width = Size::Fixed(indent);
+        }
         if !row.browse {
             item.label(cx, ids!(name))
                 .set_text(cx, &node.name.display());
             item.view(cx, ids!(closed)).set_visible(cx, node.space && !row.expanded);
             item.view(cx, ids!(opened)).set_visible(cx, node.space && row.expanded);
             item.view(cx, ids!(folder)).set_visible(cx, node.space);
-            let (unread, marked) = unread_total(nodes, &row.id);
             item.unread_badge(cx, ids!(unread))
-                .update_counts(marked, 0, unread);
+                .update_counts(node.marked, 0, node.unread);
         }
         item.draw_all(cx, &mut Scope::empty());
     }
@@ -425,6 +433,18 @@ fn reachable(nodes: &HashMap<OwnedRoomId, Node>, start: &OwnedRoomId) -> HashSet
         }
     }
     visited
+}
+
+// Compute on the snapshot producer. Only joined non-space rooms contribute,
+// so a nested Space can safely hold its own aggregate even in cyclic graphs.
+fn aggregate_unreads(nodes: &mut HashMap<OwnedRoomId, Node>) {
+    let spaces: Vec<_> = nodes.iter().filter(|(_, node)| node.space).map(|(id, _)| id.clone()).collect();
+    for id in spaces {
+        let counts = unread_total(nodes, &id);
+        if let Some(node) = nodes.get_mut(&id) {
+            (node.unread, node.marked) = counts;
+        }
+    }
 }
 
 fn unread_total(nodes: &HashMap<OwnedRoomId, Node>, start: &OwnedRoomId) -> (u64, bool) {
@@ -581,6 +601,22 @@ mod tests {
         .map(|n| (n.name.room_id().clone(), n))
         .collect()
     }
+    #[test]
+    fn aggregates_follow_changes_to_counts_marks_and_membership() {
+        let mut nodes = graph();
+        aggregate_unreads(&mut nodes);
+        assert_eq!(nodes[&id("Work")].unread, 5);
+        let general = nodes.get_mut(&id("General")).unwrap();
+        general.unread = 7;
+        general.marked = true;
+        nodes.get_mut(&id("Friends")).unwrap().children.clear();
+        aggregate_unreads(&mut nodes);
+        for (key, expected) in [("Work", (9, true)), ("Friends", (0, false)), ("General", (7, true))] {
+            let node = &nodes[&id(key)];
+            assert_eq!((node.unread, node.marked), expected);
+        }
+    }
+
     #[test]
     fn cycles_and_multiple_parents_keep_spaces_reachable_and_unreads_unique() {
         let nodes = graph();

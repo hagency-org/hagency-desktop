@@ -62,12 +62,14 @@ fn with_key(command: Command, key: &str) -> Option<Command> {
 /// One-click defaults: first model, medium Thinking, daily token budget and
 /// high-risk tools on Ask owner. The Create agent dialog starts from these.
 pub(super) fn default_spec(name: String, runtime: Runtime) -> SimpleAgentSpec {
-    SimpleAgentSpec { name, runtime, model: None, workspace_root: None, reservation: 0, daily_budget: simple_agent::PERSONAL_DAILY_TOKEN_BUDGET, high_risk: simple_agent::HIGH_RISK_ASK_OWNER, reasoning_effort: None }
+    SimpleAgentSpec { name, runtime, model: None, credential_ref: None, workspace_root: None, reservation: 0, daily_budget: simple_agent::PERSONAL_DAILY_TOKEN_BUDGET, high_risk: simple_agent::HIGH_RISK_ASK_OWNER, reasoning_effort: None }
 }
 
 /// Runs the shared setup and answers in the shape of a `CreateAgent` reply so
 /// the completion path (refresh, private chat) applies; the spec carries the dialog's model and Thinking.
 pub(super) async fn create_spec(service: Service, spec: SimpleAgentSpec, progress: std::sync::Arc<simple_agent::SetupProgress>) -> Result<Value, String> {
+    // Do not create a Space or Agent before checking this pinned account.
+    service.require_local_agent_host()?;
     let report = simple_agent::create_simple_agent_tracked(&ServiceExecutor(service), &spec, progress)
         .await
         .map_err(|error| error.code)?;

@@ -128,3 +128,138 @@ fn choosing_the_same_chat_or_another_chat_leaves_moments() {
         assert!(!dock.item(next.tab_id()).is_empty());
     }
 }
+
+#[test]
+fn collapsing_sidebar_hides_rooms_splitter_preserves_width_and_never_pollutes_saved_dock() {
+    let (mut cx, mut desktop) = desktop();
+    let first = room("first");
+    let second = room("second");
+    desktop.focus_or_create_tab(&mut cx, first.clone());
+
+    let dock = desktop.view.dock(&cx, ids!(dock));
+    dock.set_splitter_align(&mut cx, id!(root), SplitterAlign::FromA(365.0), true);
+
+    desktop.set_sidebar_collapsed(&mut cx, true);
+    let collapsed_state = dock.clone_state().unwrap();
+    assert!(!collapsed_state.contains_key(&id!(rooms_sidebar_tabs)));
+    assert!(!collapsed_state.contains_key(&id!(rooms_sidebar_tab)));
+    assert!(matches!(collapsed_state.get(&id!(root)), Some(DockItem::Tabs { .. })));
+
+    // Opening another chat while collapsed must keep it in the main pane and save cleanly.
+    desktop.focus_or_create_tab(&mut cx, second.clone());
+    let saved_while_collapsed = desktop.save_dock_state(&mut cx);
+    assert!(matches!(
+        saved_while_collapsed.dock_items.get(&id!(root)),
+        Some(DockItem::Splitter {
+            align: SplitterAlign::FromA(w),
+            a,
+            b,
+            ..
+        }) if (*w - 365.0).abs() < 0.01 && *a == id!(rooms_sidebar_tabs) && *b == id!(main_tabs)
+    ));
+    assert!(saved_while_collapsed.open_rooms.contains_key(&second.tab_id()));
+    assert!(saved_while_collapsed.dock_items.contains_key(&second.tab_id()));
+
+    // Navigating back to Home while collapsed must not snap the sidebar open.
+    desktop.reveal_rooms(&mut cx);
+    assert!(desktop.sidebar_collapsed);
+    assert!(!dock.clone_state().unwrap().contains_key(&id!(rooms_sidebar_tabs)));
+
+    // Reloading saved dock state while collapsed must keep the sidebar collapsed.
+    let mut app_state = AppState::default();
+    app_state.saved_dock_state_home = saved_while_collapsed;
+    desktop.load_dock_state_from(&mut cx, &mut app_state);
+    assert!(desktop.sidebar_collapsed);
+    assert!(!dock.clone_state().unwrap().contains_key(&id!(rooms_sidebar_tabs)));
+
+    // Expanding restores the exact custom width and the rooms sidebar pane.
+    desktop.set_sidebar_collapsed(&mut cx, false);
+    let expanded_state = dock.clone_state().unwrap();
+    assert!(matches!(
+        expanded_state.get(&id!(root)),
+        Some(DockItem::Splitter {
+            align: SplitterAlign::FromA(w),
+            a,
+            b,
+            ..
+        }) if (*w - 365.0).abs() < 0.01 && *a == id!(rooms_sidebar_tabs) && *b == id!(main_tabs)
+    ));
+    assert!(expanded_state.contains_key(&id!(rooms_sidebar_tab)));
+    assert_eq!(desktop.most_recently_selected_room.as_ref(), Some(&second));
+}
+
+#[test]
+fn discord_caption_tabs_preserve_order_inplace_replace_and_recently_closed() {
+    let (mut cx, mut desktop) = desktop();
+    desktop.tabbed_chats = false;
+
+    let a = room("dioxus");
+    let b = room("general");
+    let c = room("robrix");
+    let d = room("packaging");
+
+    // 1. Clicking A from sidebar creates first tab [A], active = A.
+    desktop.focus_or_create_tab(&mut cx, a.clone());
+    assert_eq!(desktop.tab_strip_order, vec![a.clone()]);
+    assert_eq!(desktop.most_recently_selected_room.as_ref(), Some(&a));
+
+    // 2. Opening B and C via '+' popover always appends new tabs [A, B, C].
+    desktop.open_room_in_new_tab(&mut cx, b.clone());
+    desktop.open_room_in_new_tab(&mut cx, c.clone());
+    assert_eq!(desktop.tab_strip_order, vec![a.clone(), b.clone(), c.clone()]);
+    assert_eq!(desktop.most_recently_selected_room.as_ref(), Some(&c));
+
+    // Opening an already-open room via '+' switches to it without duplicating or reordering.
+    desktop.open_room_in_new_tab(&mut cx, a.clone());
+    assert_eq!(desktop.tab_strip_order, vec![a.clone(), b.clone(), c.clone()]);
+    assert_eq!(desktop.most_recently_selected_room.as_ref(), Some(&a));
+
+    // 3. In default Discord mode (!tabbed_chats), clicking unopened D from sidebar
+    //    replaces ONLY active tab A in-place (slot 0), preserving B and C untouched!
+    desktop.focus_or_create_tab(&mut cx, d.clone());
+    assert_eq!(desktop.tab_strip_order, vec![d.clone(), b.clone(), c.clone()]);
+    assert_eq!(desktop.most_recently_selected_room.as_ref(), Some(&d));
+    assert!(desktop.open_rooms.contains_key(&d.tab_id()));
+    assert!(desktop.open_rooms.contains_key(&b.tab_id()));
+    assert!(desktop.open_rooms.contains_key(&c.tab_id()));
+    assert!(!desktop.open_rooms.contains_key(&a.tab_id()));
+
+    // Clicking already-open B from sidebar switches to B without replacing or reordering.
+    desktop.focus_or_create_tab(&mut cx, b.clone());
+    assert_eq!(desktop.tab_strip_order, vec![d.clone(), b.clone(), c.clone()]);
+    assert_eq!(desktop.most_recently_selected_room.as_ref(), Some(&b));
+
+    // 4. Closing background tab C keeps active tab B and records C in recently_closed_rooms.
+    desktop.close_tab(&mut cx, c.tab_id());
+    assert_eq!(desktop.tab_strip_order, vec![d.clone(), b.clone()]);
+    assert_eq!(desktop.most_recently_selected_room.as_ref(), Some(&b));
+    assert_eq!(desktop.recently_closed_rooms, vec![c.clone()]);
+
+    // 5. Closing active tab B activates MRU remaining tab D and prepends B to recently_closed_rooms.
+    desktop.close_tab(&mut cx, b.tab_id());
+    assert_eq!(desktop.tab_strip_order, vec![d.clone()]);
+    assert_eq!(desktop.most_recently_selected_room.as_ref(), Some(&d));
+    assert_eq!(desktop.recently_closed_rooms, vec![b.clone(), c.clone()]);
+
+    // 6. Closing last tab D returns to Welcome (None) and prepends D to recently_closed_rooms.
+    desktop.close_tab(&mut cx, d.tab_id());
+    assert!(desktop.tab_strip_order.is_empty());
+    assert!(desktop.most_recently_selected_room.is_none());
+    assert_eq!(desktop.recently_closed_rooms, vec![d.clone(), b.clone(), c.clone()]);
+
+    // 7. Reopening B via '+' removes B from recently_closed_rooms.
+    desktop.open_room_in_new_tab(&mut cx, b.clone());
+    assert_eq!(desktop.tab_strip_order, vec![b.clone()]);
+    assert_eq!(desktop.recently_closed_rooms, vec![d.clone(), c.clone()]);
+
+    // 8. When tabbed_chats == true, sidebar click appends a new tab, while internal
+    //    dock tab bar remains hidden (top caption bar owns tabs).
+    desktop.set_tabbed_chats(&mut cx, true);
+    desktop.focus_or_create_tab(&mut cx, a.clone());
+    assert_eq!(desktop.tab_strip_order, vec![b.clone(), a.clone()]);
+    let dock_items = desktop.view.dock(&cx, ids!(dock)).clone_state().unwrap();
+    assert!(matches!(
+        dock_items.get(&id!(main_tabs)),
+        Some(DockItem::Tabs { hide_tab_bar: true, .. })
+    ));
+}

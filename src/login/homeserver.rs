@@ -1,15 +1,84 @@
 //! Resolve sign-in destinations before sending any credentials.
 use anyhow::{bail, Result};
-use std::future::IntoFuture;
+use std::{
+    collections::VecDeque,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
 use matrix_sdk::{
     config::RequestConfig,
     ruma::{
-        api::client::uiaa::UserIdentifier,
+        api::{
+            MatrixVersion,
+            client::{
+                discovery::get_authorization_server_metadata::v1::{
+                    AuthorizationServerMetadata, Prompt,
+                },
+                uiaa::UserIdentifier,
+            },
+        },
         UserId,
     },
     Client,
 };
 use url::Url;
+
+const SERVER_VERSIONS_CACHE_MAX_ENTRIES: usize = 16;
+const SERVER_VERSIONS_CACHE_TTL: Duration = Duration::from_secs(60);
+
+static SERVER_VERSIONS_CACHE: LazyLock<Mutex<VecDeque<(String, Vec<MatrixVersion>, Instant)>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::new()));
+
+fn normalize_versions_cache_key(homeserver: &str) -> String {
+    homeserver.trim().trim_end_matches('/').to_owned()
+}
+
+fn cache_server_versions(homeserver: &str, versions: Vec<MatrixVersion>) {
+    // `ClientBuilder::server_versions` sets empty unstable feature flags.
+    // Only cache when Matrix 1.15 is advertised so stable auth_metadata works
+    // without needing unstable feature detection.
+    if !versions.contains(&MatrixVersion::V1_15) {
+        return;
+    }
+    let key = normalize_versions_cache_key(homeserver);
+    let now = Instant::now();
+    let mut cache = SERVER_VERSIONS_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.retain(|(entry_key, _, cached_at)| {
+        entry_key != &key && now.saturating_duration_since(*cached_at) < SERVER_VERSIONS_CACHE_TTL
+    });
+    while cache.len() >= SERVER_VERSIONS_CACHE_MAX_ENTRIES {
+        cache.pop_front();
+    }
+    cache.push_back((key, versions, now));
+}
+
+fn cached_server_versions(homeserver: &str) -> Option<Vec<MatrixVersion>> {
+    let key = normalize_versions_cache_key(homeserver);
+    let now = Instant::now();
+    let mut cache = SERVER_VERSIONS_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.retain(|(_, _, cached_at)| {
+        now.saturating_duration_since(*cached_at) < SERVER_VERSIONS_CACHE_TTL
+    });
+    cache
+        .iter()
+        .rev()
+        .find(|(entry_key, _, _)| entry_key == &key)
+        .map(|(_, versions, _)| versions.clone())
+}
+
+pub(crate) fn apply_cached_server_versions(
+    builder: matrix_sdk::ClientBuilder,
+    homeserver: &str,
+) -> matrix_sdk::ClientBuilder {
+    match cached_server_versions(homeserver) {
+        Some(versions) => builder.server_versions(versions),
+        None => builder,
+    }
+}
 
 /// An explicit server wins; otherwise discover from a full Matrix ID. A local
 /// username requires an explicit Hagency server. Email domains are never treated as homeservers.
@@ -98,26 +167,51 @@ pub(crate) async fn require_hagency(client: &Client) -> Result<()> {
 }
 
 pub async fn login_methods(client: &Client) -> Result<LoginMethods> {
-    require_hagency(client).await?;
-    oauth_login_methods(client).await
+    let (methods, _) = login_methods_with_metadata(client).await?;
+    Ok(methods)
+}
+
+pub(crate) async fn login_methods_with_metadata(
+    client: &Client,
+) -> Result<(LoginMethods, AuthorizationServerMetadata)> {
+    let (hagency, oauth) = tokio::join!(
+        require_hagency(client),
+        oauth_login_methods_with_metadata(client),
+    );
+    hagency?;
+    oauth
 }
 
 async fn oauth_login_methods(client: &Client) -> Result<LoginMethods> {
+    let (methods, _) = oauth_login_methods_with_metadata(client).await?;
+    Ok(methods)
+}
+
+async fn oauth_login_methods_with_metadata(
+    client: &Client,
+) -> Result<(LoginMethods, AuthorizationServerMetadata)> {
     let metadata = tokio::time::timeout(
-        std::time::Duration::from_secs(10), client.oauth().server_metadata(),
-    ).await.map_err(|e| anyhow::Error::new(e).context("Pasion sign-in is temporarily unavailable. Please retry."))??;
+        Duration::from_secs(10),
+        client.oauth().server_metadata(),
+    )
+    .await
+    .map_err(|e| {
+        anyhow::Error::new(e).context("Pasion sign-in is temporarily unavailable. Please retry.")
+    })??;
     validate_oauth_metadata(&metadata)?;
     if metadata.issuer != client.homeserver().join("auth/")? {
         bail!("This server advertised an unexpected Pasion issuer");
     }
-    Ok(LoginMethods {
-        homeserver: client.homeserver().to_string(), password: false, sso: false,
-        oauth: true, oauth_aware_preferred: true,
-        browser_registration: metadata.prompt_values_supported.contains(
-            &matrix_sdk::ruma::api::client::discovery::get_authorization_server_metadata::v1::Prompt::Create,
-        ),
+    let methods = LoginMethods {
+        homeserver: client.homeserver().to_string(),
+        password: false,
+        sso: false,
+        oauth: true,
+        oauth_aware_preferred: true,
+        browser_registration: metadata.prompt_values_supported.contains(&Prompt::Create),
         providers: Vec::new(),
-    })
+    };
+    Ok((methods, metadata))
 }
 
 pub(crate) fn discovery_unavailable(error: &anyhow::Error) -> bool {
@@ -133,12 +227,12 @@ pub(crate) fn discovery_unavailable(error: &anyhow::Error) -> bool {
 /// attempt to install/refresh SDK credentials belongs in this loop.
 async fn retry_saved_discovery<T, F: Future<Output = Result<T>>>(
     stage: &str,
+    deadline: tokio::time::Instant,
     mut probe: impl FnMut() -> F,
 ) -> Result<T> {
     use tokio::time::{Duration, Instant, sleep, timeout_at};
-    let deadline = Instant::now() + Duration::from_secs(35);
-    let mut result = probe().await;
-    for (i, delay_ms) in [500, 1000, 2000, 4000, 8000].into_iter().enumerate() {
+    let mut result = timeout_at(deadline, probe()).await?;
+    for (i, delay_ms) in [250, 500, 1000, 2000].into_iter().enumerate() {
         let Err(error) = &result else { break };
         if !discovery_unavailable(error) {
             break;
@@ -158,8 +252,13 @@ async fn retry_saved_discovery<T, F: Future<Output = Result<T>>>(
 }
 
 pub(crate) async fn check_saved_account_server(client: &Client) -> Result<()> {
-    retry_saved_discovery("hagency_discovery", || require_hagency(client)).await?;
-    retry_saved_discovery("oauth_metadata", || oauth_login_methods(client)).await?;
+    // Both requests are public. Share a wall-clock budget, retry only the
+    // failing probe and cancel its sibling immediately on permanent rejection.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    tokio::try_join!(
+        retry_saved_discovery("hagency_discovery", deadline, || require_hagency(client)),
+        retry_saved_discovery("oauth_metadata", deadline, || oauth_login_methods(client)),
+    )?;
     Ok(())
 }
 
@@ -179,9 +278,7 @@ pub(crate) fn validate_oauth_origin(origin: &Url) -> Result<()> {
     Ok(())
 }
 
-fn validate_oauth_metadata(
-    metadata: &matrix_sdk::ruma::api::client::discovery::get_authorization_server_metadata::v1::AuthorizationServerMetadata,
-) -> Result<()> {
+fn validate_oauth_metadata(metadata: &AuthorizationServerMetadata) -> Result<()> {
     validate_oauth_origin(&metadata.issuer)?;
     // SDK permits HTTP for developer discovery, but that must not permit an
     // unencrypted token/registration request to an unrelated remote host.
@@ -221,9 +318,446 @@ pub(crate) fn open_login_url(url: &str) -> Result<()> {
         file.sync_all()?;
         return Ok(());
     }
-    robius_open::Uri::new(url).open().map_err(|_| anyhow::anyhow!("Unable to open your browser"))
+    #[cfg(target_env = "ohos")]
+    {
+        return super::ohos_bridge::request_open_oauth_url(url)
+            .map_err(|reason| anyhow::anyhow!("Unable to open your browser: {reason}"));
+    }
+    #[cfg(not(target_env = "ohos"))]
+    {
+        robius_open::Uri::new(url).open().map_err(|_| anyhow::anyhow!("Unable to open your browser"))
+    }
 }
 
+pub(crate) const MOBILE_OAUTH_CALLBACK_SCHEME: &str = "org.hagency.hagency";
+pub(crate) const MOBILE_OAUTH_REDIRECT_URI: &str = "org.hagency.hagency:/oauth/callback";
+pub(crate) const MOBILE_OAUTH_REDIRECT_URI_DOUBLE_SLASH: &str =
+    "org.hagency.hagency://oauth/callback";
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
+const MAX_MOBILE_OAUTH_CALLBACK_BYTES: usize = 8192;
+
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
+#[derive(Debug)]
+pub(crate) struct MobileOAuthError {
+    cancelled: bool,
+    message: String,
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
+impl MobileOAuthError {
+    pub(crate) fn cancelled() -> Self {
+        Self {
+            cancelled: true,
+            message: "Sign-in was cancelled.".to_owned(),
+        }
+    }
+
+    pub(crate) fn failed(message: impl Into<String>) -> Self {
+        Self {
+            cancelled: false,
+            message: message.into(),
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
+impl std::fmt::Display for MobileOAuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
+impl std::error::Error for MobileOAuthError {}
+
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
+#[derive(Clone, Debug)]
+pub(crate) struct MobileOAuthLaunch {
+    pub(crate) url: String,
+    pub(crate) session_id: u64,
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
+struct PendingMobileOAuth {
+    id: u64,
+    sender: tokio::sync::oneshot::Sender<std::result::Result<String, MobileOAuthError>>,
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
+static NEXT_MOBILE_OAUTH_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
+static PENDING_MOBILE_OAUTH: LazyLock<Mutex<Option<PendingMobileOAuth>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+#[cfg(test)]
+pub(crate) static MOBILE_OAUTH_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
+struct MobileOAuthWaitGuard {
+    id: u64,
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
+impl Drop for MobileOAuthWaitGuard {
+    fn drop(&mut self) {
+        let cleared = {
+            let mut slot = PENDING_MOBILE_OAUTH
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.as_ref().is_some_and(|pending| pending.id == self.id) {
+                *slot = None;
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            super::ohos_bridge::clear_pending_oauth_bridge_state();
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
+fn register_mobile_oauth_waiter() -> (
+    tokio::sync::oneshot::Receiver<std::result::Result<String, MobileOAuthError>>,
+    MobileOAuthWaitGuard,
+) {
+    let id = NEXT_MOBILE_OAUTH_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let previous = {
+        let mut slot = PENDING_MOBILE_OAUTH
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        slot.replace(PendingMobileOAuth { id, sender: tx })
+    };
+    if let Some(previous) = previous {
+        let _ = previous.sender.send(Err(MobileOAuthError::cancelled()));
+    }
+    (rx, MobileOAuthWaitGuard { id })
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
+fn deliver_mobile_oauth_callback(
+    outcome: std::result::Result<String, MobileOAuthError>,
+) -> bool {
+    let pending = {
+        let mut slot = PENDING_MOBILE_OAUTH
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        slot.take()
+    };
+    if let Some(pending) = pending {
+        let _ = pending.sender.send(outcome);
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(any(test, target_os = "ios"))]
+pub(crate) fn complete_mobile_oauth_session(
+    session_id: u64,
+    outcome: std::result::Result<String, MobileOAuthError>,
+) -> bool {
+    let pending = {
+        let mut slot = PENDING_MOBILE_OAUTH
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.as_ref().is_some_and(|current| current.id == session_id) {
+            slot.take()
+        } else {
+            None
+        }
+    };
+    if let Some(pending) = pending {
+        let _ = pending.sender.send(outcome);
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(any(test, target_os = "ios"))]
+pub(crate) fn is_mobile_oauth_session_pending(session_id: u64) -> bool {
+    let slot = PENDING_MOBILE_OAUTH
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    slot.as_ref().is_some_and(|current| current.id == session_id)
+}
+
+#[cfg(test)]
+pub(crate) fn has_pending_mobile_oauth() -> bool {
+    PENDING_MOBILE_OAUTH
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_some()
+}
+
+fn matches_mobile_oauth_callback_prefix(raw: &str, expected: &str) -> bool {
+    let Some(prefix) = raw.get(..expected.len()) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case(expected) {
+        return false;
+    }
+    matches!(
+        raw.as_bytes().get(expected.len()),
+        None | Some(b'?' | b'#' | b'/')
+    )
+}
+
+pub(crate) fn is_mobile_oauth_callback_prefix(raw: &str) -> bool {
+    debug_assert!(MOBILE_OAUTH_REDIRECT_URI.starts_with(MOBILE_OAUTH_CALLBACK_SCHEME));
+    debug_assert!(MOBILE_OAUTH_REDIRECT_URI_DOUBLE_SLASH.starts_with(MOBILE_OAUTH_CALLBACK_SCHEME));
+    matches_mobile_oauth_callback_prefix(raw, MOBILE_OAUTH_REDIRECT_URI)
+        || matches_mobile_oauth_callback_prefix(raw, MOBILE_OAUTH_REDIRECT_URI_DOUBLE_SLASH)
+}
+
+/// Intercept a mobile OAuth redirect URL delivered via `Event::AppOpen` or `ohos_bridge`.
+/// Returns `true` when `raw` targets the mobile OAuth callback endpoint so
+/// permalink handlers consume and ignore it rather than showing a link error.
+pub(crate) fn try_consume_mobile_oauth_callback(raw: &str) -> bool {
+    if !is_mobile_oauth_callback_prefix(raw) {
+        return false;
+    }
+    #[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
+    {
+        let outcome = if raw.len() <= MAX_MOBILE_OAUTH_CALLBACK_BYTES {
+            Ok(raw.to_owned())
+        } else {
+            Err(MobileOAuthError::failed("OAuth callback URL is too long"))
+        };
+        deliver_mobile_oauth_callback(outcome);
+    }
+    true
+}
+
+/// Cancel any in-flight mobile OAuth callback waiter so the login task can
+/// immediately run `oauth.abort_login` and report cancellation.
+pub(crate) fn cancel_pending_mobile_oauth() -> bool {
+    #[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
+    {
+        let cancelled = deliver_mobile_oauth_callback(Err(MobileOAuthError::cancelled()));
+        super::ohos_bridge::clear_pending_oauth_bridge_state();
+        return cancelled;
+    }
+    #[cfg(not(any(test, target_os = "ios", target_os = "android", target_env = "ohos")))]
+    {
+        false
+    }
+}
+
+pub(crate) fn is_oauth_cancelled(error: &anyhow::Error) -> bool {
+    #[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
+    {
+        return error
+            .downcast_ref::<MobileOAuthError>()
+            .is_some_and(|err| err.cancelled);
+    }
+    #[cfg(not(any(test, target_os = "ios", target_os = "android", target_env = "ohos")))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
+pub(crate) fn mobile_oauth_client_metadata() -> Result<
+    matrix_sdk::authentication::oauth::registration::ClientMetadata,
+> {
+    use matrix_sdk::authentication::oauth::registration::{
+        ApplicationType, ClientMetadata, Localized, OAuthGrantType,
+    };
+    Ok(ClientMetadata {
+        client_name: Some(Localized::new("Hagency".to_owned(), [])),
+        ..ClientMetadata::new(
+            ApplicationType::Native,
+            vec![OAuthGrantType::AuthorizationCode {
+                redirect_uris: vec![Url::parse(MOBILE_OAUTH_REDIRECT_URI)?],
+            }],
+            Localized::new(
+                Url::parse("https://hagency.org")?,
+                None,
+            ),
+        )
+    })
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
+pub(crate) fn validate_mobile_oauth_callback_url(
+    raw: &str,
+) -> Result<matrix_sdk::utils::UrlOrQuery> {
+    anyhow::ensure!(
+        raw.len() <= MAX_MOBILE_OAUTH_CALLBACK_BYTES,
+        "OAuth callback URL is too long"
+    );
+    let url = Url::parse(raw).map_err(|_| anyhow::anyhow!("Invalid OAuth callback URL"))?;
+    let is_single_slash = url.host_str().is_none() && url.path() == "/oauth/callback";
+    let is_double_slash = url
+        .host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case("oauth"))
+        && url.path() == "/callback";
+    if !is_mobile_oauth_callback_prefix(raw)
+        || url.scheme() != MOBILE_OAUTH_CALLBACK_SCHEME
+        || (!is_single_slash && !is_double_slash)
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        bail!("Unexpected OAuth callback destination");
+    }
+    let query = url
+        .query()
+        .filter(|query| !query.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("OAuth callback URL is missing query parameters"))?;
+    Ok(matrix_sdk::utils::UrlOrQuery::Query(query.to_owned()))
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "android", target_env = "ohos"))]
+pub(crate) async fn oauth_mobile_login_with_metadata<F, Fut>(
+    client: &Client,
+    register: bool,
+    expected: Option<(
+        matrix_sdk::ruma::OwnedUserId,
+        matrix_sdk::ruma::OwnedDeviceId,
+    )>,
+    prechecked_metadata: Option<AuthorizationServerMetadata>,
+    open: F,
+) -> Result<()>
+where
+    F: FnOnce(MobileOAuthLaunch) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    use matrix_sdk::ruma::serde::Raw;
+    validate_oauth_origin(&client.homeserver())?;
+    let oauth = client.oauth();
+    let oauth_metadata = match prechecked_metadata {
+        Some(oauth_metadata) => oauth_metadata,
+        None => {
+            let (hagency_res, metadata_res) =
+                tokio::join!(require_hagency(client), oauth.server_metadata());
+            hagency_res?;
+            metadata_res?
+        }
+    };
+    validate_oauth_metadata(&oauth_metadata)?;
+    if oauth_metadata.issuer != client.homeserver().join("auth/")? {
+        bail!("This server advertised an unexpected Pasion issuer");
+    }
+    // Recheck at activation: registration may have been disabled since discovery.
+    if register && !oauth_metadata.prompt_values_supported.contains(&Prompt::Create) {
+        bail!(
+            "This server does not advertise browser account creation. Try password registration if available."
+        );
+    }
+    let redirect = Url::parse(MOBILE_OAUTH_REDIRECT_URI)?;
+    let metadata = mobile_oauth_client_metadata()?;
+    let reused_registration = oauth.client_id().is_some();
+    let data = oauth
+        .login(
+            redirect,
+            expected
+                .as_ref()
+                .map(|(_, device)| device.clone())
+                .or_else(|| client.device_id().map(ToOwned::to_owned)),
+            Some(Raw::new(&metadata)?.into()),
+            None,
+        )
+        .prompt(vec![if register {
+            Prompt::Create
+        } else {
+            Prompt::from("login")
+        }])
+        .build()
+        .await?;
+    let (rx, wait_guard) = register_mobile_oauth_waiter();
+    let session_id = wait_guard.id;
+    if let Err(e) = open(MobileOAuthLaunch {
+        url: data.url.to_string(),
+        session_id,
+    })
+    .await
+    {
+        drop(wait_guard);
+        oauth.abort_login(&data.state).await;
+        return Err(e);
+    }
+    let raw_callback =
+        match tokio::time::timeout(std::time::Duration::from_secs(300), rx).await {
+            Ok(Ok(Ok(url))) => url,
+            Ok(Ok(Err(err))) => {
+                drop(wait_guard);
+                oauth.abort_login(&data.state).await;
+                return Err(err.into());
+            }
+            Ok(Err(_)) => {
+                drop(wait_guard);
+                oauth.abort_login(&data.state).await;
+                return Err(MobileOAuthError::cancelled().into());
+            }
+            Err(_) => {
+                drop(wait_guard);
+                oauth.abort_login(&data.state).await;
+                makepad_widgets::log!(
+                    "Mobile OAuth authorization callback timed out: reused_client_registration={}",
+                    reused_registration
+                );
+                bail!(
+                    "The sign-in server did not return a response to Hagency within five minutes. Check the authorization page for the server's error."
+                );
+            }
+        };
+    drop(wait_guard);
+    let callback_query = match validate_mobile_oauth_callback_url(&raw_callback) {
+        Ok(query) => query,
+        Err(error) => {
+            oauth.abort_login(&data.state).await;
+            return Err(error);
+        }
+    };
+    let previous_token = client.access_token();
+    let completed = async {
+        if let Err(error) = oauth.finish_login(callback_query).await {
+            oauth.abort_login(&data.state).await;
+            return Err(error.into());
+        }
+        let identity =
+            tokio::time::timeout(std::time::Duration::from_secs(8), client.whoami()).await??;
+        if let Some((owner, device)) = expected.as_ref() {
+            if &identity.user_id != owner
+                || identity.device_id.as_deref() != Some(device.as_ref())
+                || client.user_id() != Some(owner)
+                || client.device_id() != Some(device.as_ref())
+            {
+                bail!("Pasion returned another Matrix account or device");
+            }
+        }
+        if identity
+            .device_id
+            .as_deref()
+            .is_some_and(|device| Some(device) != client.device_id())
+        {
+            bail!("The server returned a different Matrix device");
+        }
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    if let Err(error) = completed {
+        // The SDK installs the exchanged token before whoami/SessionMismatch.
+        // Revoke only that newly issued grant, never the previous stored one.
+        if client.access_token().is_some() && client.access_token() != previous_token {
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(8), logout_sdk(client)).await;
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) async fn oauth_browser_login<F, Fut>(
     client: &Client,
     register: bool,
@@ -236,6 +770,7 @@ where
     oauth_browser_login_expected(client, register, None, open).await
 }
 
+#[cfg(test)]
 pub(crate) async fn oauth_browser_login_expected<F, Fut>(
     client: &Client,
     register: bool,
@@ -249,32 +784,70 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
+    oauth_browser_login_with_metadata(client, register, expected, None, open).await
+}
+
+#[cfg(any(test, not(any(target_os = "ios", target_os = "android", target_env = "ohos"))))]
+pub(crate) async fn oauth_browser_login_with_metadata<F, Fut>(
+    client: &Client,
+    register: bool,
+    expected: Option<(
+        matrix_sdk::ruma::OwnedUserId,
+        matrix_sdk::ruma::OwnedDeviceId,
+    )>,
+    prechecked_metadata: Option<AuthorizationServerMetadata>,
+    open: F,
+) -> Result<()>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    use std::future::IntoFuture;
     use matrix_sdk::{
         authentication::oauth::registration::{
             ApplicationType, ClientMetadata, Localized, OAuthGrantType,
         },
-        ruma::{serde::Raw, api::client::discovery::get_authorization_server_metadata::v1::Prompt},
-        utils::local_server::LocalServerBuilder,
+        ruma::serde::Raw,
+        utils::local_server::{LocalServerBuilder, LocalServerIpAddress},
     };
-    require_hagency(client).await?;
     validate_oauth_origin(&client.homeserver())?;
     let oauth = client.oauth();
-    let oauth_metadata = oauth.server_metadata().await?;
-    validate_oauth_metadata(&oauth_metadata)?;
-    if oauth_metadata.issuer != client.homeserver().join("auth/")? {
-        bail!("This server advertised an unexpected Pasion issuer");
-    }
-    // Recheck at activation: registration may have been disabled since discovery.
-    if register
-        && !oauth_metadata
-            .prompt_values_supported
-            .contains(&Prompt::Create)
-    {
-        bail!(
-            "This server does not advertise browser account creation. Try password registration if available."
-        );
-    }
-    let (redirect, server) = LocalServerBuilder::new().spawn().await?;
+    let local_server = || LocalServerBuilder::new().ip_address(LocalServerIpAddress::Localhostv4);
+    let (redirect, server) = match prechecked_metadata {
+        Some(oauth_metadata) => {
+            validate_oauth_metadata(&oauth_metadata)?;
+            if oauth_metadata.issuer != client.homeserver().join("auth/")? {
+                bail!("This server advertised an unexpected Pasion issuer");
+            }
+            // Recheck at activation: registration may have been disabled since discovery.
+            if register && !oauth_metadata.prompt_values_supported.contains(&Prompt::Create) {
+                bail!(
+                    "This server does not advertise browser account creation. Try password registration if available."
+                );
+            }
+            local_server().spawn().await?
+        }
+        None => {
+            let (hagency_res, metadata_res, server_res) = tokio::join!(
+                require_hagency(client),
+                oauth.server_metadata(),
+                local_server().spawn(),
+            );
+            hagency_res?;
+            let oauth_metadata = metadata_res?;
+            validate_oauth_metadata(&oauth_metadata)?;
+            if oauth_metadata.issuer != client.homeserver().join("auth/")? {
+                bail!("This server advertised an unexpected Pasion issuer");
+            }
+            // Recheck at activation: registration may have been disabled since discovery.
+            if register && !oauth_metadata.prompt_values_supported.contains(&Prompt::Create) {
+                bail!(
+                    "This server does not advertise browser account creation. Try password registration if available."
+                );
+            }
+            server_res?
+        }
+    };
     let metadata = ClientMetadata {
         client_name: Some(Localized::new("Hagency Desktop".to_owned(), [])),
         ..ClientMetadata::new(
@@ -431,17 +1004,68 @@ async fn discover_with_timeout(
     // The SDK uses its own retry policy for well-known discovery and version
     // checks. Bound the entire operation, including DNS and those retries.
     tokio::time::timeout(timeout, async move {
-        let builder = Client::builder()
+        let http_client = crate::http::login_client()?;
+        let request_config = RequestConfig::new()
+            .timeout(Duration::from_secs(15))
+            .retry_limit(0);
+        let client = Client::builder()
             .server_name_or_homeserver_url(destination)
-            .request_config(
-                RequestConfig::new()
-                    .timeout(std::time::Duration::from_secs(15))
-                    .retry_limit(0),
-            );
-        let client = crate::sliding_sync::use_android_tls_roots(builder)
+            .http_client(http_client.clone())
+            .request_config(request_config)
             .build()
             .await?;
-        login_methods(&client).await
+        let homeserver = client.homeserver();
+        let oauth_fut = async {
+            let mut fetched_versions = None;
+            let target = if let Some(versions) = cached_server_versions(homeserver.as_str()) {
+                Client::builder()
+                    .homeserver_url(homeserver.as_str())
+                    .http_client(http_client.clone())
+                    .server_versions(versions)
+                    .request_config(request_config)
+                    .build()
+                    .await?
+            } else {
+                // Unauthenticated matrix-sdk clients do not populate their own
+                // `supported_versions` cache. Fetch once here so Matrix 1.15
+                // servers are cached for the follow-up OAuth activation without
+                // adding an extra `/versions` request.
+                match tokio::time::timeout(Duration::from_secs(10), client.supported_versions())
+                    .await
+                {
+                    Ok(Ok(supported)) => {
+                        let versions: Vec<_> = supported.versions.into_iter().collect();
+                        if versions.contains(&MatrixVersion::V1_15) {
+                            fetched_versions = Some(versions.clone());
+                            Client::builder()
+                                .homeserver_url(homeserver.as_str())
+                                .http_client(http_client.clone())
+                                .server_versions(versions)
+                                .request_config(request_config)
+                                .build()
+                                .await?
+                        } else {
+                            client.clone()
+                        }
+                    }
+                    Ok(Err(_)) => client.clone(),
+                    Err(elapsed) => {
+                        return Err(anyhow::Error::new(elapsed).context(
+                            "Pasion sign-in is temporarily unavailable. Please retry.",
+                        ));
+                    }
+                }
+            };
+            let (methods, _metadata) = oauth_login_methods_with_metadata(&target).await?;
+            Ok::<_, anyhow::Error>((methods, fetched_versions))
+        };
+        let (hagency, oauth) = tokio::join!(require_hagency(&client), oauth_fut);
+        hagency?;
+        let (methods, fetched_versions) = oauth?;
+        if let Some(versions) = fetched_versions {
+            cache_server_versions(homeserver.as_str(), versions);
+        }
+        Ok(methods)
     })
     .await
     .map_err(|_| {

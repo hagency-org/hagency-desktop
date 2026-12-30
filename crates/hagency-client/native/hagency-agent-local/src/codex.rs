@@ -16,6 +16,7 @@ use tokio::{
 mod questions;
 mod room_mcp;
 mod approvals;
+pub use approvals::{ApprovalOutcome, owner_answer};
 mod controls;
 mod native_usage;
 mod inspection;
@@ -98,6 +99,9 @@ mod host_files {
     use super::*;
     pub(super) enum Answer {}
     impl Answer {
+        pub fn timed_out(&self) -> bool {
+            match *self {}
+        }
         pub fn active(&self, _: &hagency_runtime::codex::tree::TurnTree) -> bool {
             match *self {}
         }
@@ -385,6 +389,331 @@ pub fn shared_base_overrides(home: &std::path::Path) -> Result<Vec<String>> {
         "features.memories=false".into(),
     ])
 }
+/// Bounded LRU + TTL cache for `sealed_shared_overrides`, keyed by
+/// `(executable, home, codex_home)` and guarded by exact file/directory
+/// fingerprints so unchanged Codex configurations skip the redundant cold-start
+/// inspection child process while any config or executable change immediately
+/// re-runs the real probe. Failures are never cached.
+const SHARED_OVERRIDES_CACHE_CAPACITY: usize = 32;
+const SHARED_OVERRIDES_CACHE_TTL: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PathFingerprint {
+    Missing,
+    Present {
+        #[cfg(unix)]
+        dev: u64,
+        #[cfg(unix)]
+        ino: u64,
+        len: u64,
+        is_dir: bool,
+        is_symlink: bool,
+        mtime_secs: i64,
+        mtime_nanos: u32,
+        #[cfg(unix)]
+        ctime_secs: i64,
+        #[cfg(unix)]
+        ctime_nanos: u32,
+    },
+}
+
+impl PathFingerprint {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self::Present {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                len: meta.len(),
+                is_dir: meta.is_dir(),
+                is_symlink: meta.file_type().is_symlink(),
+                mtime_secs: meta.mtime(),
+                mtime_nanos: meta.mtime_nsec() as u32,
+                ctime_secs: meta.ctime(),
+                ctime_nanos: meta.ctime_nsec() as u32,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let (mtime_secs, mtime_nanos) = meta
+                .modified()
+                .ok()
+                .and_then(|t| match t.duration_since(std::time::UNIX_EPOCH) {
+                    Ok(d) => Some((d.as_secs() as i64, d.subsec_nanos())),
+                    Err(e) => {
+                        let d = e.duration();
+                        Some((-(d.as_secs() as i64), d.subsec_nanos()))
+                    }
+                })
+                .unwrap_or((0, 0));
+            Self::Present {
+                len: meta.len(),
+                is_dir: meta.is_dir(),
+                is_symlink: meta.file_type().is_symlink(),
+                mtime_secs,
+                mtime_nanos,
+            }
+        }
+    }
+
+    fn capture(path: &std::path::Path) -> Option<(Self, Option<Self>)> {
+        match std::fs::symlink_metadata(path) {
+            Ok(sym) => {
+                let link_fp = Self::from_metadata(&sym);
+                let target_fp = if sym.file_type().is_symlink() {
+                    match std::fs::metadata(path) {
+                        Ok(target) => Some(Self::from_metadata(&target)),
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                            ) =>
+                        {
+                            Some(Self::Missing)
+                        }
+                        Err(_) => return None,
+                    }
+                } else {
+                    None
+                };
+                Some((link_fp, target_fp))
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Some((Self::Missing, None))
+            }
+            Err(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SharedOverridesFingerprint {
+    entries: Vec<(PathFingerprint, Option<PathFingerprint>)>,
+}
+
+impl SharedOverridesFingerprint {
+    fn watched_paths(
+        executable: &std::path::Path,
+        home: &std::path::Path,
+        codex_home: &std::path::Path,
+    ) -> Vec<PathBuf> {
+        let mut paths = vec![
+            executable.to_path_buf(),
+            codex_home.to_path_buf(),
+            codex_home.join("config.toml"),
+            codex_home.join("config.json"),
+            codex_home.join("managed_config.toml"),
+            codex_home.join("requirements.toml"),
+            home.join(".codex"),
+            home.join(".codex").join("config.toml"),
+            home.join(".codex").join("config.json"),
+            home.join(".codex").join("managed_config.toml"),
+            home.join(".codex").join("requirements.toml"),
+        ];
+        #[cfg(unix)]
+        {
+            paths.push(PathBuf::from("/etc/codex"));
+            paths.push(PathBuf::from("/etc/codex/config.toml"));
+            paths.push(PathBuf::from("/etc/codex/config.json"));
+            paths.push(PathBuf::from("/etc/codex/managed_config.toml"));
+            paths.push(PathBuf::from("/etc/codex/requirements.toml"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            paths.push(PathBuf::from("/Library/Application Support/Codex"));
+            paths.push(PathBuf::from(
+                "/Library/Application Support/Codex/config.toml",
+            ));
+            paths.push(PathBuf::from(
+                "/Library/Application Support/Codex/managed_config.toml",
+            ));
+            paths.push(PathBuf::from(
+                "/Library/Application Support/Codex/requirements.toml",
+            ));
+        }
+        #[cfg(windows)]
+        {
+            if let Some(program_data) = std::env::var_os("ProgramData") {
+                let dir = PathBuf::from(program_data).join("OpenAI").join("Codex");
+                paths.push(dir.join("config.toml"));
+                paths.push(dir.join("managed_config.toml"));
+                paths.push(dir.join("requirements.toml"));
+                paths.push(dir);
+            }
+        }
+        paths
+    }
+
+    fn capture(
+        executable: &std::path::Path,
+        home: &std::path::Path,
+        codex_home: &std::path::Path,
+    ) -> Option<Self> {
+        let paths = Self::watched_paths(executable, home, codex_home);
+        let mut entries = Vec::with_capacity(paths.len());
+        for path in paths {
+            entries.push(PathFingerprint::capture(&path)?);
+        }
+        Some(Self { entries })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SharedOverridesCacheKey {
+    executable: PathBuf,
+    home: PathBuf,
+    codex_home: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+struct SharedOverridesCacheEntry {
+    fingerprint: SharedOverridesFingerprint,
+    overrides: Vec<String>,
+    inserted_at: Instant,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct SharedOverridesCache {
+    entries: BTreeMap<SharedOverridesCacheKey, SharedOverridesCacheEntry>,
+    tick: u64,
+}
+
+impl SharedOverridesCache {
+    fn get(
+        &mut self,
+        key: &SharedOverridesCacheKey,
+        fingerprint: &SharedOverridesFingerprint,
+        ttl: Duration,
+    ) -> Option<Vec<String>> {
+        let now = Instant::now();
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|e| now.duration_since(e.inserted_at) > ttl || &e.fingerprint != fingerprint);
+        if expired {
+            self.entries.remove(key);
+            return None;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = tick;
+        Some(entry.overrides.clone())
+    }
+
+    fn insert(
+        &mut self,
+        key: SharedOverridesCacheKey,
+        fingerprint: SharedOverridesFingerprint,
+        overrides: Vec<String>,
+        capacity: usize,
+    ) {
+        if capacity == 0 {
+            return;
+        }
+        if !self.entries.contains_key(&key) && self.entries.len() >= capacity {
+            if let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&evict_key);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.entries.insert(
+            key,
+            SharedOverridesCacheEntry {
+                fingerprint,
+                overrides,
+                inserted_at: Instant::now(),
+                last_used: self.tick,
+            },
+        );
+    }
+}
+
+static SHARED_OVERRIDES_CACHE: std::sync::LazyLock<std::sync::Mutex<SharedOverridesCache>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(SharedOverridesCache::default()));
+
+fn validate_shared_override_paths(
+    executable: &std::path::Path,
+    home: &std::path::Path,
+    codex_home: &std::path::Path,
+) -> Result<()> {
+    for path in [executable, home, codex_home] {
+        if !path.is_absolute() || path.canonicalize().ok().as_deref() != Some(path) {
+            return Err(Error::Profile("canonical absolute paths required"));
+        }
+    }
+    if !executable.is_file() || !home.is_dir() || !codex_home.is_dir() {
+        return Err(Error::Profile("missing executable or directory"));
+    }
+    Ok(())
+}
+
+async fn sealed_shared_overrides_with_probe<F, Fut>(
+    cache: &std::sync::Mutex<SharedOverridesCache>,
+    executable: &std::path::Path,
+    home: &std::path::Path,
+    codex_home: &std::path::Path,
+    ttl: Duration,
+    capacity: usize,
+    probe: F,
+) -> Result<Vec<String>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<String>>>,
+{
+    let paths_valid = validate_shared_override_paths(executable, home, codex_home).is_ok();
+    let cache_key = SharedOverridesCacheKey {
+        executable: executable.to_path_buf(),
+        home: home.to_path_buf(),
+        codex_home: codex_home.to_path_buf(),
+    };
+    let before_fp = if paths_valid {
+        SharedOverridesFingerprint::capture(executable, home, codex_home)
+    } else {
+        None
+    };
+
+    if let Some(fp) = before_fp.as_ref() {
+        if let Some(cached) = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key, fp, ttl)
+        {
+            return Ok(cached);
+        }
+    }
+
+    // Cache miss: run the real inspection probe. Never cache errors.
+    let overrides = probe().await?;
+
+    // TOCTOU guard: only cache if all watched files kept the exact same fingerprint
+    // across the probe window.
+    if let Some(before) = before_fp {
+        if let Some(after) = SharedOverridesFingerprint::capture(executable, home, codex_home) {
+            if before == after {
+                cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cache_key, after, overrides.clone(), capacity);
+            }
+        }
+    }
+
+    Ok(overrides)
+}
+
 /// No account/read or inference occurs in this inspection child. CLI empty
 /// table overrides MERGE, so explicitly disable every discovered MCP entry.
 /// The final child is re-verified before any credentials are used for inference.
@@ -393,26 +722,37 @@ pub async fn sealed_shared_overrides(
     home: &std::path::Path,
     codex_home: &std::path::Path,
 ) -> Result<Vec<String>> {
-    // Retain the private cwd through child shutdown. Account and configuration
-    // paths remain unchanged; Windows cannot create a process with a long cwd.
-    let inspection = inspection_step(
-        "workspace",
-        hagency_platform::codex_inspection_directory(home).map_err(Error::from),
-    )?;
-    let profile = Profile {
-        executable: executable.into(),
-        home: home.into(),
-        codex_home: codex_home.into(),
-        cwd: inspection.path().into(),
-        model: "probe".into(),
-        effort: "medium".into(),
-        shared_auth: true,
-        web_search: false,
-        environment: Default::default(),
-    };
-    inspection_step("profile", profile.validate())?;
-    let probe = inspection_step("spawn", profile.spawn_inner(&[]).await)?;
-    inspect_shared_configuration(inspection, probe).await
+    sealed_shared_overrides_with_probe(
+        &SHARED_OVERRIDES_CACHE,
+        executable,
+        home,
+        codex_home,
+        SHARED_OVERRIDES_CACHE_TTL,
+        SHARED_OVERRIDES_CACHE_CAPACITY,
+        || async {
+            // Retain the private cwd through child shutdown. Account and configuration
+            // paths remain unchanged; Windows cannot create a process with a long cwd.
+            let inspection = inspection_step(
+                "workspace",
+                hagency_platform::codex_inspection_directory(home).map_err(Error::from),
+            )?;
+            let profile = Profile {
+                executable: executable.into(),
+                home: home.into(),
+                codex_home: codex_home.into(),
+                cwd: inspection.path().into(),
+                model: "probe".into(),
+                effort: "medium".into(),
+                shared_auth: true,
+                web_search: false,
+                environment: Default::default(),
+            };
+            inspection_step("profile", profile.validate())?;
+            let probe = inspection_step("spawn", profile.spawn_inner(&[]).await)?;
+            inspect_shared_configuration(inspection, probe).await
+        },
+    )
+    .await
 }
 
 async fn inspect_shared_configuration(
@@ -914,6 +1254,10 @@ fn async_message(item: &Value, text: &str) -> Result<Option<String>> {
     }
     Ok(Some(body))
 }
+// Room replies are shared by members with different UI languages.
+pub const APPROVAL_TIMEOUT_REPLY: &str =
+    "Approval timed out. No decision was received. Please retry.\n审批超时，未收到审批结果。请重试。";
+
 #[derive(Debug)]
 pub struct Completed {
     pub text: String,
@@ -925,6 +1269,8 @@ pub struct Completed {
     /// A response may report denial/failure; it does not imply a successful effect.
     pub tool_requests: usize,
     pub tool_returns: usize,
+    /// Unique tool names denied by policy or owner during this turn, in order.
+    pub denied_tools: Vec<String>,
     /// The failure that ended the provider stream after this answer was read.
     /// The answer is delivered; the call's usage stays unknown.
     pub late_failure: Option<Error>,
@@ -933,8 +1279,12 @@ pub struct Completed {
 struct TurnTools {
     requested: BTreeSet<String>,
     returned: BTreeSet<String>,
+    denied: Vec<String>,
 }
 impl TurnTools {
+    fn record_denied(&mut self, tool: &str) {
+        crate::runtime::claude_turn::record_denied_tool(&mut self.denied, tool);
+    }
     fn item(&mut self, item: &Value, completed: bool) {
         // Dynamic tools are counted at their actual host RPC boundary below;
         // their item events must not count the same request a second time.
@@ -1548,6 +1898,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
             .map(serde_json::from_str::<Counters>)
             .transpose()?
             .unwrap_or_default();
+        let mut approval_drain = Deadline::UNBOUNDED;
         let work = self.run_inner(
             charge.ledger,
             owner,
@@ -1562,13 +1913,19 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
             queue,
             started,
             controls,
+            &mut approval_drain,
         );
         // The execution host retains custody and continuously checks the live
         // lease/dispatch. Per-RPC, frame and approval deadlines stay separate
         // from the duration of native reasoning and tool execution.
         let result = work.await;
+        let timed_out = approval_drain.at().is_some();
+        if timed_out {
+            self.retained_turn = None;
+            tracing::info!(code = "approval_timed_out", "Approval timed out");
+        }
         match result {
-            Ok((completed, counters)) => {
+            Ok((mut completed, counters)) => {
                 if let Some(observer) = observer {
                     observer(&completed.usage);
                 }
@@ -1586,7 +1943,13 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                     return Err(error.into());
                 }
                 charge.settled = true;
-                if completed.status != TurnStatus::Failed {
+                if timed_out {
+                    // The native transport may describe a failed callback as a
+                    // user rejection. Only the host knows whether anyone voted.
+                    completed.text = APPROVAL_TIMEOUT_REPLY.into();
+                    completed.status = TurnStatus::Failed;
+                    Ok(completed)
+                } else if completed.status != TurnStatus::Failed {
                     Ok(completed)
                 } else {
                     Err(Error::Failed)
@@ -1614,6 +1977,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
         queue: &ApprovalQueue,
         started_notice: Option<tokio::sync::oneshot::Sender<()>>,
         mut stream: Option<crate::run_controls::Stream>,
+        approval_drain: &mut Deadline,
     ) -> Result<(Completed, Option<Counters>)> {
         // Host-file callbacks use the execution identity only on Unix.
         #[cfg(not(unix))]
@@ -1681,7 +2045,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                 controls.offer(pending);
             }
             controls.reconcile(&tree)?;
-            if controls.accepted_stop() && !callbacks_stopped {
+            if (controls.accepted_stop() || approval_drain.at().is_some()) && !callbacks_stopped {
                 approvals.clear();
                 approval_answer = None;
                 file_calls.clear();
@@ -1746,6 +2110,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                         elapsed_seconds: started.elapsed().as_secs(),
                         tool_requests: tools.requested.len(),
                         tool_returns: tools.returned.len(),
+                        denied_tools: tools.denied,
                         late_failure: None,
                     },
                     counters,
@@ -1762,6 +2127,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                         elapsed_seconds: started.elapsed().as_secs(),
                         tool_requests: tools.requested.len(),
                         tool_returns: tools.returned.len(),
+                        denied_tools: tools.denied,
                         late_failure: None,
                     },
                     None,
@@ -1776,7 +2142,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
             } else {
                 let read = tokio::select! { biased;
                     _ = control_deadline.wait() => { controls.expire(); continue; }
-                    frame = self.read_until(Deadline::UNBOUNDED) => frame,
+                    frame = self.read_until(*approval_drain) => frame,
                     next = crate::run_controls::next(&mut stream), if controls.can_receive() => {
                         controls.offer(next);
                         continue;
@@ -1791,12 +2157,27 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                         if let Some(file) = file_answer.take() {
                             if file.active(&tree) {
                                 let key = format!("host:{}", file.call());
+                                if file.timed_out() {
+                                    *approval_drain = Deadline::after(Duration::from_secs(5));
+                                }
                                 let response = self.host_file_response(ledger, owner, file)?;
                                 self.write(response).await?;
                                 tools.returned.insert(key);
                             }
                         } else if let Some(approved) = approval_answer.take() {
-                            if approved.active(&tree) { self.write(approved.response(ledger, owner)).await?; }
+                            if approved.active(&tree) {
+                                let tool = approved.tool().to_owned();
+                                let (response, decision) = approved.response(ledger, owner);
+                                match decision {
+                                    ApprovalOutcome::Approved => {}
+                                    ApprovalOutcome::Denied => tools.record_denied(&tool),
+                                    ApprovalOutcome::TimedOut => {
+                                        // Drain terminal usage, without starting another tool.
+                                        *approval_drain = Deadline::after(Duration::from_secs(5));
+                                    }
+                                }
+                                self.write(response).await?;
+                            }
                         } else if let Some(answer) = answer.take()
                             && tree.is_active(answer.request.thread_id(), answer.request.turn_id()) {
                     let response = match &answer.submitted {
@@ -1833,7 +2214,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                 match read {
                     Ok(frame) => frame,
                     Err(error) => {
-                        if let Some(status) = root_status.take() {
+                        if let Some(status) = root_status.take().or_else(|| approval_drain.at().map(|_| TurnStatus::Failed)) {
                             // A completed root answer survives a lost child
                             // stream; its incomplete usage remains reserved.
                             return Ok((
@@ -1844,6 +2225,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                                     elapsed_seconds: started.elapsed().as_secs(),
                                     tool_requests: tools.requested.len(),
                                     tool_returns: tools.returned.len(),
+                                    denied_tools: tools.denied,
                                     late_failure: None,
                                 },
                                 None,
@@ -1907,7 +2289,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                 file_answer = None;
             }
             if frame.get("id").is_some() {
-                if controls.accepted_stop() {
+                if callbacks_stopped {
                     self.write(value!({"id":frame["id"],"error":{"code":-32000,"message":"Execution is stopping"}})).await?;
                     continue;
                 }
@@ -1973,8 +2355,12 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                     cwd,
                     queue,
                     &mut approvals,
+                    &mut tools,
                 )
                 .await?;
+                continue;
+            }
+            if approval_drain.at().is_some() && !matches!(method, "turn/completed" | "thread/tokenUsage/updated") {
                 continue;
             }
             match method {
@@ -2003,6 +2389,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                     }
                     self.items.insert(key, item.clone());
                     tools.item(item, method == "item/completed");
+                    if event_scope.root && let Some(output) = &queue.live_text {
+                        output.observe_tool(id, || hagency_runtime::progress::activity::Activity::codex(item));
+                    }
                     if event_scope.root
                         && method == "item/started"
                         && let (Some(output), Some(step)) =
@@ -2055,6 +2444,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
         cwd: &str,
         queue: &ApprovalQueue,
         approvals: &mut approvals::Approvals,
+        tools: &mut TurnTools,
     ) -> Result<()> {
         let id = frame["id"].clone();
         let id_key = json(&id)?;
@@ -2066,6 +2456,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
         let method = frame["method"].as_str().unwrap_or("");
         // Test/host shutdown can disable callbacks without granting anything.
         if !self.callbacks_enabled || approvals.full() {
+            tools.record_denied(codex_approval_label(method, p));
             return self.declined(id, method, "approvals_unavailable").await;
         }
         // A shared project is changed only through the host file tools. No
@@ -2079,6 +2470,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                     | "item/permissions/requestApproval"
             )
         {
+            tools.record_denied(codex_approval_label(method, p));
             self.decline(id, method).await?;
             return Ok(());
         }
@@ -2242,6 +2634,18 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
         }
     }
 }
+fn codex_approval_label(method: &str, params: &Value) -> &'static str {
+    match method {
+        "item/commandExecution/requestApproval" if params["networkApprovalContext"].is_object() => {
+            "codex.network"
+        }
+        "item/commandExecution/requestApproval" => "codex.command",
+        "item/fileChange/requestApproval" => "codex.file_change",
+        "item/permissions/requestApproval" => "codex.permissions",
+        "mcpServer/elicitation/request" => "codex.mcp_tool_call",
+        _ => "codex.approval",
+    }
+}
 use rusqlite::OptionalExtension;
 fn exact_scope(params: &Value, thread: &str, turn: &str) -> Result<()> {
     if params["threadId"] == thread && params["turnId"] == turn {
@@ -2327,6 +2731,241 @@ mod tests {
             Error::Protocol("cross-turn event").diagnostic(),
             ("protocol", "cross-turn event")
         );
+    }
+
+    #[tokio::test]
+    async fn sealed_shared_overrides_cache_hits_invalidates_on_config_change_and_skips_errors() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let executable = root.join("codex-bin");
+        let home = root.join("home");
+        let codex_home = root.join("codex-home");
+        std::fs::write(&executable, b"codex-v1").unwrap();
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&codex_home).unwrap();
+
+        let cache = Mutex::new(SharedOverridesCache::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let run_probe = |reply: Result<Vec<String>>| {
+            let calls = Arc::clone(&calls);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                reply
+            }
+        };
+
+        // 1. Cold miss executes probe; subsequent call with identical fingerprint hits cache.
+        let first = sealed_shared_overrides_with_probe(
+            &cache,
+            &executable,
+            &home,
+            &codex_home,
+            Duration::from_secs(60),
+            8,
+            || run_probe(Ok(vec!["mcp_servers.alpha.enabled=false".into()])),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first, vec!["mcp_servers.alpha.enabled=false"]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let second = sealed_shared_overrides_with_probe(
+            &cache,
+            &executable,
+            &home,
+            &codex_home,
+            Duration::from_secs(60),
+            8,
+            || run_probe(Ok(vec!["should-not-run".into()])),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second, first);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "unchanged config must hit cache");
+
+        // 2. Adding `codex_home/config.toml` invalidates cache and re-runs probe.
+        let cfg = codex_home.join("config.toml");
+        std::fs::write(&cfg, b"[mcp_servers.beta]\ncommand = \"echo\"\n").unwrap();
+        let third = sealed_shared_overrides_with_probe(
+            &cache,
+            &executable,
+            &home,
+            &codex_home,
+            Duration::from_secs(60),
+            8,
+            || run_probe(Ok(vec!["mcp_servers.beta.enabled=false".into()])),
+        )
+        .await
+        .unwrap();
+        assert_eq!(third, vec!["mcp_servers.beta.enabled=false"]);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 3. Modifying `codex_home/config.toml` invalidates cache.
+        std::fs::write(&cfg, b"[mcp_servers.gamma]\ncommand = \"cat\"\n# changed\n").unwrap();
+        let fourth = sealed_shared_overrides_with_probe(
+            &cache,
+            &executable,
+            &home,
+            &codex_home,
+            Duration::from_secs(60),
+            8,
+            || run_probe(Ok(vec!["mcp_servers.gamma.enabled=false".into()])),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fourth, vec!["mcp_servers.gamma.enabled=false"]);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // 4. Deleting `codex_home/config.toml` invalidates cache.
+        std::fs::remove_file(&cfg).unwrap();
+        let fifth = sealed_shared_overrides_with_probe(
+            &cache,
+            &executable,
+            &home,
+            &codex_home,
+            Duration::from_secs(60),
+            8,
+            || run_probe(Ok(vec![])),
+        )
+        .await
+        .unwrap();
+        assert!(fifth.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+        // 5. Changing `home/.codex/config.toml` or replacing executable invalidates cache.
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::write(home.join(".codex").join("config.toml"), b"# home config\n").unwrap();
+        let _ = sealed_shared_overrides_with_probe(
+            &cache,
+            &executable,
+            &home,
+            &codex_home,
+            Duration::from_secs(60),
+            8,
+            || run_probe(Ok(vec!["mcp_servers.home_srv.enabled=false".into()])),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+
+        std::fs::write(&executable, b"codex-v2-upgraded").unwrap();
+        let _ = sealed_shared_overrides_with_probe(
+            &cache,
+            &executable,
+            &home,
+            &codex_home,
+            Duration::from_secs(60),
+            8,
+            || run_probe(Ok(vec!["mcp_servers.v2.enabled=false".into()])),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+
+        // 6. Probe errors are NEVER cached.
+        let err_cache = Mutex::new(SharedOverridesCache::default());
+        let err_calls = Arc::new(AtomicUsize::new(0));
+        for _ in 0..2 {
+            let err_calls = Arc::clone(&err_calls);
+            let res = sealed_shared_overrides_with_probe(
+                &err_cache,
+                &executable,
+                &home,
+                &codex_home,
+                Duration::from_secs(60),
+                8,
+                || async move {
+                    err_calls.fetch_add(1, Ordering::SeqCst);
+                    Err(Error::Profile("probe failed"))
+                },
+            )
+            .await;
+            assert!(res.is_err());
+        }
+        assert_eq!(err_calls.load(Ordering::SeqCst), 2, "failures must never be cached");
+
+        // 7. TOCTOU guard: a config mutation occurring mid-probe prevents caching stale data.
+        let toctou_cache = Mutex::new(SharedOverridesCache::default());
+        let toctou_calls = Arc::new(AtomicUsize::new(0));
+        let cfg_mid = codex_home.join("config.toml");
+        let _ = sealed_shared_overrides_with_probe(
+            &toctou_cache,
+            &executable,
+            &home,
+            &codex_home,
+            Duration::from_secs(60),
+            8,
+            || {
+                let toctou_calls = Arc::clone(&toctou_calls);
+                let cfg_mid = cfg_mid.clone();
+                async move {
+                    toctou_calls.fetch_add(1, Ordering::SeqCst);
+                    std::fs::write(&cfg_mid, b"# mutated during probe\n").unwrap();
+                    Ok(vec!["mcp_servers.stale.enabled=false".into()])
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(toctou_cache.lock().unwrap().entries.is_empty());
+
+        // 8. TTL expiry and bounded LRU capacity eviction.
+        let ttl_cache = Mutex::new(SharedOverridesCache::default());
+        let ttl_calls = Arc::new(AtomicUsize::new(0));
+        let _ = sealed_shared_overrides_with_probe(
+            &ttl_cache,
+            &executable,
+            &home,
+            &codex_home,
+            Duration::from_secs(60),
+            8,
+            || {
+                let ttl_calls = Arc::clone(&ttl_calls);
+                async move {
+                    ttl_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec!["mcp_servers.ttl.enabled=false".into()])
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ttl_calls.load(Ordering::SeqCst), 1);
+        std::thread::sleep(Duration::from_millis(2));
+        let _ = sealed_shared_overrides_with_probe(
+            &ttl_cache,
+            &executable,
+            &home,
+            &codex_home,
+            Duration::ZERO,
+            8,
+            || {
+                let ttl_calls = Arc::clone(&ttl_calls);
+                async move {
+                    ttl_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec!["mcp_servers.ttl.enabled=false".into()])
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ttl_calls.load(Ordering::SeqCst), 2, "expired TTL must re-run probe");
+
+        let mut lru = SharedOverridesCache::default();
+        let fp = SharedOverridesFingerprint::capture(&executable, &home, &codex_home).unwrap();
+        for idx in 0..4 {
+            let key = SharedOverridesCacheKey {
+                executable: executable.clone(),
+                home: home.join(format!("u{idx}")),
+                codex_home: codex_home.clone(),
+            };
+            lru.insert(key, fp.clone(), vec![format!("v{idx}")], 2);
+        }
+        assert_eq!(lru.entries.len(), 2, "cache must enforce bounded LRU capacity");
     }
     #[tokio::test]
     #[ignore = "operator-authorized installed Codex probe; two new isolated model turns"]
@@ -2975,6 +3614,15 @@ mod tests {
                                         let id = decision["id"].as_u64().unwrap();
                                         assert!((900..900 + count).contains(&id));
                                         assert!(seen.insert(id), "approval replayed");
+                            match kind {
+                                "approval_timeout" => {
+                                    assert_eq!(decision["error"]["message"], "Approval timed out");
+                                    assert!(decision.get("result").is_none());
+                                }
+                                "approval_refused" => assert_eq!(decision["result"]["decision"], "decline"),
+                                "approval_allowed" => assert_eq!(decision["result"]["decision"], "accept"),
+                                _ => {}
+                            }
                             if kind == "permissions" {
                                 assert_eq!(decision["result"]["scope"], "turn");
                                 assert!(

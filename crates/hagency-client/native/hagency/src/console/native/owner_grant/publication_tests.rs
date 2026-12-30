@@ -170,7 +170,17 @@ async fn publication_form_rejects_changed_admission_and_revision() {
     for (key, value) in [("ownerMxid", "@other:test"), ("resourceRevision", &"a".repeat(64)), ("state", "pending")] {
         let saved = f.admission.lock().unwrap()["admission"]["contribution"][key].clone();
         f.admission.lock().unwrap()["admission"]["contribution"][key] = json!(value);
-        assert!(f.service.publication_form(&f.registry, "fixture_contribution".into()).await.is_err());
+        let error = f
+            .service
+            .publication_form(&f.registry, "fixture_contribution".into())
+            .await
+            .unwrap_err();
+        let expected = if key == "resourceRevision" {
+            "owner_resource_revision_changed"
+        } else {
+            "management_enrollment_changed"
+        };
+        assert_eq!(error.code, expected, "{key}");
         f.admission.lock().unwrap()["admission"]["contribution"][key] = saved;
     }
     assert!(f.history().await.data.records.is_empty());

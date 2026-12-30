@@ -184,6 +184,31 @@ fn banner_actions_ask_the_host_for_the_matching_step() {
 }
 
 #[test]
+fn non_macos_unsupported_platform_states_macos_only_hosting_without_service_actions() {
+    for locale in [Locale::En, Locale::ZhHans] {
+        let mut unsupported = DashboardState::new(locale);
+        unsupported.set_connection(ConnectionStatus::UnsupportedPlatform);
+        let p = unsupported.present(clock());
+        assert!(p.empty_page.is_none());
+        assert!(p.setup_page.is_none());
+        let banner = p.banner.expect("unsupported platform banner");
+        assert_eq!(banner.status.tone, Tone::Neutral);
+        assert_eq!(banner.status.glyph, Glyph::Info);
+        assert_eq!((banner.primary, banner.secondary), (BannerAction::None, BannerAction::None));
+        assert!(banner.title.contains("macOS"), "{locale:?}: {}", banner.title);
+        assert!(banner.body.contains("macOS"), "{locale:?}: {}", banner.body);
+        assert!(banner.body.contains("Windows") && banner.body.contains("Linux"), "{locale:?}: {}", banner.body);
+        assert_ne!(banner.title, tr(locale, Msg::DaemonAbsentTitle));
+
+        let mut absent = DashboardState::new(locale);
+        absent.set_connection(ConnectionStatus::DaemonUnavailable);
+        let absent_banner = absent.present(clock()).banner.expect("macos absent daemon banner");
+        assert_eq!(absent_banner.title, tr(locale, Msg::DaemonAbsentTitle));
+        assert_eq!((absent_banner.primary, absent_banner.secondary), (BannerAction::StartService, BannerAction::Retry));
+    }
+}
+
+#[test]
 fn every_fixture_scenario_presents_in_both_locales() {
     for name in fixtures::SCENARIOS {
         for locale in [Locale::En, Locale::ZhHans] {
@@ -482,6 +507,40 @@ fn a_clock_ahead_tells_the_owner_to_set_the_clock_not_that_the_server_is_unreach
     assert!(!en.contains("can't be reached"), "{en}");
     let zh = card(HostingState::Offline, Some("execution_clock_ahead"), Locale::ZhHans).body;
     assert!(zh.contains("时钟") && zh.contains("自动设置日期与时间"), "{zh}");
+}
+#[test]
+fn handoff_holder_gives_the_correct_action_in_both_languages() {
+    use crate::HandoffHolder::*;
+    for locale in [Locale::En, Locale::ZhHans] {
+        for (holder, title, body, takeover) in [
+            (
+                Unknown,
+                Msg::StateOwnerHandoffTitle,
+                Msg::StateOwnerHandoffBody,
+                true,
+            ),
+            (ThisWindow, Msg::LocalReleaseTitle, Msg::LocalReleaseBody, false),
+            (OtherWindow, Msg::OtherWindowTitle, Msg::OtherWindowBody, false),
+            (LeftoverDaemon, Msg::OldDaemonTitle, Msg::OldDaemonBody, true),
+        ] {
+            let mut state = fixtures::scenario("offline").unwrap();
+            state.locale = locale;
+            state.options = Some(crate::HostOptions {
+                handoff_holder: holder,
+                ..Default::default()
+            });
+            state.snapshot.as_mut().unwrap().hosting.detail = Some("native_owner_root_busy".into());
+            let card = state.present(clock()).hosting.unwrap();
+            assert_eq!(card.title, tr(locale, title));
+            assert_eq!(card.body, tr(locale, body));
+            assert_eq!(card.show_takeover, takeover);
+            state.options.as_mut().unwrap().foreign_service = true;
+            assert_eq!(
+                state.present(clock()).hosting.unwrap().show_takeover,
+                holder != ThisWindow
+            );
+        }
+    }
 }
 #[test]
 fn owner_writer_contention_shows_waiting_for_hosting_handoff() {

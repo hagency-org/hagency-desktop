@@ -1,13 +1,11 @@
 ## Icons
 
-Nearly all icons used in Robrix are obtained from [SVG Repo](https://www.svgrepo.com/). Every icon downloaded from that website is used in accordance with [their licensing terms here](https://www.svgrepo.com/page/licensing/).
+UI icons under `resources/icons/*.svg` and `resources/icon_jump_to_bottom.svg` are derived from [Lucide](https://lucide.dev/) (<https://github.com/lucide-icons/lucide>), licensed under the [ISC License](https://github.com/lucide-icons/lucide/blob/main/LICENSE):
 
+* Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2023 as part of [Feather](https://feathericons.com/) (MIT).
+* All other copyright (c) for Lucide are held by Lucide Contributors 2026 (ISC).
 
-Other icons are individually attributed below, as required.
-
-* Add Wallet by Creative Stall from <a href="https://thenounproject.com/browse/icons/term/add-wallet/" target="_blank" title="Add Wallet Icons">Noun Project</a> (CC BY 3.0)
-
-* The report flag icon is from Microsoft's [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) (MIT).
+Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted, provided that the above copyright notice and this permission notice appear in all copies.
 
 ## Data
 

@@ -18,7 +18,7 @@
 //!
 //! The owner's own local Agents ask on this computer instead. The daemon that
 //! runs them lists their requests (never chat text) and this module reads that
-//! list on the same cadence, as rows of the same shape marked `"source":
+//! list more often during activity, as rows of the same shape marked `"source":
 //! "local"`. Their decisions go to the Agent's own decision route, where the
 //! daemon re-checks the owner, the exact request and its expiry. Nothing is
 //! posted to the room: only the owner's app shows them.
@@ -29,9 +29,11 @@ use ::hagency::native_owner::ManagementCommand;
 use makepad_widgets::*;
 use matrix_sdk::ruma::RoomId;
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock};
 
 /// Seconds between management polls. Requests expire after at most 120 s, so
 /// this leaves the owner well over a minute even when nothing else refreshes.
@@ -109,6 +111,12 @@ pub enum LocalDecision {
     Failed(String, String),
 }
 
+impl LocalDecision {
+    pub fn timed_out(&self) -> bool {
+        matches!(self, Self::Failed(_, code) if matches!(code.as_str(), "approval_expired" | "approval_timed_out"))
+    }
+}
+
 #[derive(Default)]
 struct State {
     identity: String,
@@ -126,6 +134,7 @@ impl State {
     fn for_identity(&mut self, identity: &str) {
         if self.identity != identity {
             *self = State { identity: identity.to_owned(), ..State::default() };
+            invalidate_counts();
         }
     }
     fn local(&self, id: &str) -> LocalDecision {
@@ -140,6 +149,7 @@ impl State {
             p.local = local.clone();
         }
         self.decisions.insert(id.to_owned(), (local, now));
+        invalidate_counts();
     }
     fn forget_old_decisions(&mut self, now: u64) {
         self.decisions.retain(|_, (_, at)| now.saturating_sub(*at) < KEEP_DECISIONS_MS);
@@ -158,7 +168,131 @@ impl State {
         announce
     }
 }
-static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
+/// Active row/decision counts synced on every `STATE` unlock for 1ns lock-free empty checks.
+static ROW_COUNT: AtomicUsize = AtomicUsize::new(0);
+static DECISION_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Immutable lock-free read projection published on every mutation of `STATE`.
+/// Readers on the UI thread borrow a thread-local cached `Arc<ReadSnapshot>` via a
+/// single `AtomicU64::load(Acquire)` — zero `Mutex::lock` calls on UI rendering & sorting.
+#[derive(Default)]
+struct ReadSnapshot {
+    identity: String,
+    rows: Vec<PendingApproval>,
+    /// `room_id` -> `event_id` -> index into `rows` (O(1), zero-alloc lookup).
+    by_event: HashMap<String, HashMap<String, usize>>,
+    /// `room_id` -> `thread_root` (when `thread_root != event_id`) -> index into `rows`.
+    by_thread_root: HashMap<String, HashMap<String, usize>>,
+    /// `room_id` -> indices into `rows` (in arrival order).
+    by_room: HashMap<String, Vec<usize>>,
+    decisions: HashMap<String, LocalDecision>,
+}
+
+impl ReadSnapshot {
+    fn from_state(state: &State) -> Self {
+        let mut by_event: HashMap<String, HashMap<String, usize>> = HashMap::new();
+        let mut by_thread_root: HashMap<String, HashMap<String, usize>> = HashMap::new();
+        let mut by_room: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, row) in state.rows.iter().enumerate() {
+            let room = row.room_id();
+            let event = row.event_id();
+            let root = row.thread_root();
+            by_room.entry(room.to_owned()).or_default().push(idx);
+            by_event
+                .entry(room.to_owned())
+                .or_default()
+                .entry(event.to_owned())
+                .or_insert(idx);
+            if !root.is_empty() && root != event {
+                by_thread_root
+                    .entry(room.to_owned())
+                    .or_default()
+                    .entry(root.to_owned())
+                    .or_insert(idx);
+            }
+        }
+        let decisions = state
+            .decisions
+            .iter()
+            .map(|(k, (decision, _))| (k.clone(), decision.clone()))
+            .collect();
+        Self {
+            identity: state.identity.clone(),
+            rows: state.rows.clone(),
+            by_event,
+            by_thread_root,
+            by_room,
+            decisions,
+        }
+    }
+}
+
+static SNAPSHOT_VERSION: AtomicU64 = AtomicU64::new(0);
+static SNAPSHOT_LATEST: LazyLock<RwLock<Arc<ReadSnapshot>>> =
+    LazyLock::new(|| RwLock::new(Arc::new(ReadSnapshot::default())));
+
+thread_local! {
+    static LOCAL_SNAPSHOT: RefCell<(u64, Arc<ReadSnapshot>)> =
+        RefCell::new((0, Arc::new(ReadSnapshot::default())));
+}
+
+fn publish_snapshot(state: &State) {
+    let snapshot = Arc::new(ReadSnapshot::from_state(state));
+    *SNAPSHOT_LATEST.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
+    SNAPSHOT_VERSION.fetch_add(1, Ordering::Release);
+}
+
+#[inline]
+fn with_snapshot<R>(f: impl FnOnce(&ReadSnapshot) -> R) -> R {
+    let version = SNAPSHOT_VERSION.load(Ordering::Acquire);
+    LOCAL_SNAPSHOT.with_borrow_mut(|(cached_ver, cached)| {
+        if *cached_ver != version {
+            *cached = Arc::clone(&*SNAPSHOT_LATEST.read().unwrap_or_else(|e| e.into_inner()));
+            *cached_ver = version;
+        }
+        f(cached)
+    })
+}
+
+struct TrackedState(Mutex<State>);
+struct StateGuard<'a> {
+    guard: MutexGuard<'a, State>,
+    mutated: bool,
+}
+impl Deref for StateGuard<'_> {
+    type Target = State;
+    fn deref(&self) -> &State { &self.guard }
+}
+impl DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        self.mutated = true;
+        &mut self.guard
+    }
+}
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        if self.mutated {
+            let prev_rows = ROW_COUNT.swap(self.guard.rows.len(), Ordering::Release);
+            DECISION_COUNT.store(self.guard.decisions.len(), Ordering::Release);
+            if (prev_rows == 0) != self.guard.rows.is_empty() {
+                invalidate_counts();
+            }
+            publish_snapshot(&self.guard);
+        }
+    }
+}
+impl TrackedState {
+    fn lock(&self) -> Result<StateGuard<'_>, PoisonError<StateGuard<'_>>> {
+        match self.0.lock() {
+            Ok(guard) => Ok(StateGuard { guard, mutated: false }),
+            Err(poisoned) => Err(PoisonError::new(StateGuard {
+                guard: poisoned.into_inner(),
+                mutated: false,
+            })),
+        }
+    }
+}
+static STATE: LazyLock<TrackedState> = LazyLock::new(|| TrackedState(Mutex::new(State::default())));
 
 /// Says each request once: a pop-up, and a system notification where the
 /// platform has them.
@@ -183,11 +317,12 @@ pub struct PendingApprovalsUpdate {
 }
 /// Posted by the app after a poll changed the pending set, so open timelines
 /// re-populate the messages that carry a request.
-#[derive(Debug, Clone, Copy)]
-pub struct PendingApprovalsChanged;
+#[derive(Debug, Clone)]
+pub struct PendingApprovalsChanged(pub crate::hagency::CardChange);
 /// Posted from a decide task once the server answered.
 #[derive(Debug)]
 pub struct PendingApprovalDecided {
+    pub change: crate::hagency::CardChange,
     pub id: String,
     pub decision: String,
     pub result: Result<(), String>,
@@ -204,33 +339,96 @@ pub struct LocalApprovalsUpdate {
 /// next round asks again only after this one is answered.
 static LOCAL_READING: AtomicBool = AtomicBool::new(false);
 struct LocalReading;
+impl LocalReading {
+    fn begin() -> Option<Self> {
+        if LOCAL_READING.swap(true, Ordering::AcqRel) { None } else { Some(Self) }
+    }
+}
 impl Drop for LocalReading {
     fn drop(&mut self) {
         LOCAL_READING.store(false, Ordering::Release);
     }
 }
 
-/// Ask the management server for every request this account may read, and
-/// the owner running here for its local Agents' requests. Silently does
-/// nothing without a signed-in Hagency identity.
-pub fn poll() {
-    let Ok(service) = crate::hagency::backend::Service::for_current() else { return };
-    let identity = service.identity();
-    if !LOCAL_READING.swap(true, Ordering::AcqRel) {
-        let reading = LocalReading;
+#[derive(Default)]
+struct LocalCadence {
+    until: Option<std::time::Instant>,
+    unavailable: bool,
+    timer: Timer,
+}
+
+impl LocalCadence {
+    fn fast(&self, now: std::time::Instant) -> bool {
+        !self.unavailable && self.until.is_some_and(|until| now < until)
+    }
+}
+
+pub(crate) fn activity(cx: &mut Cx) {
+    let now = std::time::Instant::now();
+    cx.global::<LocalCadence>().until = Some(now + std::time::Duration::from_secs(120));
+    update_timer(cx, now);
+}
+
+fn update_timer(cx: &mut Cx, now: std::time::Instant) {
+    let cadence = cx.global::<LocalCadence>();
+    let timer = cadence.timer;
+    match (cadence.fast(now), timer.0 != 0) {
+        (true, false) => {
+            let next = cx.start_interval(2.0);
+            cx.global::<LocalCadence>().timer = next;
+        }
+        (false, true) => {
+            cx.stop_timer(timer);
+            cx.global::<LocalCadence>().timer = Timer::empty();
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn reset_cadence(cx: &mut Cx) {
+    let cadence = std::mem::take(cx.global::<LocalCadence>());
+    if cadence.timer.0 != 0 { cx.stop_timer(cadence.timer); }
+}
+
+pub(crate) fn handle_timer(cx: &mut Cx, event: &Event) {
+    if !matches!(event, Event::Timer(_)) || cx.global::<LocalCadence>().timer.is_event(event).is_none() { return; }
+    let now = std::time::Instant::now();
+    if !cx.global::<LocalCadence>().fast(now) {
+        update_timer(cx, now);
+        return;
+    }
+    if let Ok(service) = crate::hagency::backend::Service::for_current() {
+        poll_local(service);
+    } else {
+        reset_cadence(cx);
+    }
+}
+
+fn poll_local(service: crate::hagency::backend::Service) {
+    if let Some(reading) = LocalReading::begin() {
+        let identity = service.identity();
         let names = STATE
             .lock()
             .ok()
             .filter(|s| s.identity == identity)
             .map(|s| s.agent_names.clone())
             .unwrap_or_default();
-        let (service, identity) = (service.clone(), identity.clone());
         crate::sliding_sync::spawn_async_task(async move {
             let result = read_local(&service, names).await;
             drop(reading);
             Cx::post_action(LocalApprovalsUpdate { identity, result });
         });
     }
+}
+
+/// Ask the management server for every request this account may read, and
+/// the owner running here for its local Agents' requests. Silently does
+/// nothing without a signed-in Hagency identity.
+pub fn poll(cx: &mut Cx) {
+    let Ok(service) = crate::hagency::backend::Service::for_current() else { return };
+    let identity = service.identity();
+    // A fast timer replaces only the local portion of the idle tick.
+    if cx.global::<LocalCadence>().timer.0 == 0 { poll_local(service.clone()); }
     // A server without Agent management is not asked again in this session;
     // the local requests above do not depend on it.
     if service.shared_approvals_unconfigured() {
@@ -317,6 +515,12 @@ fn local_row(view: &Value, names: &HashMap<String, String>, owner: &str) -> Opti
 /// changed. New actionable requests are announced once.
 pub fn apply_local(cx: &mut Cx, update: &LocalApprovalsUpdate) -> bool {
     let Ok((rows, names)) = &update.result else { return false };
+    cx.global::<LocalCadence>().unavailable = rows.is_none();
+    if rows.as_ref().is_some_and(|rows| !rows.is_empty()) {
+        activity(cx);
+    } else {
+        update_timer(cx, std::time::Instant::now());
+    }
     let now = now_ms();
     let (changed, new) = {
         let Ok(mut state) = STATE.lock() else { return false };
@@ -331,8 +535,10 @@ pub fn apply_local(cx: &mut Cx, update: &LocalApprovalsUpdate) -> bool {
             .map(|row| state.pending(row.clone()))
             .collect();
         let after = shape(fresh.iter());
+        check_counts(state.rows.iter().filter(|p| p.is_local()), &fresh);
         state.rows.retain(|p| !p.is_local());
         state.rows.extend(fresh);
+        notify_changes(cx, &before, &after);
         (before != after, state.take_announcements(now))
     };
     announce(cx, new);
@@ -366,10 +572,27 @@ fn open_rows(value: &Value, now: u64) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// What the cards show of a set of requests: which ones, and whether each can
-/// be decided yet (the encrypted details may still be on their way).
-fn shape<'a>(rows: impl Iterator<Item = &'a PendingApproval>) -> Vec<(String, bool)> {
-    rows.map(|p| (p.id().to_owned(), p.can_decide())).collect()
+pub fn approval_change(row: &Value) -> crate::hagency::CardChange {
+    let a = &row["approval"];
+    crate::hagency::CardChange::message(a["roomId"].as_str().unwrap_or_default(),
+        a["eventId"].as_str().unwrap_or_default(), a["threadRoot"].as_str().unwrap_or_default())
+}
+
+fn notify_changes(cx: &mut Cx, before: &HashSet<ApprovalShape>, after: &HashSet<ApprovalShape>) {
+    if before == after { return; }
+    let mut rooms = HashMap::new();
+    for (_, _, room, event, root) in before.symmetric_difference(after) {
+        let change = rooms.entry(room).or_insert_with(|| crate::hagency::CardChange::room(room));
+        change.events.extend([event, root].into_iter().filter(|id| !id.is_empty()).cloned());
+    }
+    for change in rooms.into_values() {
+        cx.action(PendingApprovalsChanged(change));
+    }
+}
+
+type ApprovalShape = (String, bool, String, String, String);
+fn shape<'a>(rows: impl Iterator<Item = &'a PendingApproval>) -> HashSet<ApprovalShape> {
+    rows.map(|p| (p.id().to_owned(), p.can_decide(), p.room_id().into(), p.event_id().into(), p.thread_root().into())).collect()
 }
 
 /// Record a poll answer. Returns true when the pending set changed, so callers
@@ -386,8 +609,10 @@ pub fn apply(cx: &mut Cx, update: &PendingApprovalsUpdate) -> bool {
         let rows: Vec<PendingApproval> = fresh.into_iter().map(|row| state.pending(row)).collect();
         let after = shape(rows.iter());
         // The local Agents' requests come from their own reads.
+        check_counts(state.rows.iter().filter(|p| !p.is_local()), &rows);
         state.rows.retain(PendingApproval::is_local);
         state.rows.extend(rows);
+        notify_changes(cx, &before, &after);
         (before != after, state.take_announcements(now))
     };
     announce(cx, new);
@@ -412,6 +637,7 @@ pub fn merge_room(identity: &str, room: &str, value: &Value, on_screen: bool) ->
             state.announced.insert(p.id().to_owned());
         }
     }
+    check_counts(state.rows.iter().filter(|p| p.room_id() == room && !p.is_local()), &fresh);
     state.rows.retain(|p| p.room_id() != room || p.is_local());
     state.rows.extend(fresh);
     before != after
@@ -445,6 +671,9 @@ pub fn decide(row: &Value, decision: &str) -> bool {
     if id.is_empty() || digest.is_empty() || row["canDecide"] != true || row["encryptedPending"] == true || !row["decision"].is_null() {
         return false;
     }
+    if row["approval"]["expiresAtMs"].as_u64().is_some_and(|time| time <= now_ms()) {
+        return false;
+    }
     // A local Agent's request is approved once or refused, nothing wider.
     let local = is_local(row).then(|| {
         (row["approval"]["agentId"].as_str().unwrap_or_default().to_owned(),
@@ -455,7 +684,8 @@ pub fn decide(row: &Value, decision: &str) -> bool {
     }
     {
         let Ok(mut state) = STATE.lock() else { return false };
-        if !matches!(state.local(&id), LocalDecision::None | LocalDecision::Failed(..)) {
+        let previous = state.local(&id);
+        if previous.timed_out() || !matches!(previous, LocalDecision::None | LocalDecision::Failed(..)) {
             return false;
         }
         if !state.rows.iter().any(|p| p.id() == id) {
@@ -463,6 +693,7 @@ pub fn decide(row: &Value, decision: &str) -> bool {
         }
         state.record(&id, LocalDecision::Sending(decision.to_owned()), now_ms());
     }
+    let change = approval_change(row);
     let decision = decision.to_owned();
     let service = crate::hagency::backend::Service::for_current();
     crate::sliding_sync::spawn_async_task(async move {
@@ -490,7 +721,7 @@ pub fn decide(row: &Value, decision: &str) -> bool {
                 .map(|_| ()),
             (Err(error), _) => Err(error),
         };
-        Cx::post_action(PendingApprovalDecided { id, decision, result });
+        Cx::post_action(PendingApprovalDecided { change, id, decision, result });
     });
     true
 }
@@ -498,22 +729,38 @@ pub fn decide(row: &Value, decision: &str) -> bool {
 /// A request read from the management server waits in this room or thread.
 /// The owner's local Agents' requests do not count: they do not depend on it.
 pub(crate) fn has_pending_in_scope(identity: &str, room: &str, thread: &str) -> bool {
+    if ROW_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     let now = now_ms();
-    STATE.lock().is_ok_and(|state| {
-        state.identity == identity
-            && state.rows.iter().any(|request| {
-                !request.is_local()
-                    && request.room_id() == room
-                    && (thread.is_empty() || request.thread_root() == thread)
-                    && !matches!(request.local, LocalDecision::Sent(_))
-                    && request.expires_at_ms().is_none_or(|expires| expires > now)
-            })
+    with_snapshot(|snap| {
+        if snap.identity != identity {
+            return false;
+        }
+        let Some(indices) = snap.by_room.get(room) else {
+            return false;
+        };
+        indices.iter().any(|&idx| {
+            let request = &snap.rows[idx];
+            !request.is_local()
+                && (thread.is_empty() || request.thread_root() == thread)
+                && !matches!(request.local, LocalDecision::Sent(_))
+                && request.expires_at_ms().is_none_or(|expires| expires > now)
+        })
     })
 }
 
 /// What this client did with the request `id`.
 pub fn local_decision(id: &str) -> LocalDecision {
-    STATE.lock().map_or(LocalDecision::None, |s| s.local(id))
+    if DECISION_COUNT.load(Ordering::Acquire) == 0 {
+        return LocalDecision::None;
+    }
+    with_snapshot(|snap| {
+        snap.decisions
+            .get(id)
+            .cloned()
+            .unwrap_or(LocalDecision::None)
+    })
 }
 
 /// The button text (a catalog key) of a decision.
@@ -543,35 +790,139 @@ pub fn sent_status(decision: &str) -> &'static str {
 
 /// Actionable requests in `room`, for list badges.
 pub fn count_for_room(room: &RoomId) -> u64 {
-    let now = now_ms();
-    STATE.lock().map_or(0, |s| {
-        s.rows.iter().filter(|p| p.room_id() == room.as_str() && p.actionable(now)).count() as u64
+    if ROW_COUNT.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    ROOM_COUNTS.with_borrow_mut(|snapshot| {
+        let epoch = COUNTS_EPOCH.load(Ordering::Acquire);
+        let now = now_ms();
+        if snapshot.epoch != epoch || now >= snapshot.until {
+            with_snapshot(|snap| snapshot.refresh(&snap.rows, now, epoch));
+        }
+        snapshot.rooms.get(room.as_str()).copied().unwrap_or(0)
     })
+}
+
+/// Immutable per-sort snapshot of actionable pending approval counts per room.
+/// Empty when no pending approvals exist (1ns, zero allocations, zero locks),
+/// and guarantees a consistent strict weak ordering across an entire sort pass.
+#[derive(Clone, Debug, Default)]
+pub struct RoomCountsSnapshot(Option<HashMap<String, u64>>);
+
+impl RoomCountsSnapshot {
+    pub fn count(&self, room: &RoomId) -> u64 {
+        self.0
+            .as_ref()
+            .and_then(|rooms| rooms.get(room.as_str()).copied())
+            .unwrap_or(0)
+    }
+}
+
+pub fn room_counts_snapshot() -> RoomCountsSnapshot {
+    if ROW_COUNT.load(Ordering::Acquire) == 0 {
+        return RoomCountsSnapshot(None);
+    }
+    ROOM_COUNTS.with_borrow_mut(|snapshot| {
+        let epoch = COUNTS_EPOCH.load(Ordering::Acquire);
+        let now = now_ms();
+        if snapshot.epoch != epoch || now >= snapshot.until {
+            with_snapshot(|snap| snapshot.refresh(&snap.rows, now, epoch));
+        }
+        if snapshot.rooms.is_empty() {
+            RoomCountsSnapshot(None)
+        } else {
+            RoomCountsSnapshot(Some(snapshot.rooms.clone()))
+        }
+    })
+}
+
+// One snapshot per UI thread. Publish under STATE's lock so a concurrent
+// reader either sees the previous state or rebuilds after the writer exits.
+static COUNTS_EPOCH: AtomicU64 = AtomicU64::new(1);
+// An expiry extension changes the snapshot deadline but must not announce
+// a new card or interrupt a local decision already in flight.
+fn check_counts<'a>(old: impl Iterator<Item = &'a PendingApproval>, fresh: &'a [PendingApproval]) {
+    fn key(p: &PendingApproval) -> (&str, bool, Option<u64>) {
+        (p.room_id(), p.can_decide() && p.local == LocalDecision::None, p.expires_at_ms())
+    }
+    if old.map(key).ne(fresh.iter().map(key)) { invalidate_counts(); }
+}
+fn invalidate_counts() {
+    COUNTS_EPOCH.fetch_add(1, Ordering::Release);
+}
+thread_local! {
+    static ROOM_COUNTS: std::cell::RefCell<RoomCounts> = Default::default();
+}
+#[derive(Default)]
+struct RoomCounts {
+    epoch: u64,
+    until: u64,
+    rooms: HashMap<String, u64>,
+}
+impl RoomCounts {
+    fn refresh(&mut self, rows: &[PendingApproval], now: u64, epoch: u64) {
+        self.rooms.clear();
+        self.epoch = epoch;
+        self.until = u64::MAX;
+        for row in rows.iter().filter(|p| p.actionable(now)) {
+            *self.rooms.entry(row.room_id().to_owned()).or_default() += 1;
+            self.until = self.until.min(row.expires_at_ms().unwrap_or(u64::MAX));
+        }
+    }
 }
 /// Actionable requests anywhere, for the Agent tab.
 pub fn total() -> u64 {
+    if ROW_COUNT.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
     let now = now_ms();
-    STATE.lock().map_or(0, |s| s.rows.iter().filter(|p| p.actionable(now)).count() as u64)
+    with_snapshot(|snap| snap.rows.iter().filter(|p| p.actionable(now)).count() as u64)
 }
 /// The request raised by the message `event_id` in `room`, if any. In the
 /// room timeline a thread's root message also carries its thread's requests,
 /// because the triggering reply is not shown there.
 pub fn for_event(room: &RoomId, event_id: &str, include_thread_root: bool) -> Option<PendingApproval> {
-    let state = STATE.lock().ok()?;
-    state
-        .rows
-        .iter()
-        .filter(|p| p.room_id() == room.as_str())
-        .find(|p| p.event_id() == event_id || (include_thread_root && p.thread_root() == event_id && p.thread_root() != p.event_id()))
-        .cloned()
+    if ROW_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    with_snapshot(|snap| {
+        let room_str = room.as_str();
+        let direct = snap
+            .by_event
+            .get(room_str)
+            .and_then(|events| events.get(event_id))
+            .copied();
+        let threaded = if include_thread_root {
+            snap.by_thread_root
+                .get(room_str)
+                .and_then(|roots| roots.get(event_id))
+                .copied()
+        } else {
+            None
+        };
+        let idx = match (direct, threaded) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }?;
+        Some(snap.rows[idx].clone())
+    })
 }
 /// Every pending request in `room`, newest first.
 pub fn for_room(room: &RoomId) -> Vec<PendingApproval> {
-    STATE.lock().map_or(Vec::new(), |s| s.rows.iter().filter(|p| p.room_id() == room.as_str()).cloned().collect())
+    if ROW_COUNT.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    with_snapshot(|snap| {
+        snap.by_room
+            .get(room.as_str())
+            .map(|indices| indices.iter().map(|&idx| snap.rows[idx].clone()).collect())
+            .unwrap_or_default()
+    })
 }
 pub fn forget_identity() {
     if let Ok(mut state) = STATE.lock() {
         *state = State::default();
+        invalidate_counts();
     }
 }
 
@@ -711,7 +1062,7 @@ fn decide_error(code: &str) -> &'static str {
         MANAGEMENT_NOT_CONFIGURED => crate::i18n::tr(MANAGEMENT_NOT_CONFIGURED_MESSAGE),
         "approval_request_changed" | "permission_request_changed" => "the request changed; reopen it / 请求已变化，请重新打开",
         "approval_already_decided" => "someone already decided / 已有人决定",
-        "approval_expired" => "the request expired / 请求已过期",
+        "approval_expired" | "approval_timed_out" => crate::i18n::tr("Approval timed out"),
         "resource_owner_required" => "only the resource owner can approve this / 只有资源所有者能批准",
         "encrypted_approval_unavailable" => "the encrypted details have not arrived / 加密详情尚未到达",
         // A local Agent's request that was answered, expired or ended.
@@ -802,6 +1153,17 @@ mod tests {
     }
 
     #[test]
+    fn badge_counts_expire_without_a_poll() {
+        let mut p = PendingApproval { row: row("sap_a", "!a:x", "$reply", true), local: LocalDecision::None };
+        p.row["approval"]["expiresAtMs"] = json!(45);
+        let mut snapshot = RoomCounts::default();
+        snapshot.refresh(&[p.clone(), p.clone()], 44, 1);
+        assert_eq!((snapshot.until, snapshot.rooms["!a:x"]), (45, 2));
+        snapshot.refresh(&[p], 45, 1);
+        assert!(snapshot.rooms.is_empty());
+    }
+
+    #[test]
     fn pending_rows_are_indexed_by_room_event_and_thread_root() {
         let _turn = TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
         forget_identity();
@@ -824,7 +1186,7 @@ mod tests {
         assert!(!has_pending_in_scope("me", "!a:x", "$other"));
         assert!(!has_pending_in_scope("other-account", "!a:x", "$root"));
         assert!(!has_pending_in_scope("me", "!other:x", "$root"));
-        apply_decided(&PendingApprovalDecided { id: "sap_a".into(), decision: "deny".into(), result: Ok(()) });
+        apply_decided(&PendingApprovalDecided { change: Default::default(), id: "sap_a".into(), decision: "deny".into(), result: Ok(()) });
         assert_eq!((count_for_room(&a), total()), (0, 0), "a sent decision no longer counts as pending");
         assert!(!has_pending_in_scope("me", "!a:x", "$root"));
         assert_eq!(for_event(&a, "$reply", false).unwrap().local, LocalDecision::Sent("deny".into()));
@@ -852,7 +1214,7 @@ mod tests {
         assert!(!apply(&mut cx, &answer(vec![row("sap_new", "!a:x", "$reply", true)])));
         assert_eq!(for_event(&a, "$reply", false).unwrap().local, LocalDecision::Sending("approve_once".into()));
         assert_eq!(total(), 0);
-        apply_decided(&PendingApprovalDecided { id: "sap_new".into(), decision: "approve_once".into(), result: Ok(()) });
+        apply_decided(&PendingApprovalDecided { change: Default::default(), id: "sap_new".into(), decision: "approve_once".into(), result: Ok(()) });
         assert_eq!(local_decision("sap_new"), LocalDecision::Sent("approve_once".into()));
         // Once used, the request leaves the list; the next one is a new request.
         assert!(merge_room("me", "!a:x", &json!({"approvals":[row("sap_next", "!a:x", "$reply", true)]}), true));
@@ -860,7 +1222,7 @@ mod tests {
         assert_eq!((next.id(), next.local.clone()), ("sap_next", LocalDecision::None));
         assert_eq!(local_decision("sap_new"), LocalDecision::Sent("approve_once".into()));
         // A failed send makes the request answerable again.
-        apply_decided(&PendingApprovalDecided { id: "sap_next".into(), decision: "deny".into(), result: Err("approval_expired".into()) });
+        apply_decided(&PendingApprovalDecided { change: Default::default(), id: "sap_next".into(), decision: "deny".into(), result: Err("approval_expired".into()) });
         assert!(matches!(local_decision("sap_next"), LocalDecision::Failed(..)));
         forget_identity();
     }
@@ -930,6 +1292,41 @@ mod tests {
     }
 
     #[test]
+    fn fast_and_idle_ticks_share_one_local_read_until_completion_or_cancel() {
+        let _turn = TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let read = LocalReading::begin().unwrap();
+        assert!(LocalReading::begin().is_none());
+        drop(read);
+        assert!(LocalReading::begin().is_some());
+    }
+
+    #[test]
+    fn local_cadence_uses_one_timer_and_backs_off_when_idle_or_unavailable() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let now = std::time::Instant::now();
+        assert!(!cx.global::<LocalCadence>().fast(now));
+        activity(&mut cx);
+        let first = cx.global::<LocalCadence>().timer.0;
+        assert_ne!(first, 0);
+        activity(&mut cx);
+        assert_eq!(cx.global::<LocalCadence>().timer.0, first);
+        assert!(cx.global::<LocalCadence>().fast(now));
+        cx.global::<LocalCadence>().unavailable = true;
+        update_timer(&mut cx, now);
+        activity(&mut cx);
+        assert_eq!(cx.global::<LocalCadence>().timer.0, 0);
+        cx.global::<LocalCadence>().unavailable = false;
+        update_timer(&mut cx, now);
+        assert_ne!(cx.global::<LocalCadence>().timer.0, 0);
+        let end = cx.global::<LocalCadence>().until.unwrap();
+        update_timer(&mut cx, end);
+        assert_eq!(cx.global::<LocalCadence>().timer.0, 0);
+        activity(&mut cx);
+        reset_cadence(&mut cx);
+        assert!(!cx.global::<LocalCadence>().fast(now));
+    }
+
+    #[test]
     fn local_and_pooled_reads_each_replace_only_their_own_requests() {
         let _turn = TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
         forget_identity();
@@ -975,6 +1372,67 @@ mod tests {
         assert!(!decide(&nameless, "approve_once"));
         record_for_test("local:p1", LocalDecision::Sent("deny".into()));
         assert!(!decide(&row, "approve_once"), "answered once is enough");
+        forget_identity();
+    }
+
+    #[test]
+    fn lock_free_snapshot_reads_do_not_block_on_state_mutex_and_bench_100k() {
+        let _turn = TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        forget_identity();
+        {
+            let mut state = STATE.lock().unwrap();
+            state.identity = "me".into();
+            state.rows = (0..32)
+                .map(|i| PendingApproval {
+                    row: row(&format!("sap_{i}"), "!bench:x", &format!("$ev_{i}"), true),
+                    local: LocalDecision::None,
+                })
+                .collect();
+        }
+        let room = RoomId::parse("!bench:x").unwrap();
+        // Hold `STATE` write lock while reading on the UI hot path: would deadlock if any
+        // read acquired `STATE.lock()`.
+        let _held = STATE.lock().unwrap();
+        assert_eq!(for_event(&room, "$ev_7", false).unwrap().id(), "sap_7");
+        assert!(for_event(&room, "$miss", true).is_none());
+        assert_eq!(count_for_room(&room), 32);
+        assert_eq!(room_counts_snapshot().count(&room), 32);
+        assert_eq!(total(), 32);
+        assert_eq!(local_decision("sap_7"), LocalDecision::None);
+
+        let start = std::time::Instant::now();
+        let mut hits = 0usize;
+        for i in 0..100_000usize {
+            if for_event(&room, if i % 10 == 0 { "$ev_7" } else { "$miss" }, true).is_some() {
+                hits += 1;
+            }
+        }
+        let lock_free_elapsed = start.elapsed();
+        assert_eq!(hits, 10_000);
+        drop(_held);
+
+        // Baseline comparison: legacy Mutex::lock + linear Vec scan over the same 32 rows.
+        let baseline_start = std::time::Instant::now();
+        let mut baseline_hits = 0usize;
+        for i in 0..100_000usize {
+            let ev = if i % 10 == 0 { "$ev_7" } else { "$miss" };
+            let found = STATE.lock().ok().and_then(|state| {
+                state
+                    .rows
+                    .iter()
+                    .filter(|p| p.room_id() == room.as_str())
+                    .find(|p| p.event_id() == ev || (p.thread_root() == ev && p.thread_root() != p.event_id()))
+                    .cloned()
+            });
+            if found.is_some() {
+                baseline_hits += 1;
+            }
+        }
+        let baseline_elapsed = baseline_start.elapsed();
+        assert_eq!(baseline_hits, 10_000);
+        eprintln!(
+            "pending_approvals 100k lookups (32 active rows): before(Mutex+linear)={baseline_elapsed:?} after(lock-free+O(1))={lock_free_elapsed:?}"
+        );
         forget_identity();
     }
 }

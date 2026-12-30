@@ -442,6 +442,10 @@ impl Active {
         })
     }
     async fn renew(&mut self) -> Result<(), NativeError> {
+        let mut trace = {
+            let held = self.live.lease.borrow();
+            io::RenewalTrace::new(&held.lease.authority, held.until)
+        };
         let (b, p, state) = self.live.proof().await?;
         if self.renewal.is_none() {
             let mut random = [0_u8; 16];
@@ -469,6 +473,7 @@ impl Active {
         // A lost response may already have advanced the server. Retry the same
         // original renewal, never create another id for an uncertain request.
         let input = self.renewal.as_ref().ok_or_else(invalid)?.clone();
+        trace.mark("upload");
         let sent = Instant::now();
         let (b, reply): (Bound, Timed<io::ActivityReply>) = self
             .live
@@ -480,6 +485,7 @@ impl Active {
                 state.lease.expires_at_ms,
             )
             .await?;
+        trace.mark("validate");
         let next = Lease::new(
             &self.live.authority,
             reply.value.activity,
@@ -496,6 +502,7 @@ impl Active {
         // The lease it granted first, so a step that reads no renewal left
         // without its answer reads the epoch that renewal moved to.
         self.send.send_replace(next);
+        trace.mark("applied");
         self.renewal = None;
         self.live
             .renewing
@@ -508,6 +515,16 @@ impl Active {
         future: impl std::future::Future<Output = Result<T, NativeError>>,
     ) -> Result<T, NativeError> {
         wait(self, cancel, future).await
+    }
+    /// Intake and preparation each lead to more work under this lease.
+    /// Settle a renewal that overlaps their success before the next step.
+    /// A terminal provider answer still returns immediately via `wait`.
+    pub async fn wait_for_intake<T>(
+        &mut self,
+        cancel: &mut watch::Receiver<bool>,
+        future: impl std::future::Future<Output = Result<T, NativeError>>,
+    ) -> Result<T, NativeError> {
+        wait_step(self, cancel, future, Completion::SettleRenewal).await
     }
     /// An intake commit takes its proof only after any pending renewal has
     /// settled. The lease cannot move while the store holds that proof.
@@ -561,6 +578,10 @@ trait LeaseDriver: Send {
     fn wall_end_ms(&self) -> Option<u64> {
         None
     }
+    // A previous wait may have returned while a renewal was unanswered.
+    fn pending_renewal(&self) -> bool {
+        false
+    }
     fn transient(&self, error: &NativeError) -> bool;
     fn renew(&mut self) -> impl std::future::Future<Output = Result<(), NativeError>> + Send;
 }
@@ -593,6 +614,7 @@ mod tests {
             /// stays made ready and without its answer, as `Active::renew`
             /// leaves it after any failure.
             lost_after: Option<Duration>,
+            refuse: bool,
             /// How many times the renewal was sent.
             sends: u32,
         }
@@ -606,11 +628,15 @@ mod tests {
                     sent: Arc::default(),
                     answer_after: Duration::from_millis(200),
                     lost_after: None,
+                    refuse: false,
                     sends: 0,
                 }
             }
         }
         impl LeaseDriver for Renewing {
+            fn pending_renewal(&self) -> bool {
+                self.sent.load(Ordering::SeqCst)
+            }
             fn times(&self) -> (Instant, Instant) {
                 (self.until, self.renew_at)
             }
@@ -620,6 +646,10 @@ mod tests {
             }
             async fn renew(&mut self) -> Result<(), NativeError> {
                 self.sends += 1;
+                if self.refuse {
+                    tokio::time::sleep(self.answer_after).await;
+                    return Err(failure(409, io::EPOCH_REPLACED));
+                }
                 if !self.sent.swap(true, Ordering::SeqCst) {
                     self.server.fetch_add(1, Ordering::SeqCst);
                 }
@@ -737,6 +767,174 @@ mod tests {
             assert_eq!(asks.load(Ordering::SeqCst), 2);
             assert_eq!(server.load(Ordering::SeqCst), 2, "the renewal sent again moved no epoch");
         }
+        #[tokio::test(start_paused = true)]
+        async fn an_ack_without_a_due_renewal_returns_immediately() {
+            let (_send, mut cancel) = watch::channel(false);
+            let mut driver = Renewing::due_in(Duration::from_secs(10));
+            let value = wait_step(&mut driver, &mut cancel, async { Ok(17) }, Completion::SettleRenewal)
+                .await
+                .unwrap();
+            assert_eq!(value, 17);
+            assert_eq!(driver.sends, 0);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn intake_settles_an_unanswered_renewal_inherited_from_an_ordinary_wait() {
+            let (_send, mut cancel) = watch::channel(false);
+            let mut driver = Renewing::due_in(Duration::ZERO);
+            wait(&mut driver, &mut cancel, async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok(())
+            }).await.unwrap();
+            assert!(driver.pending_renewal());
+            wait_step(&mut driver, &mut cancel, async { Ok(()) }, Completion::SettleRenewal)
+                .await.unwrap();
+            assert_eq!(driver.sends, 2);
+            assert_eq!(driver.server.load(Ordering::SeqCst), 2);
+            assert_eq!(driver.here.load(Ordering::SeqCst), 2);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn renewal_first_leaves_the_original_ack_running() {
+            let (_send, mut cancel) = watch::channel(false);
+            let mut driver = Renewing::due_in(Duration::ZERO);
+            let here = driver.here.clone();
+            let ack = async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                Ok(here.load(Ordering::SeqCst))
+            };
+            let epoch = wait_step(&mut driver, &mut cancel, ack, Completion::SettleRenewal)
+                .await.unwrap();
+            assert_eq!(epoch, 2);
+            assert_eq!(driver.sends, 1);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn refused_ack_does_not_wait_for_a_pending_renewal() {
+            let (_send, mut cancel) = watch::channel(false);
+            let mut driver = Renewing::due_in(Duration::ZERO);
+            let ack = async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Err::<(), _>(failure(409, io::EPOCH_REPLACED))
+            };
+            let error = wait_step(&mut driver, &mut cancel, ack, Completion::SettleRenewal)
+                .await.unwrap_err();
+            assert_eq!(error.code, io::EPOCH_REPLACED);
+            assert_eq!(driver.sends, 1);
+            assert_eq!(driver.here.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn ack_first_keeps_the_original_renewal_until_its_answer() {
+            let (_send, mut cancel) = watch::channel(false);
+            let mut driver = Renewing::due_in(Duration::ZERO);
+            let ack = async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok(17)
+            };
+            let value = wait_step(&mut driver, &mut cancel, ack, Completion::SettleRenewal)
+                .await
+                .unwrap();
+            assert_eq!(value, 17);
+            assert_eq!(driver.sends, 1);
+            assert_eq!(driver.server.load(Ordering::SeqCst), 2);
+            assert_eq!(driver.here.load(Ordering::SeqCst), 2);
+            assert!(!driver.sent.load(Ordering::SeqCst));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn ack_during_backoff_waits_for_the_same_renewal_without_replaying_work() {
+            let (_send, mut cancel) = watch::channel(false);
+            let mut driver = Renewing::due_in(Duration::ZERO);
+            driver.lost_after = Some(Duration::from_millis(10));
+            let ack = async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok(17)
+            };
+            let value = wait_step(&mut driver, &mut cancel, ack, Completion::SettleRenewal)
+                .await
+                .unwrap();
+            assert_eq!(value, 17);
+            assert_eq!(driver.sends, 2);
+            assert_eq!(driver.server.load(Ordering::SeqCst), 2);
+            assert_eq!(driver.here.load(Ordering::SeqCst), 2);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_decided_renewal_refusal_wins_over_a_saved_ack() {
+            let (_send, mut cancel) = watch::channel(false);
+            let mut driver = Renewing::due_in(Duration::ZERO);
+            driver.refuse = true;
+            let ack = async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok(())
+            };
+            let error = wait_step(&mut driver, &mut cancel, ack, Completion::SettleRenewal)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, io::EPOCH_REPLACED);
+            assert_eq!(driver.sends, 1);
+            assert_eq!(driver.here.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn cancellation_stops_an_ack_waiting_for_renewal() {
+            let (send, mut cancel) = watch::channel(false);
+            let mut driver = Renewing::due_in(Duration::ZERO);
+            let ack = async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                send.send(true).unwrap();
+                Ok(())
+            };
+            let error = wait_step(&mut driver, &mut cancel, ack, Completion::SettleRenewal)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "shared_execution_closed");
+            assert_eq!(driver.sends, 1);
+            assert_eq!(driver.here.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_saved_ack_cannot_outlive_the_held_lease() {
+            let (_send, mut cancel) = watch::channel(false);
+            let mut driver = Renewing::due_in(Duration::ZERO);
+            driver.until = tokio::time::Instant::now().into_std() + Duration::from_millis(100);
+            let ack = async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok(())
+            };
+            let error = wait_step(&mut driver, &mut cancel, ack, Completion::SettleRenewal)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "shared_execution_expired");
+            assert_eq!(driver.sends, 1);
+            assert_eq!(driver.here.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn input_read_is_kept_and_committed_once_under_the_renewed_epoch() {
+            let (_send, mut cancel) = watch::channel(false);
+            let mut driver = Renewing::due_in(Duration::ZERO);
+            let here = driver.here.clone();
+            let writes = AtomicU32::new(0);
+            let read = async {
+                let epoch = here.load(Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok((epoch, String::from("original input")))
+            };
+            let (read_epoch, text) = wait_step(&mut driver, &mut cancel, read, Completion::SettleRenewal)
+                .await
+                .unwrap();
+            let committed = intake_unrenewed(&mut driver, &mut cancel, async {
+                writes.fetch_add(1, Ordering::SeqCst);
+                Ok((here.load(Ordering::SeqCst), text))
+            }).await.unwrap();
+            assert_eq!(read_epoch, 1);
+            assert_eq!(committed, (2, String::from("original input")));
+            assert_eq!(writes.load(Ordering::SeqCst), 1);
+            assert_eq!(driver.sends, 1);
+        }
+
         #[tokio::test(start_paused = true)]
         async fn claude_work_intake_uses_current_epoch_after_renewal() {
             let (_send, mut cancel) = watch::channel(false);
@@ -1210,6 +1408,9 @@ mod tests {
     }
 }
 impl LeaseDriver for Active {
+    fn pending_renewal(&self) -> bool {
+        self.renewal.is_some()
+    }
     fn times(&self) -> (Instant, Instant) {
         let state = self.live.state();
         (state.until, state.renew_at)
@@ -1229,6 +1430,25 @@ async fn wait<T>(
     cancel: &mut watch::Receiver<bool>,
     future: impl std::future::Future<Output = Result<T, NativeError>>,
 ) -> Result<T, NativeError> {
+    wait_step(driver, cancel, future, Completion::Immediate).await
+}
+
+#[derive(Clone, Copy)]
+enum Completion {
+    Immediate,
+    SettleRenewal,
+}
+
+async fn wait_step<T>(
+    driver: &mut impl LeaseDriver,
+    cancel: &mut watch::Receiver<bool>,
+    future: impl std::future::Future<Output = Result<T, NativeError>>,
+    completion: Completion,
+) -> Result<T, NativeError> {
+    // A poll result can contain the entire work item. Allocate only if
+    // the exchange wins the race, keeping ordinary provider waits small.
+    let mut accepted = None;
+    let mut retrying = driver.pending_renewal();
     tokio::pin!(future);
     let mut retry_at = Instant::now();
     let mut look = Instant::now();
@@ -1239,7 +1459,13 @@ async fn wait<T>(
         let (until, wake) = driver.times();
         let wall_end_ms = driver.wall_end_ms();
         tokio::select! {biased;
-            result = &mut future => return result,
+            result = &mut future, if accepted.is_none() => {
+                if retrying && matches!(completion, Completion::SettleRenewal) {
+                    accepted = Some(Box::new(result?));
+                    continue;
+                }
+                return result;
+            }
             _ = cancel.changed() => return Err(failure(409, "shared_execution_closed")),
             _ = tokio::time::sleep_until(until.into()) => return Err(lapsed(wall_end_ms)),
             // The wall clock counts a sleep of the computer (`io::wall_look`).
@@ -1253,12 +1479,31 @@ async fn wait<T>(
         }
         // Renewal IO can take most of a lease. Continue polling the SAME
         // provider future while credentials refresh or a reply is retried.
-        let renewed = tokio::select! {biased;
-            result = &mut future => return result,
-            _ = cancel.changed() => return Err(failure(409, "shared_execution_closed")),
-            _ = tokio::time::sleep_until(until.into()) => return Err(lapsed(wall_end_ms)),
-            result = driver.renew() => result,
+        let renewed = {
+            let renewal = driver.renew();
+            tokio::pin!(renewal);
+            loop {
+                tokio::select! {biased;
+                    result = &mut future, if accepted.is_none() => {
+                        if matches!(completion, Completion::Immediate) {
+                            return result;
+                        }
+                        // Never poll the completed exchange again. Keep this exact
+                        // renewal future, including its response and proof.
+                        accepted = Some(Box::new(result?));
+                    }
+                    _ = cancel.changed() => return Err(failure(409, "shared_execution_closed")),
+                    _ = tokio::time::sleep_until(until.into()) => return Err(lapsed(wall_end_ms)),
+                    _ = tokio::time::sleep_until(look.into()), if wall_end_ms.is_some() => {
+                        if let Some(end) = wall_end_ms {
+                            io::wall_look(&mut look, until, end)?;
+                        }
+                    }
+                    result = &mut renewal => break result,
+                }
+            }
         };
+        retrying = renewed.is_err();
         if let Err(error) = renewed {
             if !driver.transient(&error) {
                 return Err(error);
@@ -1273,6 +1518,8 @@ async fn wait<T>(
                 "Claude continues reading during transient renewal failure"
             );
             retry_at = Instant::now() + Duration::from_millis(500);
+        } else if let Some(value) = accepted {
+            return Ok(*value);
         }
     }
 }

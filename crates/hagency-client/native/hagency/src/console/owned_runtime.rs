@@ -1,4 +1,6 @@
 //! Explicit owner-started, chat-only Codex host. No legacy execution fallback.
+#[cfg(test)]
+use super::owned_agents::ledger_path;
 mod drain;
 mod idle_turns;
 pub(in crate::console) mod messages;
@@ -7,7 +9,7 @@ mod encrypted_context;
 mod provider_custody;
 pub(in crate::console) mod questions;
 mod roles;
-mod room_tools;
+pub(in crate::console) mod room_tools;
 pub(in crate::console) mod run_controls;
 mod service;
 pub(super) use service::ServiceRestart;
@@ -21,7 +23,7 @@ use super::{
         DeviceOperation as Op, DeviceResponse as Response, HistorySnapshot, Lease, LeaseRef,
         MAX_LEASE_TTL_MS, Outcome, Takeover,
     },
-    owned_agents::{ledger_path, profile_identity},
+    owned_agents::{LedgerCache, profile_identity},
     server_login::OwnerOperation,
 };
 use hagency_agent_local::{
@@ -103,7 +105,12 @@ fn current_runtime_state(bytes: &[u8], identity: &str) -> Result<Option<serde_js
     if version != u64::from(RUNTIME_STATE_VERSION) { return Err(RuntimeError::Profile); }
     Ok(Some(value))
 }
-fn intent_location(
+// A long-lived worker owns its connection independently of short console reads.
+async fn open_worker_ledger(path: PathBuf, owner: String, profile: String) -> Result<Ledger, RuntimeError> {
+    tokio::task::spawn_blocking(move || local(Ledger::open_scoped(path, &owner, &profile)))
+        .await.map_err(|_| RuntimeError::Ledger)?
+}
+async fn intent_location(
     console: &Console,
     device: &AuthorizedDevice,
 ) -> Result<(PathBuf, String), RuntimeError> {
@@ -112,22 +119,13 @@ fn intent_location(
         .server_login
         .state_directory()
         .ok_or(RuntimeError::Profile)?;
-    let path = ledger_path(
-        &root,
-        device.origin(),
-        device.issuer(),
-        device.subject(),
-        device.owner_mxid(),
-    )
-    .map_err(|_| RuntimeError::Profile)?;
-    let identity = profile_identity(
-        device.origin(),
-        device.issuer(),
-        device.subject(),
-        device.owner_mxid(),
-    )
-    .map_err(|_| RuntimeError::Authorization)?;
-    Ok((path.with_file_name("runtime-intents.json"), identity))
+    let cache = console.0.owned_runtime.ledger.clone();
+    let device = device.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = cache.open(&root, device.origin(), device.issuer(), device.subject(), device.owner_mxid())
+            .map_err(|_| RuntimeError::Profile)?;
+        Ok((db.path.with_file_name("runtime-intents.json"), db.digest.clone()))
+    }).await.map_err(|_| RuntimeError::Profile)?
 }
 fn read_intents(path: &std::path::Path, identity: &str) -> Result<RuntimeIntents, RuntimeError> {
     use std::io::Read;
@@ -238,7 +236,7 @@ fn change_intent_checked(
     hagency_store::private::replace(path, &bytes)
         .map_err(|error| runtime_store_error("write_runtime_intents", error))
 }
-fn verify_recovery_intent(
+async fn verify_recovery_intent(
     console: &Console,
     device: &AuthorizedDevice,
     config: &StartConfig,
@@ -249,7 +247,7 @@ fn verify_recovery_intent(
     match (&config.recovery_device_id, &config.recovery_consent_id) {
         (None, None) => Ok(()),
         (Some(expected_device), Some(consent)) if expected_device == device.device_id() => {
-            let (path, identity) = intent_location(console, device)?;
+            let (path, identity) = intent_location(console, device).await?;
 
             let valid = read_intents(&path, &identity)?.intents.iter().any(|v| {
                 v.agent_id == config.agent_id
@@ -289,13 +287,13 @@ fn new_consent_id() -> Result<String, RuntimeError> {
     getrandom::fill(&mut bytes).map_err(|_| RuntimeError::Profile)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
-fn save_intent(
+async fn save_intent(
     console: &Console,
     device: &AuthorizedDevice,
     config: &StartConfig,
 ) -> Result<(), RuntimeError> {
 
-    let (path, identity) = intent_location(console, device)?;
+    let (path, identity) = intent_location(console, device).await?;
     change_intent_checked(
         &path,
         &identity,
@@ -349,14 +347,19 @@ pub(super) enum RuntimeError {
     StorageUnavailable,
     #[error("the current request is no longer executable")]
     Request,
-    #[error("invalid or expired tool approval")]
+    #[error("invalid tool approval")]
     Approval,
+    #[error("Approval timed out")]
+    ApprovalExpired,
     #[error("complete owner ledger recovery required")]
     LedgerRecovery,
     #[error("runtime stopped")]
     Stopped,
 }
 pub(super) const STORAGE_UNAVAILABLE: &str = "storage_unavailable";
+const AGENT_EMPTY_REPLY: &str = "agent_empty_reply";
+const AGENT_REPLY_TOO_LARGE: &str = "agent_reply_too_large";
+const MAX_REPLY_BYTES: usize = 65_536;
 fn server_storage_unavailable(status: u16, code: &str) -> bool {
     status == 503 && code == STORAGE_UNAVAILABLE
 }
@@ -465,6 +468,7 @@ struct BindingHandle {
     status: watch::Receiver<RuntimeStatus>,
 }
 struct BindingWork {
+    checks: StartupChecks,
     config: StartConfig,
     cancel: watch::Sender<bool>,
     receiver: watch::Receiver<bool>,
@@ -483,7 +487,11 @@ impl Drop for BindingExit {
         });
     }
 }
+#[cfg(test)]
 fn binding_work(config: StartConfig) -> (BindingWork, BindingHandle, RuntimeStatus) {
+    binding_work_in_batch(config, StartupChecks::default())
+}
+fn binding_work_in_batch(config: StartConfig, checks: StartupChecks) -> (BindingWork, BindingHandle, RuntimeStatus) {
     let (cancel, receiver) = watch::channel(false);
     let mut status =
         RuntimeStatus::new(&config.agent_id, "checking_provider", None).with_capabilities(&config);
@@ -491,6 +499,7 @@ fn binding_work(config: StartConfig) -> (BindingWork, BindingHandle, RuntimeStat
     let (sender, rx) = watch::channel(status.clone());
     (
         BindingWork {
+            checks,
             config,
             cancel: cancel.clone(),
             receiver,
@@ -550,7 +559,6 @@ impl Entry {
         let proposal = &slot.view.proposal;
         if slot.view.args_digest != digest
             || &slot.device != pin
-            || proposal.expires <= at
             || slot.pending.is_closed()
             || proposal.scope.agent != agent
             || !self.binding_active(&proposal.scope.binding)
@@ -562,6 +570,9 @@ impl Entry {
             })
         {
             return Err(RuntimeError::Approval);
+        }
+        if proposal.expires <= at {
+            return Err(RuntimeError::ApprovalExpired);
         }
         Ok(self
             .approvals
@@ -612,6 +623,7 @@ fn lock_runtime_state(file: &std::fs::File, stage: &'static str) -> Result<(),Ru
 }
 #[derive(Default, Clone)]
 pub(super) struct OwnedRuntime {
+    pub(super) ledger: LedgerCache,
     tasks: TaskCustody,
     entries: Arc<Mutex<BTreeMap<String, Entry>>>,
     services: Arc<Mutex<BTreeMap<String, service::ServiceEntry>>>,
@@ -723,7 +735,7 @@ impl OwnedRuntime {
     ) -> Result<Vec<RuntimeIntent>, RuntimeError> {
         let device = console.authorized_device().await.map_err(device_error)?;
         device.bearer().map_err(|_| RuntimeError::Authorization)?;
-        let (path, identity) = intent_location(console, &device)?;
+        let (path, identity) = intent_location(console, &device).await?;
         Ok(intents_for_device(
             read_intents(&path, &identity)?,
             device.device_id(),
@@ -745,7 +757,16 @@ impl OwnedRuntime {
         &self,
         console: Console,
         _cookie: &str,
+        config: StartConfig,
+    ) -> Result<RuntimeStatus, RuntimeError> {
+        self.start_in_batch(console, config, StartupChecks::default()).await
+    }
+
+    async fn start_in_batch(
+        &self,
+        console: Console,
         mut config: StartConfig,
+        checks: StartupChecks,
     ) -> Result<RuntimeStatus, RuntimeError> {
         let _activity = self.tasks.enter().map_err(|_| RuntimeError::Stopped)?;
         runtime::validate(&config.profile, &config.credential_ref)
@@ -831,14 +852,6 @@ impl OwnedRuntime {
             .server_login
             .state_directory()
             .ok_or(RuntimeError::Profile)?;
-        let path = ledger_path(
-            &root,
-            device.origin(),
-            device.issuer(),
-            device.subject(),
-            device.owner_mxid(),
-        )
-        .map_err(|_| RuntimeError::Profile)?;
         // Paths are owner-specific, and must be initialized by the owner. A
         // caller cannot silently repurpose ~/.codex or another owner's login.
         let expected = super::owner_provider::external::paths_for_reference(
@@ -857,17 +870,6 @@ impl OwnedRuntime {
         {
             return Err(RuntimeError::Profile);
         }
-        let mut ledger = Ledger::open_scoped(
-            &path,
-            device.owner_mxid(),
-            &profile_identity(
-                device.origin(),
-                device.issuer(),
-                device.subject(),
-                device.owner_mxid(),
-            )
-            .map_err(|_| RuntimeError::Authorization)?,
-        ).map_err(|error| runtime_ledger_error("open_agent_runtime_ledger", error))?;
         let scope = Scope {
             agent: config.agent_id.clone(),
             binding: binding.id,
@@ -875,8 +877,16 @@ impl OwnedRuntime {
             requester: device.owner_mxid().into(),
             thread: "runtime-profile-validation".into(),
         };
-        local(ledger.register_binding(device.owner_mxid(), &scope))?;
-        match ledger.model_profile(&scope).map_err(|error|runtime_ledger_error("read_agent_model_profile",error))? {
+        let cache = self.ledger.clone();
+        let auth = device.clone();
+        let (path, profile) = tokio::task::spawn_blocking(move || {
+            let mut db = cache.open(&root, auth.origin(), auth.issuer(), auth.subject(), auth.owner_mxid())
+                .map_err(|_| RuntimeError::Profile)?;
+            local(db.ledger.register_binding(auth.owner_mxid(), &scope))?;
+            let profile = db.ledger.model_profile(&scope).map_err(|error|runtime_ledger_error("read_agent_model_profile",error))?;
+            Ok::<_, RuntimeError>((db.path.clone(), profile))
+        }).await.map_err(|_| RuntimeError::Ledger)??;
+        match profile {
             Some(p)
                 if p.model == config.profile.model
                     && p.workspace_root == config.profile.cwd.to_string_lossy()
@@ -889,7 +899,7 @@ impl OwnedRuntime {
         let key = identity(&device, &config.agent_id);
         let mut entries = self.entries_for(&device).await?;
         self.tasks.check_open().map_err(|_| RuntimeError::Stopped)?;
-        verify_recovery_intent(&console, &device, &config)?;
+        verify_recovery_intent(&console, &device, &config).await?;
         if let Some(entry) = entries
             .get_mut(&key)
             .filter(|entry| !entry.task.is_finished() && !*entry.cancel.borrow())
@@ -900,9 +910,9 @@ impl OwnedRuntime {
             if entry.binding_active(&config.binding_id) {
                 return Err(RuntimeError::AlreadyActive);
             }
-            save_intent(&console, &device, &config)?;
+            save_intent(&console, &device, &config).await?;
             let id = config.binding_id.clone();
-            let (work, handle, status) = binding_work(config);
+            let (work, handle, status) = binding_work_in_batch(config, checks);
             entry
                 .commands
                 .send(work)
@@ -911,10 +921,10 @@ impl OwnedRuntime {
             return Ok(status);
         }
         let process_lock = lock_agent(&path, &config.agent_id)?;
-        save_intent(&console, &device, &config)?;
+        save_intent(&console, &device, &config).await?;
         let agent = config.agent_id.clone();
         let binding = config.binding_id.clone();
-        let (initial, handle, status) = binding_work(config);
+        let (initial, handle, status) = binding_work_in_batch(config, checks);
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (cancel, receiver) = watch::channel(false);
         let (sender, status_receiver) =
@@ -1097,13 +1107,16 @@ impl OwnedRuntime {
         let device = console.authorized_device().await.map_err(device_error)?;
         let entries = self.entries.lock().await;
         device.bearer().map_err(|_| RuntimeError::Authorization)?;
+        Self::status_for(&entries, &device, agent)
+    }
+    fn status_for(entries: &BTreeMap<String, Entry>, device: &AuthorizedDevice, agent: &str) -> Result<Option<RuntimeStatus>, RuntimeError> {
         if entries
-            .get(&identity(&device, agent))
-            .is_some_and(|entry| entry.device != DevicePin::from(&device))
+            .get(&identity(device, agent))
+            .is_some_and(|entry| entry.device != DevicePin::from(device))
         {
             return Err(RuntimeError::Authorization);
         }
-        Ok(entries.get(&identity(&device, agent)).map(|e| {
+        Ok(entries.get(&identity(device, agent)).map(|e| {
             let mut status = e.status.borrow().clone();
             if e.task.is_finished() && status.phase != "stopped" {
                 status.phase = "stopped";
@@ -1139,7 +1152,7 @@ impl OwnedRuntime {
         let mut receiver = {
             let mut entries = self.entries.lock().await;
             device.bearer().map_err(|_| RuntimeError::Authorization)?;
-            let (path, profile_id) = intent_location(console, &device)?;
+            let (path, profile_id) = intent_location(console, &device).await?;
             change_intent(&path, &profile_id, agent, binding, None)?;
             let Some(entry) = entries.get_mut(&identity(&device, agent)) else {
                 return Ok(());
@@ -1286,6 +1299,7 @@ impl OwnedRuntime {
             }
         }
         let _ = self.tasks.settle().await;
+        self.ledger.clear().await;
     }
 }
 async fn canceled(receiver: &mut watch::Receiver<bool>) {
@@ -2039,8 +2053,113 @@ async fn post_acquire_coverage<T: Transport>(
     }
     Ok(covered)
 }
+// One discovery pass for one Agent. Never put a live provider or a room
+// authorization here: a real dispatch must open its own ledger scope, resume
+// its own context and apply the current approval mode.
+#[derive(Clone, Default)]
+struct StartupChecks(Arc<Mutex<Option<VerifiedProvider>>>);
+
+struct VerifiedProvider {
+    host: Arc<()>,
+    agent: String,
+    profile: Profile,
+    reference: String,
+    checked: Instant,
+}
+
+impl VerifiedProvider {
+    fn new(host: &Arc<()>, config: &StartConfig) -> Self {
+        Self {
+            host: host.clone(),
+            agent: config.agent_id.clone(),
+            profile: config.profile.clone(),
+            reference: config.credential_ref.clone(),
+            checked: Instant::now(),
+        }
+    }
+
+    fn covers(&self, host: &Arc<()>, config: &StartConfig, now: Instant) -> bool {
+        // A lease recovery wait can outlive the original account check.
+        Arc::ptr_eq(&self.host, host)
+            && now.duration_since(self.checked) < Duration::from_secs(30)
+            && self.agent == config.agent_id
+            && self.profile == config.profile
+            && self.reference == config.credential_ref
+    }
+}
+
+impl StartupChecks {
+    async fn verify(
+        &self,
+        host: &Arc<()>,
+        config: &StartConfig,
+        tasks: &TaskCustody,
+        cancel: &mut watch::Receiver<bool>,
+        spawn_error: RuntimeError,
+    ) -> Result<(), RuntimeError> {
+        // Serialize just this batch's identical handshakes, including a
+        // refresh after a long lease wait. Failed checks never earn reuse.
+        let mut last = tokio::select! {biased;
+            _ = canceled(cancel) => return Err(RuntimeError::Stopped),
+            guard = self.0.lock() => guard,
+        };
+        if last.as_ref().is_some_and(|check| check.covers(host, config, Instant::now())) {
+            return Ok(());
+        }
+        *last = None;
+        let mut provider = tokio::select! {biased;
+            _ = canceled(cancel) => return Err(RuntimeError::Stopped),
+            p = provider_custody::Provider::capture(tasks, provider_custody::spawn(&config.profile, &config.credential_ref)) => p.map_err(|_| spawn_error)?,
+        };
+        let checked = tokio::select! {biased;
+            _ = canceled(cancel) => Err(RuntimeError::Stopped),
+            r = async {
+                provider.session.initialize().await?;
+                provider.session.verify_host_environment().await?;
+                provider.session.require_local_account().await
+            } => r.map_err(|error| startup_check_failure(&error)),
+        };
+        provider.stop().await.map_err(|_| RuntimeError::Provider)?;
+        checked?;
+        *last = Some(VerifiedProvider::new(host, config));
+        Ok(())
+    }
+}
+
+type BoxedFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+#[allow(clippy::too_many_arguments)]
+fn run_host_boxed(
+    console: Console,
+    device: AuthorizedDevice,
+    path: PathBuf,
+    initial: BindingWork,
+    commands: mpsc::UnboundedReceiver<BindingWork>,
+    cancel: watch::Receiver<bool>,
+    stop: watch::Sender<bool>,
+    status: watch::Sender<RuntimeStatus>,
+) -> BoxedFuture<'static, Result<(), RuntimeError>> {
+    Box::pin(run_host_inner(
+        console, device, path, initial, commands, cancel, stop, status,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_host(
+    console: Console,
+    device: AuthorizedDevice,
+    path: PathBuf,
+    initial: BindingWork,
+    commands: mpsc::UnboundedReceiver<BindingWork>,
+    cancel: watch::Receiver<bool>,
+    stop: watch::Sender<bool>,
+    status: watch::Sender<RuntimeStatus>,
+) -> Result<(), RuntimeError> {
+    run_host_boxed(console, device, path, initial, commands, cancel, stop, status).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_host_inner(
     console: Console,
     device: AuthorizedDevice,
     path: PathBuf,
@@ -2066,13 +2185,11 @@ async fn run_host(
     let agent = initial.config.agent_id.clone();
     // Verify the owner's dedicated provider before any acquisition or explicit
     // takeover can disrupt an existing device. This is account/config only.
-    let mut provider = tokio::select! {biased;_=canceled(&mut cancel)=>return Err(RuntimeError::Stopped),p=provider_custody::Provider::capture(&provider_tasks,provider_custody::spawn(&initial.config.profile,&initial.config.credential_ref))=>p.map_err(|_|RuntimeError::Provider)?};
-    let checked = tokio::select! {biased;_=canceled(&mut cancel)=>Err(RuntimeError::Stopped),r=async {provider.session.initialize().await?;provider.session.verify_host_environment().await?;provider.session.require_local_account().await}=>r.map_err(|error|startup_check_failure(&error))};
-    provider.stop().await.map_err(|_| RuntimeError::Provider)?;
-    checked?;
-    let mut ledger = Ledger::open_scoped(&path, &owner, &profile_id)
-        .map_err(|error|runtime_ledger_error("open_agent_runtime_ledger",error))?;
-    let (lease, history_snapshot, pre_covered) = acquire_for_start(
+    // A new host always checks before acquiring, even in the same discovery pass.
+    let host = Arc::new(());
+    initial.checks.verify(&host, &initial.config, &provider_tasks, &mut cancel, RuntimeError::Provider).await?;
+    let mut ledger = open_worker_ledger(path.clone(), owner.clone(), profile_id.clone()).await?;
+    let (lease, history_snapshot, pre_covered) = Box::pin(acquire_for_start(
         &transport,
         &mut ledger,
         &owner,
@@ -2081,9 +2198,8 @@ async fn run_host(
         &status,
         &initial.status,
         RecoveryLeaseWait::default(),
-    )
+    ))
     .await?;
-    drop(ledger);
     // A bounded recovery wait may outlive the initial device snapshot. Acquire
     // used a fresh bearer; heartbeat must begin from that current capability,
     // while preserving the original immutable identity/generation fence.
@@ -2104,14 +2220,14 @@ async fn run_host(
     ));
     let _heartbeat_guard = AbortHeartbeat(monitor.abort_handle());
     let result=async {
-        let mut ledger=local(Ledger::open_scoped(&path,&owner,&profile_id))?;
-        let post_covered=post_acquire_coverage(&transport,&mut ledger,&owner,&agent,&history_snapshot,&mut cancel).await?;
+        let post_covered=Box::pin(post_acquire_coverage(&transport,&mut ledger,&owner,&agent,&history_snapshot,&mut cancel)).await?;
         let models_allowed=pre_covered && post_covered;
         local(ledger.recover_agent_executions(&owner,&agent))?;
         drop(ledger);
         status.send_replace(RuntimeStatus::new(&agent,if models_allowed{"online"}else{"ledger_recovery_required"},if models_allowed{None}else{Some("ledger_recovery_required")}));
-        supervise_bindings(initial,commands,&mut cancel,|work| {
+        Box::pin(supervise_bindings(initial,commands,&mut cancel,|work| {
             let transport=transport.clone();let owner=owner.clone();let profile_id=profile_id.clone();let path=path.clone();let reference=reference.clone();
+            let host=host.clone();
             let provider_tasks=provider_tasks.clone();
             let completion=provider_tasks.checked();
             tokio::spawn(async move {
@@ -2119,19 +2235,19 @@ async fn run_host(
                 let Ok(completion)=completion else {return;};
                 let mut work=work;
                 let result=async {
-                    let mut provider=tokio::select! {biased;_=canceled(&mut work.receiver)=>return Err(RuntimeError::Stopped),p=provider_custody::Provider::capture(&provider_tasks,provider_custody::spawn(&work.config.profile,&work.config.credential_ref))=>p.map_err(|_|RuntimeError::Profile)?};
-                    let checked=tokio::select! {biased;_=canceled(&mut work.receiver)=>Err(RuntimeError::Stopped),r=async {provider.session.initialize().await?;provider.session.verify_host_environment().await?;provider.session.require_local_account().await}=>r.map_err(|error|startup_check_failure(&error))};
-                    provider.stop().await.map_err(|_|RuntimeError::Provider)?;checked?;
-                    let mut ledger=local(Ledger::open_scoped(&path,&owner,&profile_id))?;
+                    let checks=work.checks;
+                    Box::pin(checks.verify(&host,&work.config,&provider_tasks,&mut work.receiver,RuntimeError::Profile)).await?;
+                    drop(checks);
+                    let mut ledger=open_worker_ledger(path,owner.clone(),profile_id).await?;
                     let mut ready=RuntimeStatus::new(&work.config.agent_id,if models_allowed {if work.config.shared_workspace {"online"} else {"online_chat_only"}} else {"ledger_recovery_required"},if models_allowed{None}else{Some("ledger_recovery_required")}).with_capabilities(&work.config);ready.binding_id=Some(work.config.binding_id.clone());work.status.send_replace(ready);
-                    if models_allowed && (work.config.owner_direct || transport.supports_group_crypto()) {e2ee::prepare(&transport,&reference,&work.config,&mut work.receiver).await;}
-                    execution_loop_with_gate(&transport,&owner,&mut ledger,&work.config,&reference,&mut work.receiver,&work.status,models_allowed).await
+                    if models_allowed && (work.config.owner_direct || transport.supports_group_crypto()) {Box::pin(e2ee::prepare(&transport,&reference,&work.config,&mut work.receiver)).await;}
+                    Box::pin(execution_loop_with_gate(&transport,&owner,&mut ledger,&work.config,&reference,&mut work.receiver,&work.status,models_allowed)).await
                 }.await;
                 let mut final_status=RuntimeStatus::new(&work.config.agent_id,"stopped",failure_code(&result)).with_capabilities(&work.config);
                 final_status.binding_id=Some(work.config.binding_id.clone());work.status.send_replace(final_status);
                 completion.complete();
             })
-        }).await
+        })).await
     }.await;
     monitor.abort();
     let _ = monitor.await;
@@ -2215,54 +2331,80 @@ async fn supervise_bindings<F>(
 where
     F: FnMut(BindingWork) -> tokio::task::JoinHandle<()>,
 {
-    let mut workers: BTreeMap<String, (watch::Sender<bool>, tokio::task::JoinHandle<()>)> =
+    let mut stops: BTreeMap<String, (u64, watch::Sender<bool>, tokio::sync::oneshot::Receiver<()>)> =
         BTreeMap::new();
-    let id = initial.config.binding_id.clone();
-    let stop = initial.cancel.clone();
-    workers.insert(id, (stop, spawn(initial)));
+    let mut tasks: tokio::task::JoinSet<(String, u64)> = tokio::task::JoinSet::new();
+    let mut next_gen: u64 = 1;
+    let mut start_worker = |work: BindingWork,
+                            stops: &mut BTreeMap<
+                                String,
+                                (u64, watch::Sender<bool>, tokio::sync::oneshot::Receiver<()>),
+                            >,
+                            tasks: &mut tokio::task::JoinSet<(String, u64)>,
+                            next_gen: &mut u64| {
+        let id = work.config.binding_id.clone();
+        let stop = work.cancel.clone();
+        let gen_id = *next_gen;
+        *next_gen = next_gen.wrapping_add(1);
+        let task = spawn(work);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let done_id = id.clone();
+        tasks.spawn(async move {
+            let _ = task.await;
+            let _ = done_tx.send(());
+            (done_id, gen_id)
+        });
+        stops.insert(id, (gen_id, stop, done_rx));
+    };
+    start_worker(initial, &mut stops, &mut tasks, &mut next_gen);
     loop {
         if *cancel.borrow() {
             break;
         }
-        let finished: Vec<_> = workers
-            .iter()
-            .filter(|(_, (_, task))| task.is_finished())
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in finished {
-            if let Some((_, task)) = workers.remove(&id) {
-                let _ = task.await;
+        while let Some(res) = tasks.try_join_next() {
+            if let Ok((done_id, done_gen)) = res
+                && stops.get(&done_id).is_some_and(|(g, _, _)| *g == done_gen)
+            {
+                stops.remove(&done_id);
             }
         }
-        if workers.is_empty() {
+        if stops.is_empty() {
             // A start accepted before the last worker ended must still run.
             if let Ok(work) = commands.try_recv() {
-                let id = work.config.binding_id.clone();
-                let stop = work.cancel.clone();
-                workers.insert(id, (stop, spawn(work)));
+                start_worker(work, &mut stops, &mut tasks, &mut next_gen);
                 continue;
             }
             // Close before the final drain: concurrent senders either fail or
             // have their accepted work receive a terminal status.
             commands.close();
             finish_queued_starts(&mut commands);
+            while tasks.join_next().await.is_some() {}
             return Ok(());
         }
         tokio::select! {biased;
             _=canceled(cancel)=>break,
-            work=commands.recv()=>{let Some(work)=work else {break;};let id=work.config.binding_id.clone();
-                if let Some((old_stop,old))=workers.remove(&id) {old_stop.send_replace(true);let _=old.await;}
-                let stop=work.cancel.clone();workers.insert(id,(stop,spawn(work)));
+            done = tasks.join_next() => {
+                if let Some(Ok((done_id, done_gen))) = done
+                    && stops.get(&done_id).is_some_and(|(g, _, _)| *g == done_gen)
+                {
+                    stops.remove(&done_id);
+                }
             },
-            _=tokio::time::sleep(Duration::from_millis(100))=>{}
+            work=commands.recv()=>{
+                let Some(work)=work else {break;};
+                let id=work.config.binding_id.clone();
+                if let Some((_, old_stop, old_done)) = stops.remove(&id) {
+                    old_stop.send_replace(true);
+                    let _ = old_done.await;
+                }
+                start_worker(work, &mut stops, &mut tasks, &mut next_gen);
+            },
         }
     }
-    for (stop, _) in workers.values() {
+    for (_, stop, _) in stops.values() {
         stop.send_replace(true);
     }
-    for (_, (_, task)) in workers {
-        let _ = task.await;
-    }
+    while tasks.join_next().await.is_some() {}
     commands.close();
     finish_queued_starts(&mut commands);
     Err(RuntimeError::Stopped)
@@ -2592,7 +2734,9 @@ async fn execution_loop_with_gate<T: Transport>(
                     // run_turn is fenced by the renewing device lease, live
                     // dispatch checks and explicit owner stop. A long native
                     // turn does not expire merely because twenty minutes pass.
-                    run_turn(
+                    // Erase the turn Future at this coarse turn boundary so
+                    // execution_loop_with_gate stays compact on the stack.
+                    Box::pin(run_turn(
                             console,
                             lease,
                             ledger,
@@ -2603,7 +2747,7 @@ async fn execution_loop_with_gate<T: Transport>(
                             cancel,
                             status,
                             &mut sessions,
-                    )
+                    ))
                     .await
                 }
                 Err(error) => Err(error),
@@ -2968,7 +3112,7 @@ async fn review_request<T: Transport>(
     cwd: &std::path::Path,
     queue: &codex::ApprovalQueue,
     cancel: &mut watch::Receiver<bool>,
-) -> Result<bool, RuntimeError> {
+) -> Result<codex::ApprovalOutcome, RuntimeError> {
     let scope = prepared.dispatch.scope();
 
     use sha2::{Digest, Sha256};
@@ -2984,17 +3128,23 @@ async fn review_request<T: Transport>(
         expires: now() + 300,
     };
     let (pending, decision) = codex::pending_approval(proposal.clone());
-    let accepted = queue.offer(pending)
-        && tokio::select! {biased;_=canceled(cancel)=>false,r=tokio::time::timeout(Duration::from_secs(300),decision)=>matches!(r,Ok(Ok(true)))};
-    Ok(accepted
-        && fresh_running(
-            transport,
-            lease,
-            &prepared.dispatch,
-            &prepared.execution_id,
-            cancel,
-        )
-        .await
+    let _ = queue.offer(pending);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+    let answer = tokio::select! {
+        biased;
+        _ = canceled(cancel) => return Err(RuntimeError::Stopped),
+        answer = codex::owner_answer(deadline, decision) => answer,
+    };
+    if answer != codex::ApprovalOutcome::Approved {
+        return Ok(answer);
+    }
+    let authorized = fresh_running(
+        transport,
+        lease,
+        &prepared.dispatch,
+        &prepared.execution_id,
+        cancel,
+    ).await
         && ledger
             .approve_request_exact(
                 owner,
@@ -3004,7 +3154,8 @@ async fn review_request<T: Transport>(
                 proposal.expires,
                 now(),
             )
-            .is_ok())
+            .is_ok();
+    Ok(if authorized { codex::ApprovalOutcome::Approved } else { codex::ApprovalOutcome::Denied })
 }
 /// The space project folder a turn works in: its Room's space has one, and the
 /// Agent works with native tools in a folder Hagency chooses. An Agent with
@@ -3141,12 +3292,12 @@ async fn run_turn<T: Transport>(
     });
     let _approval_bridge = bridge.map(|task| AbortHeartbeat(task.abort_handle()));
     let disposition = local(ledger.request_disposition(&scope, &prepared.dispatch.id))?;
-    let allow = match disposition {
-        hagency_agent_local::RequestPolicy::Allow => true,
-        hagency_agent_local::RequestPolicy::Deny => false,
-        hagency_agent_local::RequestPolicy::AskOwner if !has_approval_host => false,
+    let approval = match disposition {
+        hagency_agent_local::RequestPolicy::Allow => codex::ApprovalOutcome::Approved,
+        hagency_agent_local::RequestPolicy::Deny => codex::ApprovalOutcome::Denied,
+        hagency_agent_local::RequestPolicy::AskOwner if !has_approval_host => codex::ApprovalOutcome::Denied,
         hagency_agent_local::RequestPolicy::AskOwner => {
-            review_request(
+            Box::pin(review_request(
                 transport,
                 lease,
                 ledger,
@@ -3156,11 +3307,11 @@ async fn run_turn<T: Transport>(
                 &profile.cwd,
                 &queue,
                 cancel,
-            )
+            ))
             .await?
         }
     };
-    if !allow {
+    if approval != codex::ApprovalOutcome::Approved {
         return if *cancel.borrow() {
             Err(RuntimeError::Stopped)
         } else {
@@ -3168,7 +3319,12 @@ async fn run_turn<T: Transport>(
                 owner,
                 &prepared.dispatch.id,
                 &prepared.execution_id,
-                "⏸️ 本次请求未获 Agent 主人的处理授权，未调用模型。",
+                if approval == codex::ApprovalOutcome::TimedOut {
+                    tracing::info!(code = "approval_timed_out", "Model request approval timed out");
+                    codex::APPROVAL_TIMEOUT_REPLY
+                } else {
+                    "⏸️ 本次请求未获 Agent 主人的处理授权，未调用模型。"
+                },
             ))?;
             Ok(None)
         };
@@ -3338,8 +3494,11 @@ async fn run_turn<T: Transport>(
     let question_cancel = cancel.clone();
     let control_cancel = cancel.clone();
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-    let result = tokio::select! {biased; _=canceled(cancel)=>Err(RuntimeError::Stopped), error=monitor_running(transport,lease,&prepared,permission_cancel)=>Err(error), r=async {
-        let model = async {
+    let _typing = device.as_ref().and_then(|d| d.typing(&scope.room));
+    // Coarse turn-execution erasure: avoid nesting four levels of `tokio::select!`
+    // state machines directly inside `run_turn`'s outer Future frame.
+    let result = tokio::select! {biased; _=canceled(cancel)=>Err(RuntimeError::Stopped), error=Box::pin(monitor_running(transport,lease,&prepared,permission_cancel))=>Err(error), r=Box::pin(async {
+        let model = Box::pin(async {
         if !retained {
             provider.session.initialize().await.inspect_err(|error|{provider_failure("provider_initialize", error);})?;
             provider.session.verify_host_environment().await.inspect_err(|error|{provider_failure("provider_environment", error);})?;
@@ -3351,30 +3510,30 @@ async fn run_turn<T: Transport>(
             provider.session.open_context(ledger,&scope,&profile).await.inspect_err(|error|{provider_failure("provider_context", error);})?;
         }
         if !fresh_running(transport,lease,&prepared.dispatch,&prepared.execution_id,&mut pre_model_cancel).await {return Err(codex::Error::Protocol("running dispatch authorization lost"));}
-        provider.session.run_with_started_observed(ledger,owner,&scope,&prepared.execution_id,&prepared.dispatch.id,&input,BudgetMode::Postpaid,&queue,Some(started_tx),Some(&usage_observer)).await.inspect_err(|error|{provider_failure("provider_turn", error);})
+        Box::pin(provider.session.run_with_started_observed(ledger,owner,&scope,&prepared.execution_id,&prepared.dispatch.id,&input,BudgetMode::Postpaid,&queue,Some(started_tx),Some(&usage_observer))).await.inspect_err(|error|{provider_failure("provider_turn", error);})
             // The answer was read before the provider stream failed: it is still delivered, with unknown usage.
             .inspect(|completed|{if let Some(error) = &completed.late_failure {provider_failure("provider_turn_after_answer", error);}})
-        };
-        let model = async {
+        });
+        let model = Box::pin(async {
             tokio::select! {
                 result = model => result,
-                _ = questions::serve(transport, lease, config, owner, &prepared, question_cancel, question_receiver) => Err(codex::Error::Protocol("question bridge closed")),
-                _ = async {
+                _ = Box::pin(questions::serve(transport, lease, config, owner, &prepared, question_cancel, question_receiver)) => Err(codex::Error::Protocol("question bridge closed")),
+                _ = Box::pin(async {
                     match room_bridge {
                         Some((host, receiver)) => host.serve(receiver).await,
                         None => std::future::pending::<()>().await,
                     }
-                } => Err(codex::Error::Protocol("room bridge closed")),
-                _ = async {
+                }) => Err(codex::Error::Protocol("room bridge closed")),
+                _ = Box::pin(async {
                     if let Some(controls) = &controls {
                         controls.serve(transport, lease, config, &prepared, control_cancel).await;
                     }
                     // An unavailable Matrix card cannot abort a paid turn.
                     std::future::pending::<()>().await
-                } => unreachable!(),
+                }) => unreachable!(),
             }
-        };
-        let notice = async {
+        });
+        let notice = Box::pin(async {
             if started_rx.await.is_ok() {
                 if let Some(turn) = admission.as_mut() { turn.started(); }
                 match &device {
@@ -3386,41 +3545,50 @@ async fn run_turn<T: Transport>(
                     }
                 }
             }
-        };
+        });
         tokio::pin!(model, notice);
         tokio::select! {
             result = &mut model => result,
             _ = &mut notice => model.await,
         }
-    }=>match r {
+    })=>match r {
         Ok(completed)=>Ok(Ok(completed)),
         Err(codex::Error::Ledger(hagency_agent_local::Error::Denied))=>Ok(Err("⏸️ 本次请求未获 Agent 主人的处理授权，未调用模型。")),
         Err(codex::Error::Ledger(hagency_agent_local::Error::Budget))=>Ok(Err("⏸️ 已结算用量达到本期额度，暂不启动新任务。请联系 Agent 主人调整配额。本次未调用模型。")),
         Err(codex::Error::Failed)=>{if let Some(controls) = &controls { controls.finish(crate::agent_run_controls::State::Failed); } provider.stop().await.map_err(|_|RuntimeError::Provider)?;return Ok(Some(Finish::Failed));},
         Err(error)=>Err(provider_failure("agent_turn_result", &error)),
     }};
+    let resolved_reply = match &result {
+        Ok(Ok(completed)) => Some(resolve_turn_reply(completed)),
+        _ => None,
+    };
     if let Some(controls) = &controls {
         if !matches!(tokio::time::timeout(Duration::from_secs(30),
-            controls.flush_messages(transport, lease, config, &prepared, cancel)).await, Ok(Ok(())))
+            Box::pin(controls.flush_messages(transport, lease, config, &prepared, cancel))).await, Ok(Ok(())))
         {
             tracing::warn!(code = "agent_message_delivery_pending", "Native messages remain in encrypted local custody");
         }
         use crate::agent_run_controls::State;
-        controls.finish(match &result {
-            Ok(Ok(completed)) if completed.status == codex::TurnStatus::Interrupted => {
+        controls.finish(match (&result, &resolved_reply) {
+            (Ok(Ok(completed)), Some(Ok(_))) if completed.status == codex::TurnStatus::Interrupted => {
                 State::Interrupted
             }
-            Ok(Ok(_)) => State::Completed,
-            Ok(Err(_)) => State::Failed,
-            Err(_) => State::Unknown,
+            (Ok(Ok(completed)), _) if completed.status == codex::TurnStatus::Failed => State::Failed,
+            (Ok(Ok(_)), Some(Ok(_))) => State::Completed,
+            (Ok(Err(_)), _) => State::Failed,
+            _ => State::Unknown,
         });
     }
-    let retain = matches!(&result, Ok(Ok(completed)) if completed.usage.is_reported())
+    let retain = matches!((&result, &resolved_reply), (Ok(Ok(completed)), Some(Ok(_))) if completed.usage.is_reported())
         && provider.session.can_continue();
     // Failed/cancelled/unknown work never enters the idle-session cache.
     if !retain { provider.stop().await.map_err(|_| RuntimeError::Provider)?; }
-    let completed = match result? {
-        Ok(completed) => completed,
+    let reply = match result? {
+        Ok(_) => match resolved_reply {
+            Some(Ok(reply)) => reply,
+            Some(Err(error)) => return Err(error),
+            None => return Err(RuntimeError::Execution(AGENT_EMPTY_REPLY)),
+        },
         Err(reason) => {
             local(ledger.persist_no_provider_reply(
                 owner,
@@ -3431,21 +3599,13 @@ async fn run_turn<T: Transport>(
             return Ok(None);
         }
     };
-    let reply = if completed.status == codex::TurnStatus::Interrupted && completed.text.is_empty() {
-        "⏹️ 本次运行已停止。"
-    } else {
-        &completed.text
-    };
-    if reply.is_empty() || reply.len() > 65_536 {
-        return Err(RuntimeError::Profile);
-    }
     // Like shared Agents, a chat reply is only the answer. Turn usage and the
     // Agent budget stay in the ledger and the owner's Agent limits page.
     local(ledger.persist_execution_reply(
         owner,
         &prepared.dispatch.id,
         &prepared.execution_id,
-        reply,
+        &reply,
     ))?;
     if retain {
         sessions.retain(session_key, provider, provider_custody::Anchor {
@@ -3639,6 +3799,79 @@ async fn send_reply<T: Transport>(
 fn uses_room_prompt(credential_ref: &str, owner: &str, scope: &Scope, input: &str) -> bool {
     !(runtime::kind(credential_ref) == runtime::Kind::Claude
         && hagency_agent_local::runtime::owner_command(owner, scope, input))
+}
+
+fn format_denied_tool_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("antigravity.")
+        .or_else(|| trimmed.strip_prefix("claude."))
+        .or_else(|| trimmed.strip_prefix("codex."))
+        .or_else(|| trimmed.strip_prefix("octos."))
+        .unwrap_or(trimmed);
+    stripped
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(64)
+        .collect()
+}
+
+pub(super) fn denied_tools_reply(denied_tools: &[String]) -> String {
+    const MAX_DISPLAY: usize = 5;
+    let mut names: Vec<String> = Vec::new();
+    for raw in denied_tools {
+        let name = format_denied_tool_name(raw);
+        if !name.is_empty() && !names.iter().any(|existing| existing == &name) {
+            names.push(name);
+        }
+    }
+    let summary = if names.is_empty() {
+        "tool action".to_owned()
+    } else if names.len() <= MAX_DISPLAY {
+        names.join(", ")
+    } else {
+        let overflow = names.len() - MAX_DISPLAY;
+        format!("{} (+{overflow} more)", names[..MAX_DISPLAY].join(", "))
+    };
+    format!(
+        "⏸️ The Agent did not reply because its tool permission policy blocked: {summary}. Update this Agent's tool permissions if you want to allow these actions.\n本次请求未获得回复，因权限策略拦截了工具调用：{summary}。如需允许执行，请在 Agent 设置中调整工具权限。"
+    )
+}
+
+fn resolve_turn_reply(completed: &codex::Completed) -> Result<String, RuntimeError> {
+    if completed.status == codex::TurnStatus::Interrupted && completed.text.is_empty() {
+        return Ok("⏹️ 本次运行已停止。".to_owned());
+    }
+    if completed.text.is_empty() {
+        if !completed.denied_tools.is_empty() {
+            tracing::info!(
+                code = "agent_turn_tools_denied",
+                denied_tools = ?completed.denied_tools,
+                tool_requests = completed.tool_requests,
+                tool_returns = completed.tool_returns,
+                "Agent turn ended without assistant text after tool permission denial"
+            );
+            return Ok(denied_tools_reply(&completed.denied_tools));
+        }
+        tracing::warn!(
+            code = AGENT_EMPTY_REPLY,
+            status = ?completed.status,
+            tool_requests = completed.tool_requests,
+            tool_returns = completed.tool_returns,
+            elapsed_seconds = completed.elapsed_seconds,
+            "Agent turn completed without a text reply"
+        );
+        return Err(RuntimeError::Execution(AGENT_EMPTY_REPLY));
+    }
+    if completed.text.len() > MAX_REPLY_BYTES {
+        tracing::warn!(
+            code = AGENT_REPLY_TOO_LARGE,
+            reply_bytes = completed.text.len(),
+            "Agent turn reply exceeded the maximum byte limit"
+        );
+        return Err(RuntimeError::Execution(AGENT_REPLY_TOO_LARGE));
+    }
+    Ok(completed.text.clone())
 }
 
 #[cfg(test)]
@@ -4147,6 +4380,41 @@ mod tests {
             recovery_consent_id: None,
         }
     }
+    #[tokio::test]
+    async fn provider_check_is_shared_only_inside_the_same_host_and_discovery_pass() {
+        let host = Arc::new(());
+        let first = config(std::path::Path::new("/fixture"));
+        let checks = StartupChecks::default();
+        let verified = VerifiedProvider::new(&host, &first);
+        let now = verified.checked;
+        let mut next = first.clone();
+        next.binding_id = "binding-b".into();
+        assert!(verified.covers(&host, &next, now));
+        assert!(!verified.covers(&Arc::new(()), &next, now));
+        assert!(!verified.covers(&host, &next, now + Duration::from_secs(30)));
+        for field in 0..4 {
+            let mut changed = next.clone();
+            match field {
+                0 => changed.credential_ref.push_str("-other"),
+                1 => changed.agent_id.push_str("-other"),
+                2 => changed.profile.executable.push("new"),
+                _ => changed.profile.effort = "high".into(),
+            }
+            assert!(!verified.covers(&host, &changed, now));
+        }
+        *checks.0.lock().await = Some(verified);
+        let (stop, mut cancel) = watch::channel(false);
+        let tasks = TaskCustody::default();
+        // The fixture executable does not exist. Matching rooms must never spawn it.
+        for n in 0..8 {
+            next.binding_id = format!("binding-{n}");
+            checks.clone().verify(&host, &next, &tasks, &mut cancel, RuntimeError::Profile).await.unwrap();
+        }
+        assert!(StartupChecks::default().0.lock().await.is_none());
+        stop.send_replace(true);
+        assert!(matches!(checks.verify(&host, &next, &tasks, &mut cancel, RuntimeError::Profile).await, Err(RuntimeError::Stopped)));
+    }
+
     fn setup(path: &std::path::Path, root: &std::path::Path) -> Ledger {
         let mut ledger = Ledger::open(path, OWNER).unwrap();
         ledger.register_binding(OWNER, &event().scope()).unwrap();
@@ -5786,7 +6054,7 @@ for raw in sys.stdin:
                 &bindings,
                 100
             ),
-            Err(RuntimeError::Approval)
+            Err(RuntimeError::ApprovalExpired)
         ));
         assert!(matches!(
             entry.take_approval(&pin, "agent-a", "nonce", "exact-proposal-digest", &[], 10),
@@ -5960,10 +6228,10 @@ for raw in sys.stdin:
             ))
         }
     }
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn model_request_review_binds_original_request_and_rechecks_remote_and_policy() {
         use hagency_agent_local::{Budget, Layer, Limit, Period, Policy, RequestPolicy, ToolPolicy};
-        for scenario in 0..3 {
+        for scenario in 0..6 {
             let temp =
                 hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
             let path = temp.path().join("ledger");
@@ -6000,10 +6268,18 @@ for raw in sys.stdin:
                     edit.set_policy(OWNER, &event().scope(), Layer::Room, 1, &policy)
                         .unwrap();
                 }
-                pending.decide(true);
+                match scenario {
+                    3 => pending.decide(false),
+                    4 => drop(pending),
+                    5 => {
+                        tokio::time::sleep(Duration::from_secs(301)).await;
+                        assert!(pending.is_closed());
+                    }
+                    _ => pending.decide(true),
+                }
             });
             let (_stop, mut cancel) = watch::channel(false);
-            let allowed = review_request(
+            let outcome = review_request(
                 &facts,
                 &lease(),
                 &mut ledger,
@@ -6017,8 +6293,12 @@ for raw in sys.stdin:
             .await
             .unwrap();
             decision.await.unwrap();
-            assert_eq!(allowed, scenario == 0);
-            if allowed {
+            assert_eq!(outcome, match scenario {
+                0 => codex::ApprovalOutcome::Approved,
+                4 | 5 => codex::ApprovalOutcome::TimedOut,
+                _ => codex::ApprovalOutcome::Denied,
+            });
+            if outcome == codex::ApprovalOutcome::Approved {
                 ledger
                     .reserve(&event().scope(), "execution-a", "dispatch-a", 10, now())
                     .unwrap();
@@ -7413,5 +7693,101 @@ mod device_assignment_tests {
         assert!(uses_room_prompt(&claude, "@owner:example.org", &scope, mention));
         assert!(uses_room_prompt(&agy, "@owner:example.org", &scope, "/status"));
         assert!(!uses_room_prompt(&claude, "@owner:example.org", &scope, "/status"));
+    }
+
+    fn unreported_usage() -> hagency_agent_local::Usage {
+        hagency_agent_local::Usage {
+            input: 0,
+            output: 0,
+            cached_input: 0,
+            cache_write_input: None,
+            reasoning_output: 0,
+            accounting_version: "unreported-v2".into(),
+        }
+    }
+
+    #[test]
+    fn denied_tool_empty_turn_returns_actionable_reply_without_profile_error() {
+        let completed = codex::Completed {
+            text: String::new(),
+            usage: unreported_usage(),
+            status: codex::TurnStatus::Completed,
+            elapsed_seconds: 2,
+            tool_requests: 2,
+            tool_returns: 2,
+            denied_tools: vec![
+                "antigravity.run_command".into(),
+                "antigravity.write_to_file".into(),
+                "antigravity.run_command".into(),
+            ],
+            late_failure: None,
+        };
+        let reply = resolve_turn_reply(&completed).expect("denied-tool turn produces room notice");
+        assert!(reply.contains("run_command, write_to_file"), "{reply}");
+        assert!(reply.len() <= MAX_REPLY_BYTES);
+    }
+
+    #[test]
+    fn empty_and_oversized_replies_use_distinct_execution_codes_not_profile_error() {
+        let empty = codex::Completed {
+            text: String::new(),
+            usage: unreported_usage(),
+            status: codex::TurnStatus::Completed,
+            elapsed_seconds: 1,
+            tool_requests: 0,
+            tool_returns: 0,
+            denied_tools: Vec::new(),
+            late_failure: None,
+        };
+        let empty_err = resolve_turn_reply(&empty).unwrap_err();
+        assert_eq!(failure_code(&Err(empty_err)), Some(AGENT_EMPTY_REPLY));
+
+        let oversized = codex::Completed {
+            text: "x".repeat(MAX_REPLY_BYTES + 1),
+            ..empty
+        };
+        let oversized_err = resolve_turn_reply(&oversized).unwrap_err();
+        assert_eq!(failure_code(&Err(oversized_err)), Some(AGENT_REPLY_TOO_LARGE));
+
+        let interrupted = codex::Completed {
+            text: String::new(),
+            usage: unreported_usage(),
+            status: codex::TurnStatus::Interrupted,
+            elapsed_seconds: 1,
+            tool_requests: 0,
+            tool_returns: 0,
+            denied_tools: Vec::new(),
+            late_failure: None,
+        };
+        let stopped_reply = resolve_turn_reply(&interrupted).unwrap();
+        assert!(!stopped_reply.is_empty());
+
+        let many_denied: Vec<String> = (1..=8).map(|i| format!("antigravity.tool_{i}")).collect();
+        let capped = denied_tools_reply(&many_denied);
+        assert!(capped.contains("tool_1, tool_2, tool_3, tool_4, tool_5 (+3 more)"), "{capped}");
+    }
+
+    #[test]
+    fn owned_runtime_top_level_futures_stay_compact_on_stack() {
+        fn assert_run_host_compact<F: std::future::Future>(
+            _: fn(
+                Console,
+                AuthorizedDevice,
+                PathBuf,
+                BindingWork,
+                mpsc::UnboundedReceiver<BindingWork>,
+                watch::Receiver<bool>,
+                watch::Sender<bool>,
+                watch::Sender<RuntimeStatus>,
+            ) -> F,
+        ) {
+            let size = std::mem::size_of::<F>();
+            eprintln!("[future-sizes] owned_runtime::run_host={size}B");
+            assert!(
+                size < 2048,
+                "owned_runtime::run_host Future size {size}B exceeds 2048B budget"
+            );
+        }
+        assert_run_host_compact(run_host);
     }
 }

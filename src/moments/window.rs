@@ -85,24 +85,11 @@ impl Widget for MomentsWindowHost {
         let Some(window) = self.window.clone() else { return };
         let window_id = window.as_window().window_id();
         let closed = matches!(event, Event::WindowClosed(e) if Some(e.window_id) == window_id);
-        // `Window` records its own geometry as the app-wide display context, which
-        // drives the main window's desktop/mobile layout choice. This small window
-        // must not flip the main window into its mobile layout, so undo that.
-        let saved_display = matches!(event, Event::WindowGeomChange(e) if Some(e.window_id) == window_id)
-            .then(|| {
-                let dc = &cx.display_context;
-                (dc.screen_size, dc.safe_area_insets, dc.updated_on_event_id)
-            });
-        window.handle_event(cx, event, scope);
+        crate::shared::secondary_window::handle_event(cx, &window, event, scope, window_id);
         // A language change reruns the UI as a live edit. The OS title and the
         // caption, which Makepad fills from that title, follow it.
         if matches!(event, Event::LiveEdit) {
             sync_title(cx, &window, crate::i18n::language());
-        }
-        if let Some((screen_size, safe_area_insets, updated_on_event_id)) = saved_display {
-            cx.display_context.screen_size = screen_size;
-            cx.display_context.safe_area_insets = safe_area_insets;
-            cx.display_context.updated_on_event_id = updated_on_event_id;
         }
         if closed {
             window.moments_panel(cx, ids!(moments_panel)).action(cx, None, &MomentsAction::Close);
@@ -114,8 +101,7 @@ impl Widget for MomentsWindowHost {
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, _walk: Walk) -> DrawStep {
         if let Some(window) = self.window.as_ref() {
-            let walk = window.walk(cx);
-            window.draw_walk(cx, scope, walk)?;
+            crate::shared::secondary_window::draw(cx, window, scope)?;
         }
         DrawStep::done()
     }

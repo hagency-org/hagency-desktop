@@ -205,14 +205,13 @@ pub(in crate::console) fn matrix_source_lost(code: &str) -> bool {
     )
 }
 pub trait MatrixTokenSource: Send + Sync {
-    /// Trusted host provenance from a new explicit SDK sign-in. Restored SDK
-    /// sessions return false; this cannot resurrect issued runtime custody.
+    /// Trusted host provenance from explicit SDK sign-in or a native device
+    /// confirmation for this account. Session restoration alone grants nothing.
     fn permits_explicit_reenrollment(&self) -> bool {
         false
     }
-    /// Atomically consume the exact new-sign-in permission. The trusted host
-    /// must keep this separate from account validity and return true at most
-    /// once for that OAuth success. A read-only permission flag is insufficient.
+    /// Atomically consume the exact approval. The trusted host must keep it
+    /// separate from account validity and return true at most once per approval.
     fn consume_explicit_reenrollment(&self) -> bool {
         false
     }
@@ -280,6 +279,10 @@ pub enum LocalAction {
     IssueWatch,
     /// Saves `{issueWatch}` and/or `{issueSeen}`, then answers like `IssueWatch`.
     SaveIssueWatch,
+    /// Lists standing room roles sealed in the Agent's local device directory.
+    RoomRoles,
+    /// Saves the owner's standing room role or clears a saved role, then answers like `RoomRoles`.
+    SaveRoomRole,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -450,6 +453,7 @@ pub enum Command {
     /// The tool requests of every local Agent running here that wait for
     /// this owner. A read; deciding one is `Local` with `Decision`.
     LocalApprovals,
+    AgentServiceStatuses,
     Provider {
         action: ProviderAction,
     },
@@ -1110,6 +1114,7 @@ fn request(command: Command) -> Result<(&'static str, String, Option<Value>), Na
             ("POST", format!("{root}/owner-projects/{scope}/{suffix}"))
         }
         Command::Devices => ("GET", format!("{root}/owned-agents/devices")),
+        Command::AgentServiceStatuses => ("GET", format!("{root}/owned-agents/service-statuses")),
         Command::LocalApprovals => ("GET", format!("{root}/owned-agents/pending-approvals")),
         Command::AgentDetails { agent_id } => {
             key(&agent_id)?;
@@ -1310,6 +1315,8 @@ fn request(command: Command) -> Result<(&'static str, String, Option<Value>), Na
                     | LocalAction::AgentServiceStatus
                     | LocalAction::IssueWatch
                     | LocalAction::SaveIssueWatch
+                    | LocalAction::RoomRoles
+                    | LocalAction::SaveRoomRole
             ) && (binding_id.is_some() || requester.is_some())
             {
                 return Err(failure(400, "invalid_arguments"));
@@ -1334,6 +1341,8 @@ fn request(command: Command) -> Result<(&'static str, String, Option<Value>), Na
                 LocalAction::Approvals => ("GET", "runtime/approvals".into()),
                 LocalAction::IssueWatch => ("GET", "issue-watch".into()),
                 LocalAction::SaveIssueWatch => ("POST", "issue-watch".into()),
+                LocalAction::RoomRoles => ("GET", "room-roles".into()),
+                LocalAction::SaveRoomRole => ("POST", "room-roles".into()),
                 LocalAction::Decision { approval_id } => {
                     key(&approval_id)?;
                     ("POST", format!("runtime/approvals/{approval_id}/decision"))
@@ -1358,6 +1367,7 @@ fn request(command: Command) -> Result<(&'static str, String, Option<Value>), Na
 }
 struct Inner {
     host: OwnerHost,
+    parked: StdMutex<Vec<Weak<dyn ReleaseLocal>>>,
     #[cfg(feature = "resource-adoption")]
     current_profile: std::sync::OnceLock<String>,
     service: salvo::Service,
@@ -1367,6 +1377,7 @@ struct Inner {
     cookie: Mutex<String>,
     nonce: Mutex<Option<String>>,
     calls: Mutex<()>,
+    session_gate: tokio::sync::RwLock<()>,
     runtime_recovery: Mutex<runtime_recovery::StartupRecovery>,
     matrix_sync: Mutex<()>,
     configuration_stopped: std::sync::atomic::AtomicBool,
@@ -1411,6 +1422,46 @@ impl Drop for Inner {
 /// standalone browser authentication listens only for its OAuth callback.
 #[derive(Clone)]
 pub struct NativeOwner(Arc<Inner>);
+
+pub struct WeakNativeOwner(Weak<Inner>);
+impl WeakNativeOwner {
+    pub fn alive(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+}
+
+pub fn registry_held_in_this_process(root: &Path) -> bool {
+    hagency_store::owner_resources::OwnerResourceRegistry::held_in_this_process(root)
+}
+
+// An idle consent dialog must not extend the native session. Only handles
+// still inside the slot are discarded. A confirmation already in flight
+// retains its original value and remains subject to normal native fencing.
+trait ReleaseLocal: Send + Sync {
+    fn release(&self);
+}
+impl<T: Send> ReleaseLocal for StdMutex<Option<T>> {
+    fn release(&self) {
+        self.lock().unwrap_or_else(|p| p.into_inner()).take();
+    }
+}
+impl NativeOwner {
+    pub fn downgrade(&self) -> WeakNativeOwner {
+        WeakNativeOwner(Arc::downgrade(&self.0))
+    }
+
+    pub(crate) fn park<T: Send + 'static>(&self, value: T) -> Arc<StdMutex<Option<T>>> {
+        let slot = Arc::new(StdMutex::new(Some(value)));
+        let mut parked = self.0.parked.lock().unwrap_or_else(|p| p.into_inner());
+        if self.is_retired() {
+            slot.release();
+        } else {
+            parked.retain(|weak| weak.strong_count() > 0);
+            parked.push(Arc::downgrade(&(slot.clone() as Arc<dyn ReleaseLocal>)));
+        }
+        slot
+    }
+}
 #[cfg(feature = "resource-adoption")]
 mod server_administration;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1426,18 +1477,45 @@ enum MatrixStartup {
         initialization_id: String,
     },
 }
-/// Reading a local runtime's account and models only starts its CLI, and the
-/// provider layer locks each account's CLI itself. The create page reads all
-/// four runtimes at once, so these reads do not queue behind one another or
-/// behind a slow owner command.
-fn concurrent_probe(command: &Command) -> bool {
+/// Default to serialized dispatch. Provider processes have per-account locks,
+/// and decisions recheck the live binding and consume a pinned approval under
+/// the runtime's own lock. Neither needs to queue behind an unrelated write.
+fn concurrent_command(command: &Command) -> bool {
     matches!(
         command,
         Command::Provider { action: ProviderAction::Status | ProviderAction::Models }
             | Command::RuntimeProvider { action: ProviderAction::Status | ProviderAction::Models, .. }
+            | Command::Projects | Command::AgentCommands | Command::ScopeServiceState { .. }
+            | Command::Devices | Command::AgentServiceStatuses | Command::LocalApprovals | Command::AgentDetails { .. }
+            | Command::AgentOwnerDirectStatus { .. } | Command::ProjectRooms { .. }
+            | Command::RoomRoster { .. } | Command::SpaceCandidates { .. }
+            | Command::Agents | Command::RoomAgents | Command::Bindings { .. }
+            | Command::Binding { action: BindingAction::Status, .. }
+            | Command::Local {
+                action: LocalAction::AgentModel | LocalAction::AgentPolicy | LocalAction::Policy
+                    | LocalAction::Runtime | LocalAction::AgentServiceStatus | LocalAction::Approvals
+                    | LocalAction::IssueWatch | LocalAction::RoomRoles | LocalAction::Decision { .. }, ..
+            }
     )
 }
 impl NativeOwner {
+    async fn command_guards(&self, command: &Command) -> (
+        Option<tokio::sync::MutexGuard<'_, ()>>,
+        Option<tokio::sync::RwLockReadGuard<'_, ()>>,
+        Option<tokio::sync::RwLockWriteGuard<'_, ()>>,
+    ) {
+        if concurrent_command(command) {
+            return (None, Some(self.0.session_gate.read().await), None);
+        }
+        // Acquire calls first so a queued login cannot block reads behind a slow write.
+        let calls = self.0.calls.lock().await;
+        let session = if matches!(command, Command::BeginLogin | Command::LoginStatus | Command::Logout) {
+            Some(self.0.session_gate.write().await)
+        } else {
+            None
+        };
+        (Some(calls), None, session)
+    }
     #[cfg(unix)]
     pub(crate) fn set_hosting_admission(&self, admission: Arc<super::hosting::Admission>) {
         *self.0.host.console.0.hosting.lock().unwrap_or_else(|p| p.into_inner()) = admission;
@@ -1547,6 +1625,7 @@ impl NativeOwner {
             })
             .ok_or(failure(503, "native_access_unavailable"))?;
         let native = Self(Arc::new(Inner {
+            parked: Default::default(),
             host,
             #[cfg(feature = "resource-adoption")]
             current_profile: std::sync::OnceLock::new(),
@@ -1557,6 +1636,7 @@ impl NativeOwner {
             cookie: Mutex::new(cookie),
             nonce: Mutex::new(None),
             calls: Mutex::new(()),
+            session_gate: tokio::sync::RwLock::new(()),
             runtime_recovery: Mutex::default(),
             matrix_sync: Mutex::new(()),
             configuration_stopped: std::sync::atomic::AtomicBool::new(false),
@@ -1834,13 +1914,17 @@ impl NativeOwner {
             .load(std::sync::atomic::Ordering::Acquire)
     }
     pub fn retire(&self) {
+        self.0
+            .configuration_stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+        let parked = std::mem::take(&mut *self.0.parked.lock().unwrap_or_else(|p| p.into_inner()));
+        for slot in parked.into_iter().filter_map(|weak| weak.upgrade()) {
+            slot.release();
+        }
         self.0.shared_execution.close();
         self.0.managed_runtime.close();
         self.0.management.retire();
         self.0.host.console.retire();
-        self.0
-            .configuration_stopped
-            .store(true, std::sync::atomic::Ordering::Release);
         if let Ok(tasks) = self.0.configuration_tasks.lock() {
             let current = tokio::task::try_id();
             for task in tasks.iter() {
@@ -1855,7 +1939,7 @@ impl NativeOwner {
         if configuration::is_wrapper(&command) {
             return configuration::remote(self, command).await;
         }
-        let _guard = if concurrent_probe(&command) { None } else { Some(self.0.calls.lock().await) };
+        let _guard = self.command_guards(&command).await;
         self.execute_locked(command).await
     }
     /// Per-controller admission without retiring the shared owner. A queued
@@ -1866,7 +1950,7 @@ impl NativeOwner {
             if !admitted() { return Err(failure(401, "management_scope_changed")); }
             return configuration::remote(self, command).await;
         }
-        let _guard = if concurrent_probe(&command) { None } else { Some(self.0.calls.lock().await) };
+        let _guard = self.command_guards(&command).await;
         if !admitted() { return Err(failure(401, "management_scope_changed")); }
         self.execute_admitted_locked(command, Some(&admitted)).await
     }
@@ -2030,6 +2114,7 @@ impl NativeOwner {
         }
         let is_logout = matches!(command, Command::Logout);
         let explicit_start = runtime_recovery::explicit_runtime_start(&command);
+        let batch_status = matches!(&command, Command::AgentServiceStatuses);
         let service_status = match &command {
             Command::Local {agent_id,action:LocalAction::AgentServiceStatus,..} => Some(agent_id.clone()),
             _ => None,
@@ -2083,6 +2168,11 @@ impl NativeOwner {
         }
         if let Some((agent,binding)) = explicit_start && result.is_ok() {
             self.0.runtime_recovery.lock().await.explicit_start(agent,binding);
+        }
+        if batch_status && let Ok(Value::Object(rows)) = &mut result {
+            for (agent, value) in rows {
+                self.show_queued_startup_recovery(agent,value).await;
+            }
         }
         if let (Some(agent), Ok(value)) = (service_status, &mut result) {
             self.show_queued_startup_recovery(&agent,value).await;
@@ -2141,6 +2231,7 @@ async fn callback(req: &mut Request, depot: &Depot, res: &mut Response) {
                 .ok_or(failure(410, "native_owner_stopped"))?,
         );
         let _guard = native.0.calls.lock().await;
+        let _session = native.0.session_gate.write().await;
         if native
             .0
             .matrix_source
@@ -2203,6 +2294,24 @@ async fn callback(req: &mut Request, depot: &Depot, res: &mut Response) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reads_and_pinned_decisions_bypass_writes_but_session_changes_do_not() {
+        let local = |action| Command::Local {
+            action, agent_id: "agent".into(), binding_id: None, requester: None, input: None,
+        };
+        for read in [Command::Projects, Command::Agents, Command::Devices, Command::AgentServiceStatuses, Command::LocalApprovals,
+            Command::Bindings { agent_id: "agent".into() }, local(LocalAction::AgentServiceStatus),
+            local(LocalAction::Decision { approval_id: "approval".into() })]
+        {
+            assert!(concurrent_command(&read));
+        }
+        for write in [Command::LoginStatus, Command::BeginLogin, Command::Logout,
+            Command::Provider { action: ProviderAction::UseLocal },
+            local(LocalAction::SaveAgentModel), local(LocalAction::StartAgentService)]
+        {
+            assert!(!concurrent_command(&write));
+        }
+    }
     #[test]
     fn external_provider_commands_allow_only_fixed_runtime_routes_and_local_actions() {
         for runtime in ["claude", "octos"] {
@@ -2492,6 +2601,8 @@ mod owner_scope_command_tests {
             request(Command::Devices).unwrap().1,
             "/console/api/owned-agents/devices"
         );
+        let (method, path, body) = request(Command::AgentServiceStatuses).unwrap();
+        assert_eq!((method, path.as_str(), body), ("GET", "/console/api/owned-agents/service-statuses", None));
         let (method, path, body) = request(Command::LocalApprovals).unwrap();
         assert_eq!((method, path.as_str(), body), ("GET", "/console/api/owned-agents/pending-approvals", None));
         let (method, path, body) = request(Command::AssignAgentToCurrentDevice {

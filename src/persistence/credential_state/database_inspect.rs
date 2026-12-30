@@ -214,21 +214,30 @@ struct CipherHeader {
 }
 #[derive(serde::Deserialize)]
 enum KdfInfo {
+    HkdfSha256,
     Pbkdf2ToChaCha20Poly1305 { rounds: u32, kdf_salt: [u8; 32] },
 }
 fn import_cipher(secret: &str, encoded: &[u8]) -> Result<StoreCipher, InspectAccountError> {
     let header: CipherHeader = rmp_serde::from_slice(encoded)
         .or_else(|_| serde_json::from_slice(encoded))
         .map_err(|_| InspectAccountError::InvalidCipher)?;
-    let KdfInfo::Pbkdf2ToChaCha20Poly1305 { rounds, kdf_salt } = header.kdf_info;
-    let _ = kdf_salt;
-    if rounds == 0 || rounds > 1_000_000 {
-        return Err(InspectAccountError::KdfRoundLimit {
-            found: rounds,
-            max: 1_000_000,
-        });
+    match header.kdf_info {
+        KdfInfo::HkdfSha256 => {
+            let key = crate::sliding_sync::derive_store_key(secret);
+            StoreCipher::import_with_key(key.as_slice(), encoded)
+                .map_err(|_| InspectAccountError::InvalidCipher)
+        }
+        KdfInfo::Pbkdf2ToChaCha20Poly1305 { rounds, kdf_salt } => {
+            let _ = kdf_salt;
+            if rounds == 0 || rounds > 1_000_000 {
+                return Err(InspectAccountError::KdfRoundLimit {
+                    found: rounds,
+                    max: 1_000_000,
+                });
+            }
+            StoreCipher::import(secret, encoded).map_err(|_| InspectAccountError::InvalidCipher)
+        }
     }
-    StoreCipher::import(secret, encoded).map_err(|_| InspectAccountError::InvalidCipher)
 }
 
 #[cfg(test)]

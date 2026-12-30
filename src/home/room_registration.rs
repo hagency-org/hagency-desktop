@@ -160,6 +160,11 @@ pub async fn agents_to_add(service: &Service, room: &str) -> Result<Value, Strin
 /// Project the picker listed; empty when no Project listed the Room, which is
 /// then registered first (never a direct chat).
 pub async fn bind_registering(service: &Service, room: &str, agent: &str, project: &str, key: &str) -> Result<Value, String> {
+    let roster = service.execute(Command::RoomAgents).await?;
+    if !roster["agents"].as_array().is_some_and(|rows| rows.iter().any(|a| a["id"] == agent && a["state"] == "active")) {
+        return Err("agent_owner_binding_required".into());
+    }
+    super::agent_service::prepare(service, room).await?;
     let project = if project.is_empty() {
         if is_direct(room).await? { return Err(DIRECT_CHAT.to_owned()); }
         registered_project(&agents_for_room(service, room).await?, room, agent)?

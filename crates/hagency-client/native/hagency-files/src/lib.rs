@@ -159,14 +159,18 @@ impl Workspace {
             return Err(Error::Capacity);
         }
         observe(Stage::Opened);
-        let capacity = self.root.limits.max_bytes + 1;
+        const MAX_INITIAL_CAPACITY: usize = 8 * 1024 * 1024;
+        let max_read = self.root.limits.max_bytes + 1;
+        let initial_capacity = (before.len() as usize)
+            .min(self.root.limits.max_bytes)
+            .min(MAX_INITIAL_CAPACITY);
         let mut bytes = Vec::new();
         bytes
-            .try_reserve_exact(capacity)
+            .try_reserve_exact(initial_capacity)
             .map_err(|_| Error::Capacity)?;
         let mut chunk = [0u8; 64 * 1024];
         loop {
-            let remaining = capacity - bytes.len();
+            let remaining = max_read - bytes.len();
             if remaining == 0 {
                 return Err(Error::Capacity);
             }
@@ -175,10 +179,11 @@ impl Workspace {
             if n == 0 {
                 break;
             }
-            bytes.extend_from_slice(&chunk[..n]);
-            if bytes.len() > self.root.limits.max_bytes {
+            if bytes.len() + n > self.root.limits.max_bytes {
                 return Err(Error::Capacity);
             }
+            bytes.try_reserve(n).map_err(|_| Error::Capacity)?;
+            bytes.extend_from_slice(&chunk[..n]);
             observe(Stage::Chunk);
         }
         let after = regular(&file)?;

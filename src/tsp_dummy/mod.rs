@@ -4,17 +4,8 @@
 //! from non-TSP DSL code, i.e., any widgets that exist on the boundary between
 //! TSP and non-TSP code.
 //!
-//! The real TSP widgets are all defined in the `tsp_enabled` namespace,
-//! and their live_design DSL blocks all start with `link tsp_enabled`,
-//! which declares the namespace that they exist within.
-//!
-//! The "active" namespace is selected via the `cx.link()` call in `App::live_register()`,
-//! which connects the `tsp_link` DSL namespace to the `tsp_disabled` namespace
-//! defined in this module, only when the `tsp` feature is not enabled.
-//!
-//! This allows the rest of the application's DSL to directly use TSP widgets,
-//! but the widgets that actually get imported under the `tsp_link` namespace
-//! will be replaced with these dummy widgets when the `tsp` feature is not enabled.
+//! App registration selects this module or the TSP implementation at compile
+//! time. Both register the same public widget names under mod.widgets.
 
 use makepad_widgets::*;
 

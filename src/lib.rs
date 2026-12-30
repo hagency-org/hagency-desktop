@@ -41,6 +41,8 @@ pub mod app;
 mod sdk_log_noise;
 #[cfg(target_os = "macos")]
 pub mod macos_dev_output;
+#[cfg(target_os = "ios")]
+pub mod ios_scene;
 mod window_title;
 pub mod dock_serde;
 pub mod jit_compat;
@@ -148,9 +150,23 @@ pub fn project_dir() -> &'static ProjectDirs {
     })
 }
 
+#[cfg(target_env = "ohos")]
+fn sandbox_dir(var: &str) -> Option<std::path::PathBuf> {
+    std::env::var_os(var)
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute() && path.parent().is_some())
+}
+
 pub fn app_data_dir() -> &'static Path {
     static DATA_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
     DATA_DIR.get_or_init(|| {
+        #[cfg(target_env = "ohos")]
+        {
+            sandbox_dir("HAGENCY_OHOS_FILES_DIR")
+                .or_else(|| sandbox_dir("HOME"))
+                .unwrap_or_else(|| "/data/storage/el2/base/haps/entry/files".into())
+        }
+        #[cfg(not(target_env = "ohos"))]
         match std::env::var_os("HAGENCY_DESKTOP_DATA_DIR")
             .or_else(|| std::env::var_os("RINX_DATA_DIR"))
             .or_else(|| std::env::var_os("ROBRIX_DATA_DIR")) {
@@ -167,6 +183,12 @@ pub fn app_data_dir() -> &'static Path {
 pub fn cache_dir() -> &'static Path {
     static CACHE_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
     CACHE_DIR.get_or_init(|| {
+        #[cfg(target_env = "ohos")]
+        {
+            sandbox_dir("HAGENCY_OHOS_CACHE_DIR")
+                .unwrap_or_else(|| app_data_dir().join("cache"))
+        }
+        #[cfg(not(target_env = "ohos"))]
         if std::env::var_os("HAGENCY_DESKTOP_DATA_DIR").is_some()
             || std::env::var_os("RINX_DATA_DIR").is_some()
             || std::env::var_os("ROBRIX_DATA_DIR").is_some() {

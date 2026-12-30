@@ -1,8 +1,11 @@
-use crate::theme::Snapshot as ThemeSnapshot;
 use makepad_widgets::*;
 use matrix_sdk::encryption::VerificationState;
 
-use crate::{sliding_sync::get_client, verification::VerificationStateAction};
+use crate::{
+    shared::lazy_view::LazyViewWidgetExt,
+    sliding_sync::get_client,
+    verification::VerificationStateAction,
+};
 
 
 // First, define the verification icons component layout
@@ -112,17 +115,15 @@ script_mod! {
             align: Align{ x: 1.0, y: 0 }
             width: Fit, height: Fit
 
-            icon_yes := mod.widgets.IconYes {}
-            icon_no := mod.widgets.IconNo {}
-            icon_unk := mod.widgets.IconUnk {}
+            icon_yes := LazyView { template: mod.widgets.IconYes { visible: true } }
+            icon_no := LazyView { template: mod.widgets.IconNo { visible: true } }
+            icon_unk := LazyView { template: mod.widgets.IconUnk { visible: true } }
         }
     }
 }
 
 #[derive(Script, Widget)]
 pub struct VerificationBadge {
-    #[rust]
-    appearance: ThemeSnapshot,
     #[deref]
     view: View,
     #[rust(VerificationState::Unknown)]
@@ -137,7 +138,6 @@ impl ScriptHook for VerificationBadge {
         _scope: &mut Scope,
         _value: ScriptValue,
     ) {
-        self.appearance = crate::theme::snapshot_for_vm(vm);
         vm.with_cx_mut(|cx| {
             if let Some(client) = get_client() {
                 self.verification_state = client.encryption().verification_state().get();
@@ -180,28 +180,17 @@ impl VerificationBadge {
             VerificationState::Verified => (true, false, false),
         };
 
-        self.view(cx, ids!(icon_yes)).set_visible(cx, yes);
-        self.view(cx, ids!(icon_no)).set_visible(cx, no);
-        self.view(cx, ids!(icon_unk)).set_visible(cx, unk);
+        self.lazy_view(cx, ids!(icon_yes)).set_visible(cx, yes);
+        self.lazy_view(cx, ids!(icon_no)).set_visible(cx, no);
+        self.lazy_view(cx, ids!(icon_unk)).set_visible(cx, unk);
         self.redraw(cx);
     }
 }
 
 impl VerificationBadgeRef {
-    /// Returns verification-related string content and background color for a tooltip.
-    pub fn tooltip_content(&self) -> (&'static str, Option<Vec4>) {
-        match self.borrow().map(|v| v.verification_state) {
-            Some(VerificationState::Verified) => (
-                "and verified ",
-                self.borrow()
-                    .map(|v| v.appearance.role("color.status.success.foreground")),
-            ),
-            Some(VerificationState::Unverified) => (
-                "but not verified ",
-                self.borrow()
-                    .map(|v| v.appearance.role("color.status.danger.foreground")),
-            ),
-            _ => ("", None),
-        }
+    pub fn verification_state(&self) -> VerificationState {
+        self.borrow()
+            .map(|badge| badge.verification_state)
+            .unwrap_or(VerificationState::Unknown)
     }
 }

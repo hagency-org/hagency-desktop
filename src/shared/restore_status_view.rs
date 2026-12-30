@@ -19,13 +19,13 @@ script_mod! {
         align: Align{x: 0.5, y: 0.5},
         padding: 20,
 
-        restore_status_spinner := LoadingSpinner {
+        restore_status_spinner := PacedLoadingSpinner {
             width: 50,
             height: 50,
             visible: true,
             draw_bg +: {
                 color: (COLOR_ACTIVE_PRIMARY)
-                border_size: 3.0
+                stroke_width: 3.0
             }
         }
 
@@ -89,7 +89,7 @@ impl RestoreStatusViewRef {
     pub(crate) fn show_room_status(&self, cx: &mut Cx, text: &str, loading: bool, retry: bool) {
         self.set_visible(cx, true);
         let Some(inner) = self.borrow() else { return };
-        inner.view.view(cx, ids!(restore_status_spinner)).set_visible(cx, loading);
+        inner.view.widget(cx, ids!(restore_status_spinner)).set_visible(cx, loading);
         inner.view.label(cx, ids!(restore_status_label)).set_text(cx, text);
         inner.view.view(cx, ids!(restore_actions)).set_visible(cx, !loading);
         let button = inner.view.button(cx, ids!(restore_retry));
@@ -116,7 +116,7 @@ impl RestoreStatusViewRef {
         room_name: &RoomNameId,
     ) {
         let Some(inner) = self.borrow() else { return };
-        let restore_status_spinner = inner.view.view(cx, ids!(restore_status_spinner));
+        let restore_status_spinner = inner.view.widget(cx, ids!(restore_status_spinner));
         let restore_status_label = inner.view.label(cx, ids!(restore_status_label));
         if all_rooms_loaded {
             restore_status_spinner.set_visible(cx, false);

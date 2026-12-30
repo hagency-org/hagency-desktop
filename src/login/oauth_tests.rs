@@ -31,6 +31,9 @@ impl Fixture {
         Self::with_discovery_statuses(registration, vec![])
     }
     fn with_discovery_statuses(registration: bool, statuses: Vec<u16>) -> Self {
+        Self::discovery_fixture(registration, statuses, false)
+    }
+    fn discovery_fixture(registration: bool, statuses: Vec<u16>, pair_probes: bool) -> Self {
         let registration = Arc::new(AtomicBool::new(registration));
         let registration_enabled = registration.clone();
         let refresh_error = Arc::new(Mutex::new(None::<String>));
@@ -53,6 +56,7 @@ impl Fixture {
         let current_device = device.clone();
         let thread = std::thread::spawn(move || {
             let mut discovery_statuses = statuses.into_iter();
+            let mut waiting: Option<(std::net::TcpStream, String)> = None;
             while !done.load(Ordering::Acquire) {
                 let Ok((mut stream, _)) = socket.accept() else {
                     std::thread::sleep(std::time::Duration::from_millis(2));
@@ -189,12 +193,20 @@ impl Fixture {
                 };
                 let response = failure.map(|code| json!({"error":code,"error_description":"fixture detail must never enter diagnostics"})).unwrap_or(response);
                 let body = response.to_string();
-                let _ = write!(
-                    stream,
+                let reply = format!(
                     "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
+                if pair_probes && (route.contains("/auth_metadata ") || route.contains("/hagency/api/v1/discovery ")) {
+                    // Neither public request gets a response until both have arrived.
+                    let Some((mut first, response)) = waiting.take() else {
+                        waiting = Some((stream, reply));
+                        continue;
+                    };
+                    first.write_all(response.as_bytes()).unwrap();
+                }
+                let _ = stream.write_all(reply.as_bytes());
             }
         });
         Self {
@@ -219,15 +231,156 @@ impl Drop for Fixture {
 }
 
 #[tokio::test]
+async fn saved_account_public_probes_overlap_before_any_credentials() {
+    let fixture = Fixture::discovery_fixture(false, vec![], true);
+    let client = Client::builder().homeserver_url(&fixture.origin).build().await.unwrap();
+    check_saved_account_server(&client).await.unwrap();
+    let requests = fixture.requests.lock().unwrap();
+    for endpoint in ["/auth_metadata ", "/hagency/api/v1/discovery "] {
+        assert_eq!(requests.iter().filter(|(route, _)| route.contains(endpoint)).count(), 1);
+    }
+    assert!(requests.iter().all(|(route, _)| route.starts_with("GET ")));
+}
+
+#[tokio::test]
+async fn login_methods_overlaps_hagency_and_oauth_public_probes() {
+    let fixture = Fixture::discovery_fixture(true, vec![], true);
+    let client = Client::builder()
+        .homeserver_url(&fixture.origin)
+        .http_client(crate::http::login_client().unwrap())
+        .build()
+        .await
+        .unwrap();
+    let methods = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        login_methods(&client),
+    )
+    .await
+    .expect("public login_methods probes must overlap rather than block sequentially")
+    .unwrap();
+    assert!(methods.oauth && methods.browser_registration);
+    let requests = fixture.requests.lock().unwrap();
+    for endpoint in ["/auth_metadata ", "/hagency/api/v1/discovery "] {
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(route, _)| route.contains(endpoint))
+                .count(),
+            1
+        );
+    }
+    assert!(requests.iter().all(|(route, _)| route.starts_with("GET ")));
+}
+
+#[tokio::test]
+async fn discover_caches_server_versions_and_registration_activation_avoids_duplicate_discovery() {
+    let fixture = Fixture::with_registration(true);
+    let discovered = discover("", &fixture.origin).await.unwrap();
+    assert!(discovered.oauth && discovered.browser_registration);
+    let discovery_requests = fixture.requests.lock().unwrap().len();
+    assert!(discovery_requests > 0);
+
+    let builder = Client::builder()
+        .homeserver_url(&fixture.origin)
+        .http_client(crate::http::login_client().unwrap())
+        .request_config(RequestConfig::new().timeout(std::time::Duration::from_secs(60)));
+    let client = apply_cached_server_versions(builder, &fixture.origin)
+        .build()
+        .await
+        .unwrap();
+    let (methods, oauth_metadata) = login_methods_with_metadata(&client).await.unwrap();
+    assert!(methods.oauth && methods.browser_registration);
+
+    let device = fixture.device.clone();
+    oauth_browser_login_with_metadata(
+        &client,
+        true,
+        None,
+        Some(oauth_metadata),
+        move |authorization| async move {
+            let url = Url::parse(&authorization).unwrap();
+            let params: std::collections::HashMap<_, _> = url
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            assert_eq!(url.path(), "/auth/authorize");
+            assert_eq!(params["prompt"], "create");
+            assert_eq!(params["code_challenge_method"], "S256");
+            assert!(!params["code_challenge"].is_empty());
+            let redirect = Url::parse(&params["redirect_uri"]).unwrap();
+            assert_eq!(redirect.host_str(), Some("127.0.0.1"));
+            complete_authorization(authorization, device, "fixture-code").await
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(client.user_id().unwrap().as_str(), "@fixture:localhost");
+    assert!(client.oauth().full_session().is_some());
+
+    let requests = fixture.requests.lock().unwrap();
+    let activation = &requests[discovery_requests..];
+    assert_eq!(
+        activation
+            .iter()
+            .filter(|(route, _)| route.contains("/versions "))
+            .count(),
+        0,
+        "activation must reuse cached Matrix 1.15 server versions: {activation:#?}"
+    );
+    assert_eq!(
+        activation
+            .iter()
+            .filter(|(route, _)| route.contains("/hagency/api/v1/discovery "))
+            .count(),
+        1,
+        "activation must query Hagency discovery only once: {activation:#?}"
+    );
+    assert_eq!(
+        activation
+            .iter()
+            .filter(|(route, _)| route.contains("/auth_metadata "))
+            .count(),
+        2,
+        "activation must not fetch auth_metadata redundantly in oauth_browser_login_with_metadata: {activation:#?}"
+    );
+    assert!(
+        activation
+            .iter()
+            .any(|(route, _)| route.contains("/auth/register "))
+    );
+    assert!(
+        activation
+            .iter()
+            .any(|(route, _)| route.contains("/auth/token "))
+    );
+    assert!(
+        activation
+            .iter()
+            .any(|(route, _)| route.contains("/whoami "))
+    );
+}
+
+#[tokio::test]
+async fn saved_account_deadline_bounds_even_the_first_attempt() {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(5);
+    let failure = retry_saved_discovery("stalled", deadline, std::future::pending::<Result<()>>).await.unwrap_err();
+    assert!(discovery_unavailable(&failure));
+}
+
+#[tokio::test]
 async fn saved_account_retries_transient_discovery_but_stops_on_rejection() {
     for (statuses, attempts, succeeds) in [
         (vec![503, 503, 503], 4, true),
         (vec![503, 403], 2, false),
         (vec![403], 1, false),
+        (vec![404], 1, false),
     ] {
         let fixture = Fixture::with_discovery_statuses(false, statuses);
         let client = Client::builder().homeserver_url(&fixture.origin).build().await.unwrap();
-        assert_eq!(check_saved_account_server(&client).await.is_ok(), succeeds);
+        let outcome = check_saved_account_server(&client).await;
+        assert_eq!(outcome.is_ok(), succeeds);
+        if let Err(error) = outcome { assert!(!discovery_unavailable(&error)); }
         let requests = fixture.requests.lock().unwrap();
         assert_eq!(requests.iter().filter(|(route, _)| route.contains("/hagency/api/v1/discovery ")).count(), attempts);
         assert!(requests.iter().all(|(route, _)| !route.starts_with("POST ")));
@@ -328,7 +481,7 @@ async fn sdk_oauth_registration_disabled_after_discovery_refuses_before_dcr_or_b
     assert!(client.session().is_none());
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
 #[tokio::test]
 async fn sdk_oauth_dcr_pkce_callback_whoami_refresh_and_session_roundtrip() {
     const NAME: &str = "login::homeserver::oauth_tests::sdk_oauth_dcr_pkce_callback_whoami_refresh_and_session_roundtrip";
@@ -661,7 +814,7 @@ async fn complete_authorization(
     Ok(())
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
 #[tokio::test]
 async fn oauth_signin_with_missing_history_keys_preserves_old_data_and_saves_new_session() {
     use crate::persistence::{self, credential_state as credentials};
@@ -767,7 +920,7 @@ async fn oauth_signin_with_missing_history_keys_preserves_old_data_and_saves_new
     );
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
 #[tokio::test]
 async fn oauth_signin_reports_local_save_failure_and_allows_retry() {
     use crate::persistence::{self, credential_state as credentials};
@@ -962,7 +1115,7 @@ async fn sdk_refresh_transient_failure_recovers_and_terminal_errors_require_logi
     }
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn credential_migration_held_oauth_refresh_after_logout_is_revoke_only() {
     const NAME: &str = "login::homeserver::oauth_tests::credential_migration_held_oauth_refresh_after_logout_is_revoke_only";
@@ -1110,4 +1263,567 @@ async fn credential_migration_held_oauth_refresh_after_logout_is_revoke_only() {
     assert_eq!(std::fs::read(&new_path).unwrap(), new_bytes);
     crate::sliding_sync::test_set_current_client(None);
     assert!(credentials::test_shutdown(&service));
+}
+
+fn dispatch_app_open_url(raw_url: String) -> Vec<makepad_widgets::Action> {
+    use makepad_widgets::{
+        Cx,
+        makepad_platform::event::{AppOpenEvent, AppOpenItem, AppOpenSource},
+    };
+    let event = AppOpenEvent {
+        source: AppOpenSource::System,
+        items: vec![AppOpenItem::Url(raw_url)],
+    };
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.capture_actions(|cx| crate::matrix_links::handle_app_open(cx, &event))
+}
+
+#[tokio::test]
+async fn android_app_open_delivers_once_only_to_a_live_login() {
+    use crate::login::android_callback::deliver;
+    let _serial = MOBILE_OAUTH_TEST_LOCK.lock().await;
+    let stale = "org.hagency.hagency:/oauth/callback?code=stale&state=old";
+    deliver(stale, false);
+    for uri in [
+        MOBILE_OAUTH_REDIRECT_URI,
+        MOBILE_OAUTH_REDIRECT_URI_DOUBLE_SLASH,
+    ] {
+        let (mut rx, _guard) = register_mobile_oauth_waiter();
+        deliver(stale, true);
+        deliver("https://example.org/", false);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        let callback = format!("{uri}?code=fixture&state=test");
+        deliver(&callback, false);
+        deliver(stale, false);
+        assert_eq!(rx.try_recv().unwrap().unwrap(), callback);
+        assert!(!has_pending_mobile_oauth());
+    }
+}
+
+#[tokio::test]
+async fn mobile_oauth_app_open_callback_completes_dcr_pkce_token_exchange_and_whoami() {
+    let _serial = MOBILE_OAUTH_TEST_LOCK.lock().await;
+    let fixture = Fixture::with_registration(true);
+    let client = Client::builder()
+        .homeserver_url(&fixture.origin)
+        .handle_refresh_tokens()
+        .build()
+        .await
+        .unwrap();
+    let device = fixture.device.clone();
+
+    oauth_mobile_login_with_metadata(&client, true, None, None, move |launch| async move {
+        assert!(has_pending_mobile_oauth());
+        assert!(is_mobile_oauth_session_pending(launch.session_id));
+
+        let url = Url::parse(&launch.url).unwrap();
+        let params: std::collections::HashMap<String, String> = url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(url.path(), "/auth/authorize");
+        assert_eq!(params["prompt"], "create");
+        assert_eq!(params["code_challenge_method"], "S256");
+        assert!(!params["code_challenge"].is_empty());
+        assert_eq!(params["redirect_uri"], MOBILE_OAUTH_REDIRECT_URI);
+
+        *device.lock().unwrap() = Some(
+            params["scope"]
+                .split_whitespace()
+                .find_map(|s| s.split_once("device:").map(|(_, d)| d.to_owned()))
+                .unwrap(),
+        );
+
+        let mut callback = Url::parse(MOBILE_OAUTH_REDIRECT_URI).unwrap();
+        callback
+            .query_pairs_mut()
+            .append_pair("code", "fixture-code")
+            .append_pair("state", &params["state"]);
+
+        let actions = dispatch_app_open_url(callback.to_string());
+        assert!(
+            actions.is_empty(),
+            "mobile OAuth AppOpen callback must be consumed without emitting Matrix link actions"
+        );
+        // Dual-insurance idempotency: a duplicate iOS AuthSession completion for the
+        // same session after AppOpen already took the waiter must be a no-op.
+        assert!(!complete_mobile_oauth_session(
+            launch.session_id,
+            Ok("org.hagency.hagency:/oauth/callback?code=wrong-account-code&state=stale".into()),
+        ));
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    assert!(!has_pending_mobile_oauth());
+    assert_eq!(client.user_id().unwrap().as_str(), "@fixture:localhost");
+    assert!(client.oauth().full_session().is_some());
+
+    let requests = fixture.requests.lock().unwrap().clone();
+    let (_, register_payload) = requests
+        .iter()
+        .find(|(route, _)| route.contains("/auth/register "))
+        .expect("mobile OAuth must perform DCR against /auth/register");
+    assert_eq!(register_payload["client_name"], "Hagency");
+    assert_eq!(register_payload["application_type"], "native");
+    assert_eq!(register_payload["client_uri"], "https://hagency.org/");
+    assert_eq!(
+        register_payload["redirect_uris"],
+        json!([MOBILE_OAUTH_REDIRECT_URI])
+    );
+    let (_, token_payload) = requests
+        .iter()
+        .find(|(route, body)| {
+            route.contains("/auth/token ") && body["grant_type"] == "authorization_code"
+        })
+        .expect("mobile OAuth must exchange authorization_code");
+    assert_eq!(token_payload["redirect_uri"], MOBILE_OAUTH_REDIRECT_URI);
+    assert!(requests.iter().any(|(route, _)| route.contains("/whoami ")));
+}
+
+#[tokio::test]
+async fn mobile_oauth_rejects_invalid_callbacks_and_recovers_cleanly() {
+    let _serial = MOBILE_OAUTH_TEST_LOCK.lock().await;
+    for valid in [
+        "org.hagency.hagency:/oauth/callback?code=fixture-code&state=s",
+        "ORG.HAGENCY.HAGENCY:/oauth/callback?code=fixture-code&state=s",
+        "org.hagency.hagency://oauth/callback?code=fixture-code&state=s",
+        "ORG.HAGENCY.HAGENCY://oauth/callback?code=fixture-code&state=s",
+    ] {
+        assert!(
+            is_mobile_oauth_callback_prefix(valid),
+            "expected valid callback prefix to match: {valid}"
+        );
+        assert!(
+            validate_mobile_oauth_callback_url(valid).is_ok(),
+            "expected valid callback URL to be accepted: {valid}"
+        );
+    }
+    for bad in [
+        "not a url",
+        "http://127.0.0.1:8080/?code=fixture-code&state=s",
+        "https://oauth/callback?code=fixture-code&state=s",
+        "rinx://oauth/callback?code=fixture-code&state=s",
+        "org.hagency.hagency://evil/callback?code=fixture-code&state=s",
+        "org.hagency.hagency://login?loginToken=abc",
+        "org.hagency.hagency://oauth:8443/callback?code=fixture-code&state=s",
+        "org.hagency.hagency://user@oauth/callback?code=fixture-code&state=s",
+        "org.hagency.hagency://oauth/callback/extra?code=fixture-code&state=s",
+        "org.hagency.hagency://oauth/callback",
+        "org.hagency.hagency://oauth/callback?",
+        "org.hagency.hagency:///oauth/callback?code=fixture-code&state=s",
+        "org.hagency.hagency:/oauth/other?code=fixture-code&state=s",
+        "org.hagency.hagency:/oauth/callback/extra?code=fixture-code&state=s",
+        "org.hagency.hagency:/oauth/callback",
+        "org.hagency.hagency:/oauth/callback?",
+    ] {
+        assert!(
+            validate_mobile_oauth_callback_url(bad).is_err(),
+            "expected invalid callback URL to be rejected: {bad}"
+        );
+    }
+    let oversized = format!(
+        "{MOBILE_OAUTH_REDIRECT_URI}?code={}&state=s",
+        "a".repeat(9000)
+    );
+    assert!(validate_mobile_oauth_callback_url(&oversized).is_err());
+
+    let fixture = Fixture::new();
+    let client = Client::builder()
+        .homeserver_url(&fixture.origin)
+        .handle_refresh_tokens()
+        .build()
+        .await
+        .unwrap();
+
+    // 1) Invalid path delivered via AppOpen is intercepted, rejected, and cleans up PKCE state.
+    let err = oauth_mobile_login_with_metadata(&client, false, None, None, |launch| async move {
+        let actions = dispatch_app_open_url(
+            "org.hagency.hagency:/oauth/callback/extra?code=fixture-code&state=bad".into(),
+        );
+        assert!(actions.is_empty());
+        assert!(!is_mobile_oauth_session_pending(launch.session_id));
+        Ok(())
+    })
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("Unexpected OAuth callback destination"));
+    assert!(!has_pending_mobile_oauth());
+    assert!(client.session().is_none());
+
+    // 2) Wrong host delivered via iOS AuthSession completion is rejected and cleans up PKCE state.
+    let err = oauth_mobile_login_with_metadata(&client, false, None, None, |launch| async move {
+        assert!(complete_mobile_oauth_session(
+            launch.session_id,
+            Ok("org.hagency.hagency://evil/callback?code=fixture-code&state=bad".into()),
+        ));
+        Ok(())
+    })
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("Unexpected OAuth callback destination"));
+    assert!(!has_pending_mobile_oauth());
+    assert!(client.session().is_none());
+
+    // 3) Tampered CSRF state is rejected by SDK and cleans up without token exchange.
+    let err = oauth_mobile_login_with_metadata(&client, false, None, None, |_launch| async move {
+        let actions = dispatch_app_open_url(
+            "org.hagency.hagency:/oauth/callback?code=fixture-code&state=forged-state".into(),
+        );
+        assert!(actions.is_empty());
+        Ok(())
+    })
+    .await
+    .unwrap_err();
+    assert!(!err.to_string().is_empty());
+    assert!(!has_pending_mobile_oauth());
+    assert!(client.session().is_none());
+    assert!(
+        !fixture
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(route, _)| route.contains("/auth/token ")),
+        "rejected callbacks must never exchange tokens"
+    );
+
+    // 4) Subsequent valid iOS AuthSession completion on the same client succeeds.
+    let device = fixture.device.clone();
+    oauth_mobile_login_with_metadata(&client, false, None, None, move |launch| async move {
+        let url = Url::parse(&launch.url).unwrap();
+        let params: std::collections::HashMap<String, String> = url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        *device.lock().unwrap() = params["scope"]
+            .split_whitespace()
+            .find_map(|s| s.split_once("device:").map(|(_, d)| d.to_owned()));
+        let mut callback = Url::parse(MOBILE_OAUTH_REDIRECT_URI).unwrap();
+        callback
+            .query_pairs_mut()
+            .append_pair("code", "fixture-code")
+            .append_pair("state", &params["state"]);
+        assert!(complete_mobile_oauth_session(
+            launch.session_id,
+            Ok(callback.to_string()),
+        ));
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(client.user_id().unwrap().as_str(), "@fixture:localhost");
+    assert!(!has_pending_mobile_oauth());
+}
+
+#[tokio::test]
+async fn mobile_oauth_account_or_device_mismatch_revokes_only_new_grant() {
+    let _serial = MOBILE_OAUTH_TEST_LOCK.lock().await;
+    let fixture = Fixture::new();
+    let initial = Client::builder()
+        .homeserver_url(&fixture.origin)
+        .handle_refresh_tokens()
+        .build()
+        .await
+        .unwrap();
+    let device = fixture.device.clone();
+    oauth_mobile_login_with_metadata(&initial, false, None, None, move |launch| async move {
+        let url = Url::parse(&launch.url).unwrap();
+        let params: std::collections::HashMap<String, String> = url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        *device.lock().unwrap() = params["scope"]
+            .split_whitespace()
+            .find_map(|s| s.split_once("device:").map(|(_, d)| d.to_owned()));
+        let mut callback = Url::parse(MOBILE_OAUTH_REDIRECT_URI).unwrap();
+        callback
+            .query_pairs_mut()
+            .append_pair("code", "fixture-code")
+            .append_pair("state", &params["state"]);
+        assert!(dispatch_app_open_url(callback.to_string()).is_empty());
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let expected_owner = initial.user_id().unwrap().to_owned();
+    let expected_device = initial.device_id().unwrap().to_owned();
+    let registered_client_id = initial.oauth().client_id().unwrap().clone();
+
+    for code in ["wrong-account-code", "wrong-device-code"] {
+        let candidate = Client::builder()
+            .homeserver_url(&fixture.origin)
+            .handle_refresh_tokens()
+            .build()
+            .await
+            .unwrap();
+        candidate
+            .oauth()
+            .restore_registered_client(registered_client_id.clone());
+        let device = fixture.device.clone();
+        let result = oauth_mobile_login_with_metadata(
+            &candidate,
+            false,
+            Some((expected_owner.clone(), expected_device.clone())),
+            None,
+            move |launch| async move {
+                let url = Url::parse(&launch.url).unwrap();
+                let params: std::collections::HashMap<String, String> = url
+                    .query_pairs()
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect();
+                *device.lock().unwrap() = params["scope"]
+                    .split_whitespace()
+                    .find_map(|s| s.split_once("device:").map(|(_, d)| d.to_owned()));
+                let mut callback = Url::parse(MOBILE_OAUTH_REDIRECT_URI).unwrap();
+                callback
+                    .query_pairs_mut()
+                    .append_pair("code", code)
+                    .append_pair("state", &params["state"]);
+                assert!(dispatch_app_open_url(callback.to_string()).is_empty());
+                Ok(())
+            },
+        )
+        .await;
+        assert!(result.is_err(), "mismatch code {code} must fail verification");
+        assert!(!has_pending_mobile_oauth());
+    }
+
+    let requests = fixture.requests.lock().unwrap().clone();
+    let revoked: Vec<_> = requests
+        .iter()
+        .filter(|(route, _)| route.contains("/auth/revoke "))
+        .collect();
+    assert_eq!(revoked.len(), 2);
+    assert_eq!(revoked[0].1["token"], "oauth-refresh-wrong");
+    assert_eq!(revoked[1].1["token"], "oauth-refresh-wrong-device");
+    assert_eq!(initial.access_token().as_deref(), Some("oauth-access"));
+}
+
+#[tokio::test]
+async fn mobile_oauth_cancel_and_session_replacement_leave_no_zombie_waiters() {
+    let _serial = MOBILE_OAUTH_TEST_LOCK.lock().await;
+    let fixture = Fixture::new();
+
+    // 1) Explicit UI Cancel (`cancel_pending_mobile_oauth`) wakes the waiter,
+    //    aborts PKCE state, marks error as cancelled, and leaves no zombie slot.
+    let client_cancel = Client::builder()
+        .homeserver_url(&fixture.origin)
+        .build()
+        .await
+        .unwrap();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        oauth_mobile_login_with_metadata(&client_cancel, false, None, None, |launch| async move {
+            ready_tx.send(launch.session_id).unwrap();
+            Ok(())
+        })
+        .await
+    });
+    let cancelled_sid = ready_rx.await.unwrap();
+    assert!(is_mobile_oauth_session_pending(cancelled_sid));
+    assert!(cancel_pending_mobile_oauth());
+    assert!(!cancel_pending_mobile_oauth());
+    let cancel_err = task.await.unwrap().unwrap_err();
+    assert!(is_oauth_cancelled(&cancel_err));
+    assert!(!has_pending_mobile_oauth());
+
+    // 2) Starting a new mobile OAuth attempt cancels any previous pending attempt,
+    //    and a late iOS callback from the superseded attempt cannot disturb the new one.
+    let client_first = Client::builder()
+        .homeserver_url(&fixture.origin)
+        .build()
+        .await
+        .unwrap();
+    let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+    let first_task = tokio::spawn(async move {
+        oauth_mobile_login_with_metadata(&client_first, false, None, None, |launch| async move {
+            first_tx.send(launch.session_id).unwrap();
+            Ok(())
+        })
+        .await
+    });
+    let first_sid = first_rx.await.unwrap();
+    assert!(is_mobile_oauth_session_pending(first_sid));
+
+    let client_second = Client::builder()
+        .homeserver_url(&fixture.origin)
+        .handle_refresh_tokens()
+        .build()
+        .await
+        .unwrap();
+    let device = fixture.device.clone();
+    let (second_tx, second_rx) = tokio::sync::oneshot::channel();
+    let second_task = tokio::spawn(async move {
+        oauth_mobile_login_with_metadata(
+            &client_second,
+            false,
+            None,
+            None,
+            move |launch| async move {
+                let url = Url::parse(&launch.url).unwrap();
+                let params: std::collections::HashMap<String, String> = url
+                    .query_pairs()
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect();
+                *device.lock().unwrap() = params["scope"]
+                    .split_whitespace()
+                    .find_map(|s| s.split_once("device:").map(|(_, d)| d.to_owned()));
+                second_tx
+                    .send((launch.session_id, params["state"].clone()))
+                    .unwrap();
+                Ok(())
+            },
+        )
+        .await
+        .map(|()| client_second)
+    });
+    let (second_sid, second_state) = second_rx.await.unwrap();
+    let first_err = first_task.await.unwrap().unwrap_err();
+    assert!(is_oauth_cancelled(&first_err));
+    assert!(is_mobile_oauth_session_pending(second_sid));
+
+    // Late iOS error/cancel from superseded first_sid must not affect second_sid.
+    assert!(!complete_mobile_oauth_session(
+        first_sid,
+        Err(MobileOAuthError::failed("late stale completion")),
+    ));
+    assert!(is_mobile_oauth_session_pending(second_sid));
+
+    let mut callback = Url::parse(MOBILE_OAUTH_REDIRECT_URI).unwrap();
+    callback
+        .query_pairs_mut()
+        .append_pair("code", "fixture-code")
+        .append_pair("state", &second_state);
+    assert!(dispatch_app_open_url(callback.to_string()).is_empty());
+
+    let signed_in = second_task.await.unwrap().unwrap();
+    assert_eq!(signed_in.user_id().unwrap().as_str(), "@fixture:localhost");
+    assert!(!has_pending_mobile_oauth());
+}
+
+#[tokio::test]
+async fn ohos_bridge_deliver_open_url_drives_pkce_login_for_single_and_double_slash_callbacks() {
+    use crate::login::ohos_bridge;
+    let _serial = MOBILE_OAUTH_TEST_LOCK.lock().await;
+    let _bridge_serial = ohos_bridge::OHOS_BRIDGE_TEST_LOCK.lock().await;
+    ohos_bridge::reset_for_tests();
+
+    // Verify both RFC 8252 single-slash and HarmonyOS double-slash callbacks complete
+    // DCR + PKCE via `rinx_request_open_url` / `rinx_take_open_url` + `rinx_deliver_open_url`.
+    for callback_base in [
+        MOBILE_OAUTH_REDIRECT_URI,
+        MOBILE_OAUTH_REDIRECT_URI_DOUBLE_SLASH,
+    ] {
+        let fixture = Fixture::with_registration(true);
+        let client = Client::builder()
+            .homeserver_url(&fixture.origin)
+            .handle_refresh_tokens()
+            .build()
+            .await
+            .unwrap();
+        let device = fixture.device.clone();
+
+        oauth_mobile_login_with_metadata(&client, true, None, None, move |launch| async move {
+            ohos_bridge::request_open_oauth_url(&launch.url)
+                .expect("OAuth authorize URL must pass OHOS outbound URL filter");
+            let polled = ohos_bridge::rinx_take_open_url();
+            assert_eq!(polled, launch.url);
+            assert_eq!(ohos_bridge::rinx_take_open_url(), "");
+
+            let url = Url::parse(&polled).unwrap();
+            let params: std::collections::HashMap<String, String> = url
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            assert_eq!(params["redirect_uri"], MOBILE_OAUTH_REDIRECT_URI);
+            assert_eq!(params["code_challenge_method"], "S256");
+            *device.lock().unwrap() = params["scope"]
+                .split_whitespace()
+                .find_map(|s| s.split_once("device:").map(|(_, d)| d.to_owned()));
+
+            let mut callback = Url::parse(callback_base).unwrap();
+            callback
+                .query_pairs_mut()
+                .append_pair("code", "fixture-code")
+                .append_pair("state", &params["state"]);
+
+            assert!(ohos_bridge::rinx_deliver_open_url(callback.to_string()));
+            assert_eq!(ohos_bridge::pending_incoming_open_url_count(), 1);
+            assert_eq!(ohos_bridge::process_incoming_open_urls(), 1);
+            assert_eq!(ohos_bridge::pending_incoming_open_url_count(), 0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(client.user_id().unwrap().as_str(), "@fixture:localhost");
+        assert!(client.oauth().full_session().is_some());
+        assert!(!has_pending_mobile_oauth());
+    }
+
+    // Tampered PKCE state delivered via `rinx_deliver_open_url` must be rejected without token exchange.
+    let fixture = Fixture::new();
+    let client = Client::builder()
+        .homeserver_url(&fixture.origin)
+        .handle_refresh_tokens()
+        .build()
+        .await
+        .unwrap();
+    let err = oauth_mobile_login_with_metadata(&client, false, None, None, |launch| async move {
+        ohos_bridge::request_open_oauth_url(&launch.url).unwrap();
+        let _ = ohos_bridge::rinx_take_open_url();
+        assert!(ohos_bridge::rinx_deliver_open_url(
+            "org.hagency.hagency://oauth/callback?code=fixture-code&state=tampered-state".into()
+        ));
+        assert_eq!(ohos_bridge::process_incoming_open_urls(), 1);
+        Ok(())
+    })
+    .await
+    .unwrap_err();
+    assert!(!err.to_string().is_empty());
+    assert!(!has_pending_mobile_oauth());
+    assert!(client.session().is_none());
+    assert!(
+        !fixture
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(route, _)| route.contains("/auth/token ")),
+        "forged state delivered via OHOS bridge must never exchange tokens"
+    );
+
+    // CancelSsoLogin (`cancel_pending_mobile_oauth`) clears unconsumed OAuth launch URLs
+    // and wakes the waiter with a cancellation error.
+    let client_cancel = Client::builder()
+        .homeserver_url(&fixture.origin)
+        .build()
+        .await
+        .unwrap();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        oauth_mobile_login_with_metadata(&client_cancel, false, None, None, |launch| async move {
+            ohos_bridge::request_open_oauth_url(&launch.url).unwrap();
+            ready_tx.send(()).unwrap();
+            Ok(())
+        })
+        .await
+    });
+    ready_rx.await.unwrap();
+    assert!(ohos_bridge::rinx_request_open_url(
+        "https://hagency.org/privacy".into()
+    ));
+    assert!(cancel_pending_mobile_oauth());
+    let cancel_err = task.await.unwrap().unwrap_err();
+    assert!(is_oauth_cancelled(&cancel_err));
+    assert!(!has_pending_mobile_oauth());
+    // Unconsumed OAuth launch URL was purged, while the unrelated external URL remains in FIFO.
+    assert_eq!(ohos_bridge::rinx_take_open_url(), "https://hagency.org/privacy");
+    assert_eq!(ohos_bridge::rinx_take_open_url(), "");
 }

@@ -1,7 +1,7 @@
 //! A native speech-to-text dictation session, scoped to a single room.
 
 use std::cell::{Cell, RefCell};
-use std::sync::{Arc, atomic::{AtomicU32, Ordering}, mpsc::{self, Receiver}};
+use std::sync::{Arc, Mutex, atomic::{AtomicU32, Ordering}, mpsc::{self, Receiver}};
 use std::time::{Duration, Instant};
 use robius_speech::{Dictation, NativeSpeechEvent, NativeSpeechOptions, NativeSpeechSession, SpeechError, SpeechErrorKind};
 use makepad_widgets::{thread::SignalToUI, *};
@@ -19,6 +19,9 @@ const START_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long to wait for the last transcript after asking the recognizer to stop.
 const FINISH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Maximum number of raw microphone level samples retained per session for waveform capture.
+const MAX_LEVEL_HISTORY: usize = 8_192;
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum SpeechPhase {
     Starting,
@@ -34,6 +37,9 @@ pub(super) struct SpeechInput {
     ///
     /// This is wrapped in an `Arc` so it can be shared with the recognizer's own OS thread.
     latest_level: Arc<AtomicU32>,
+    /// Chronological normalized `0.0..=1.0` microphone levels captured for voice message waveforms.
+    level_history: Arc<Mutex<Vec<f32>>>,
+    started_at: Instant,
     pub phase: SpeechPhase,
     phase_since: Instant,
     /// Tracks where dictated words go in the message text, and which ones are already there.
@@ -47,13 +53,16 @@ pub(super) struct SpeechInput {
 impl SpeechInput {
     fn new(input: &TextInputRef, receiver: Option<Receiver<NativeSpeechEvent>>, phase: SpeechPhase) -> Self {
         let selection = input.selection();
+        let now = Instant::now();
         Self {
             session: None,
             receiver: RefCell::new(receiver),
             cancelled: Cell::new(false),
             latest_level: Arc::new(AtomicU32::new(NO_LEVEL)),
+            level_history: Arc::new(Mutex::new(Vec::with_capacity(128))),
+            started_at: now,
             phase,
-            phase_since: Instant::now(),
+            phase_since: now,
             dictation: Dictation::new(&input.text(), selection.start().index..selection.end().index),
             ended: false,
             levels: [0.0; 3],
@@ -70,10 +79,17 @@ impl SpeechInput {
         let (sender, receiver) = mpsc::channel();
         let signal = SignalToUI::new();
         let level = self.latest_level.clone();
+        let history = self.level_history.clone();
         self.session = Some(NativeSpeechSession::start(NativeSpeechOptions::default(), move |event| {
             if let NativeSpeechEvent::AudioLevel(value) = event {
+                let clamped = value.clamp(0.0, 1.0);
                 // Only draw the latest level value, don't queue them up.
-                level.store(value.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+                level.store(clamped.to_bits(), Ordering::Relaxed);
+                if let Ok(mut guard) = history.lock() {
+                    if guard.len() < MAX_LEVEL_HISTORY {
+                        guard.push(clamped);
+                    }
+                }
                 signal.set();
             } else if sender.send(event).is_ok() {
                 signal.set();
@@ -81,6 +97,24 @@ impl SpeechInput {
         })?);
         *self.receiver.get_mut() = Some(receiver);
         Ok(())
+    }
+
+    /// Elapsed duration since this speech capture session was started.
+    pub fn elapsed(&self) -> Duration {
+        self.started_at.elapsed()
+    }
+
+    /// Returns a snapshot of all normalized `0.0..=1.0` audio level samples recorded so far.
+    pub fn level_samples(&self) -> Vec<f32> {
+        self.level_history
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns the most recent smoothed audio level (`0.0..=1.0`).
+    pub fn latest_level(&self) -> f32 {
+        self.levels[2]
     }
 
     pub fn stop(&mut self) {

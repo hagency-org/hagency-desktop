@@ -12,7 +12,7 @@
 use std::sync::Arc;
 use makepad_widgets::*;
 use crate::{
-    avatar_cache::{get_or_fetch_avatar, process_avatar_updates, AvatarCacheEntry},
+    avatar_cache::{get_or_fetch_avatar, AvatarCacheEntry},
     home::rooms_list::RoomsListRef,
     room::FetchedRoomAvatar,
     shared::{avatar::{AvatarImage, AvatarWidgetRefExt}, slash_commands::SlashCommand, styles::*},
@@ -38,17 +38,17 @@ script_mod! {
         width: Fill, height: #(ROW_HEIGHT), flow: Right, spacing: 9, align: Align{y: 0.5}
         padding: Inset{left: 10, right: 10}
         show_bg: true, cursor: MouseCursor.Hand
-        draw_bg +: { color: #00000000, border_radius: 5.0 }
+        draw_bg +: { color: #00000000, border_radius: mod.widgets.RINX_RADIUS_SM }
         avatar := Avatar { width: 30, height: 30 }
         info := View {
             width: Fill, height: Fit, flow: Down, spacing: 1
             title := Label {
                 width: Fill, height: Fit, max_lines: 1, text_overflow: Ellipsis, padding: 0
-                draw_text +: { color: (COLOR_TEXT), text_style: theme.font_bold {font_size: (11 * mod.widgets.RINX_TEXT_SCALE), line_spacing: 1.0} }
+                draw_text +: { color: mod.widgets.RINX_INK, text_style: theme.font_bold {font_size: mod.widgets.RINX_FONT_MD, line_spacing: 1.0} }
             }
             subtitle := Label {
                 width: Fill, height: Fit, max_lines: 1, text_overflow: Ellipsis, padding: 0
-                draw_text +: { color: mod.widgets.RINX_MUTED, text_style: theme.font_regular {font_size: (9.5 * mod.widgets.RINX_TEXT_SCALE), line_spacing: 1.0} }
+                draw_text +: { color: mod.widgets.RINX_INK_SECONDARY, text_style: theme.font_regular {font_size: mod.widgets.RINX_FONT_XS, line_spacing: 1.0} }
             }
         }
     }
@@ -56,13 +56,13 @@ script_mod! {
     // The row shown while matches are still loading.
     mod.widgets.MentionLoadingRow = View {
         width: Fill, height: #(ROW_HEIGHT), flow: Right, spacing: 10, align: Align{x: 0.5, y: 0.5}
-        loading_spinner := LoadingSpinner {
+        loading_spinner := PacedLoadingSpinner {
             width: 20, height: 20
-            draw_bg +: { color: (COLOR_ACTIVE_PRIMARY), border_size: 2.5 }
+            draw_bg +: { color: mod.widgets.RINX_ACCENT, stroke_width: 2.5 }
         }
         loading_label := Label {
             height: Fit
-            draw_text +: { color: mod.widgets.RINX_MUTED, text_style: theme.font_regular {font_size: (10.5 * mod.widgets.RINX_TEXT_SCALE)} }
+            draw_text +: { color: mod.widgets.RINX_INK_SECONDARY, text_style: theme.font_regular {font_size: mod.widgets.RINX_FONT_SM} }
         }
     }
 
@@ -73,7 +73,7 @@ script_mod! {
         empty_label := Label {
             width: Fill, height: Fit, max_lines: 2, text_overflow: Ellipsis
             align: Align{x: 0.5}
-            draw_text +: { color: mod.widgets.RINX_MUTED, text_style: theme.font_regular {font_size: (10.5 * mod.widgets.RINX_TEXT_SCALE)} }
+            draw_text +: { color: mod.widgets.RINX_INK_SECONDARY, text_style: theme.font_regular {font_size: mod.widgets.RINX_FONT_SM} }
         }
     }
 
@@ -97,10 +97,10 @@ script_mod! {
                 flow: Down
                 show_bg: true
                 draw_bg +: {
-                    color: (COLOR_PRIMARY)
-                    border_radius: 5.0
+                    color: mod.widgets.RINX_ELEVATED
+                    border_radius: mod.widgets.RINX_RADIUS_MD
                     border_size: 1.0
-                    border_color: (COLOR_SECONDARY)
+                    border_color: mod.widgets.RINX_BORDER_OVERLAY
                     shadow_color: #0006
                     shadow_radius: 12.0
                     shadow_offset: vec2(0.0, 3.0)
@@ -114,7 +114,7 @@ script_mod! {
                     show_bg: true
                     draw_bg +: {
                         color: (COLOR_ROBRIX_PURPLE)
-                        border_radius: 5.0
+                        border_radius: mod.widgets.RINX_RADIUS_SM
                     }
                     header_label := Label {
                         width: Fill, height: Fit, max_lines: 1, text_overflow: Ellipsis, padding: 0
@@ -205,9 +205,9 @@ pub struct MentionablePopup {
     /// The last-drawn height of the list itself; used to help align the item selected
     /// via keyboard nav to the bottom of the viewport.
     #[rust] list_viewport_height: f64,
-    /// Whether all of the avatars in the currently-visible rows have been fully drawn.
-    /// If `false`, we'll try to update the avatar cache and re-draw avatars upon a UI Signal.
-    #[rust] is_fully_drawn: bool,
+    /// Last applied background color per row UID so `draw_walk` only calls
+    /// `script_apply_eval!` when focus or hover actually changes.
+    #[rust] row_bg_colors: rustc_hash::FxHashMap<WidgetUid, [u32; 4]>,
 }
 
 impl Widget for MentionablePopup {
@@ -217,10 +217,6 @@ impl Widget for MentionablePopup {
         }
 
         self.view.handle_event(cx, event, scope);
-
-        if !self.is_fully_drawn && matches!(event, Event::Signal) {
-            process_avatar_updates(cx);
-        }
 
         if let Event::Actions(actions) = event {
             let list = self.portal_list(cx, ids!(main_content.list_container.list));
@@ -269,10 +265,6 @@ impl Widget for MentionablePopup {
 
         self.position_content(cx);
 
-        // We treat the whole widget as fully drawn initially. If any avatars aren't available yet,
-        // then we set it to false so that future avatar updates can be grabbed and redrawn.
-        let mut fully_drawn = true;
-
         while let Some(widget) = self.view.draw_walk(cx, scope, walk).step() {
             let portal_list = widget.as_portal_list();
             let Some(mut list) = portal_list.borrow_mut() else { continue };
@@ -285,7 +277,7 @@ impl Widget for MentionablePopup {
                 }
                 let row = match self.items.get(index) {
                     Some(mention) => {
-                        let mut row_widget = build_row(cx, &mut list, index, mention, &mut fully_drawn);
+                        let mut row_widget = build_row(cx, &mut list, index, mention);
                         let color = if self.keyboard_focus_index == Some(index) {
                             self.color_focus
                         } else if self.pointer_hover_index == Some(index) {
@@ -293,7 +285,20 @@ impl Widget for MentionablePopup {
                         } else {
                             Vec4f::default()
                         };
-                        script_apply_eval!(cx, row_widget, { draw_bg.color: #(color) });
+                        let key = [
+                            color.x.to_bits(),
+                            color.y.to_bits(),
+                            color.z.to_bits(),
+                            color.w.to_bits(),
+                        ];
+                        let uid = row_widget.widget_uid();
+                        if self.row_bg_colors.get(&uid) != Some(&key) {
+                            if self.row_bg_colors.len() > 256 {
+                                self.row_bg_colors.clear();
+                            }
+                            self.row_bg_colors.insert(uid, key);
+                            script_apply_eval!(cx, row_widget, { draw_bg.color: #(color) });
+                        }
                         row_widget
                     }
                     None if self.is_loading => {
@@ -310,7 +315,6 @@ impl Widget for MentionablePopup {
                 row.draw_all(cx, scope);
             }
         }
-        self.is_fully_drawn = fully_drawn;
 
         // Block scrolling everywhere except inside the box.
         let content_area = self.view.view(cx, ids!(main_content)).area();
@@ -560,13 +564,13 @@ pub fn set_global_mention_popup(cx: &mut Cx, parent_ref: &WidgetRef) {
     *cx.global::<MentionablePopupRef>() = parent_ref.mentionable_popup(cx, ids!(mention_popup));
 }
 
-fn build_row(cx: &mut Cx, list: &mut PortalList, index: usize, item: &MentionItem, fully_drawn: &mut bool) -> WidgetRef {
+fn build_row(cx: &mut Cx, list: &mut PortalList, index: usize, item: &MentionItem) -> WidgetRef {
     match item {
         MentionItem::User { user_id, display_name, avatar_url } => {
             let new_widget = list.item(cx, index, id!(row));
             new_widget.label(cx, ids!(info.title)).set_text(cx, super::mention_text::user_label(user_id, Some(display_name)));
             new_widget.label(cx, ids!(info.subtitle)).set_visible(cx, false);
-            *fully_drawn &= set_user_avatar(cx, &new_widget, user_id, avatar_url.as_ref(), display_name);
+            set_user_avatar(cx, &new_widget, user_id, avatar_url.as_ref(), display_name);
             new_widget
         }
         MentionItem::NotifyRoom { room_name } => {
@@ -589,7 +593,7 @@ fn build_row(cx: &mut Cx, list: &mut PortalList, index: usize, item: &MentionIte
             new_widget.label(cx, ids!(info.title)).set_text(cx, &name);
             let alias = candidate.alias.as_ref().map(|a| a.as_str()).unwrap_or("");
             new_widget.label(cx, ids!(info.subtitle)).set_text(cx, alias);
-            *fully_drawn &= set_room_avatar(cx, &new_widget, candidate.room_name_id.room_id(), candidate.avatar_url.as_ref(), candidate.room_name_id.name_for_avatar());
+            set_room_avatar(cx, &new_widget, candidate.room_name_id.room_id(), candidate.avatar_url.as_ref(), candidate.room_name_id.name_for_avatar());
             new_widget
         }
         MentionItem::Command(cmd) => {
@@ -601,57 +605,37 @@ fn build_row(cx: &mut Cx, list: &mut PortalList, index: usize, item: &MentionIte
     }
 }
 
-/// Returns `true` once the avatar is fully drawn, `false` if it's still being fetched.
-fn set_user_avatar(cx: &mut Cx, row: &WidgetRef, user_id: &ruma::UserId, avatar_url: Option<&OwnedMxcUri>, display: &str) -> bool {
+fn set_user_avatar(cx: &mut Cx, row: &WidgetRef, user_id: &ruma::UserId, avatar_url: Option<&OwnedMxcUri>, display: &str) {
     let avatar = row.avatar(cx, ids!(avatar));
-    match avatar_url {
-        Some(mxc) => match get_or_fetch_avatar(cx, mxc) {
-            AvatarCacheEntry::Loaded(data) => {
-                let image = AvatarImage::from((mxc.clone(), data));
-                let _ = avatar.show_image(cx, None, |cx, img| utils::load_avatar_image(&img, cx, &image));
-                true
-            }
-            AvatarCacheEntry::Requested => {
-                avatar.show_user_text(cx, user_id, display);
-                false
-            }
-            AvatarCacheEntry::Failed => {
-                avatar.show_user_text(cx, user_id, display);
-                true
-            }
-        },
-        None => {
-            avatar.show_user_text(cx, user_id, display);
-            true
-        }
+    if let Some(mxc) = avatar_url
+        && let AvatarCacheEntry::Loaded(data) = get_or_fetch_avatar(cx, mxc)
+    {
+        let image = AvatarImage::from((mxc.clone(), data));
+        let _ = avatar.show_image(cx, None, |cx, img| utils::load_avatar_image(&img, cx, &image));
+        return;
     }
+    avatar.show_user_text(cx, user_id, display);
 }
 
 /// Resolves a room's avatar using the rooms list's metadata or the avatar cache.
-fn set_room_avatar(cx: &mut Cx, row: &WidgetRef, room_id: &OwnedRoomId, avatar_url: Option<&OwnedMxcUri>, name_for_avatar: Option<&str>) -> bool {
+fn set_room_avatar(cx: &mut Cx, row: &WidgetRef, room_id: &OwnedRoomId, avatar_url: Option<&OwnedMxcUri>, name_for_avatar: Option<&str>) {
     let avatar = row.avatar(cx, ids!(avatar));
     if cx.has_global::<RoomsListRef>() {
         if let Some(fetched) = cx.get_global::<RoomsListRef>().get_room_avatar(room_id) {
             if !matches!(fetched, FetchedRoomAvatar::Text(_)) {
                 avatar.show_room_avatar(cx, &fetched);
-                return true;
+                return;
             }
         }
     }
-    let mut fully_drawn = true;
-    if let Some(mxc) = avatar_url {
-        match get_or_fetch_avatar(cx, mxc) {
-            AvatarCacheEntry::Loaded(data) => {
-                let image = AvatarImage::from((mxc.clone(), data));
-                let _ = avatar.show_image(cx, None, |cx, img| utils::load_avatar_image(&img, cx, &image));
-                return true;
-            }
-            AvatarCacheEntry::Requested => fully_drawn = false,
-            AvatarCacheEntry::Failed => {}
-        }
+    if let Some(mxc) = avatar_url
+        && let AvatarCacheEntry::Loaded(data) = get_or_fetch_avatar(cx, mxc)
+    {
+        let image = AvatarImage::from((mxc.clone(), data));
+        let _ = avatar.show_image(cx, None, |cx, img| utils::load_avatar_image(&img, cx, &image));
+        return;
     }
     if let FetchedRoomAvatar::Text(fallback) = utils::avatar_from_room_name(name_for_avatar) {
         avatar.show_text(cx, Some(COLOR_UNKNOWN_ROOM_AVATAR), None, &fallback);
     }
-    fully_drawn
 }

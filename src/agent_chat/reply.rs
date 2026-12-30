@@ -13,7 +13,7 @@ use crate::shared::navigation_bar_button::NavigationBarButtonWidgetExt;
 const STALL: Duration = Duration::from_secs(300);
 
 pub fn fold_preview(body: &str) -> Option<String> {
-    if body.lines().count() <= 8 && body.graphemes(true).count() <= 1200 {
+    if body.lines().nth(8).is_none() && body.graphemes(true).nth(1200).is_none() {
         return None;
     }
     let preview = body
@@ -44,16 +44,22 @@ pub fn event_is_live(event: &EventTimelineItem) -> bool {
     event
         .latest_edit_json()
         .or_else(|| (!edited).then(|| event.original_json()).flatten())
+        .filter(|raw| raw.json().get().contains("org.matrix.msc4357.live"))
         .and_then(|raw| raw.get_field::<serde_json::Value>("content").ok())
         .flatten()
         .is_some_and(|content| content_is_live(&content))
 }
 
 #[derive(Default)]
-struct CollapsedReplies(HashSet<String>);
+struct CollapsedReplies {
+    ids: HashSet<String>,
+    generation: u64,
+}
 
 pub fn clear_session(cx: &mut Cx) {
-    cx.global::<CollapsedReplies>().0.clear();
+    let state = cx.global::<CollapsedReplies>();
+    state.ids.clear();
+    state.generation = state.generation.wrapping_add(1);
 }
 
 pub fn event_is_fresh(event: &EventTimelineItem) -> bool {
@@ -72,24 +78,30 @@ struct Reveal {
     live: bool,
     stalled: bool,
     changed: Option<Instant>,
+    preview: Option<String>,
 }
 impl Reveal {
     fn update(&mut self, body: &str, live: bool, fresh: bool, now: Instant) -> bool {
         if self.target == body && self.live == live {
             return false;
         }
-        let shown = &self.target[..self.visible_bytes];
-        let common_bytes: usize = shown
-            .graphemes(true)
-            .zip(body.graphemes(true))
-            .take_while(|(a, b)| a == b)
-            .map(|(a, _)| a.len())
-            .sum();
         self.visible_bytes = if live && fresh {
-            common_bytes
+            let shown = &self.target[..self.visible_bytes];
+            // Appends can extend the last grapheme (e.g. a combining mark).
+            if body.starts_with(shown) && shown.ends_with(|c: char| c.is_ascii_alphanumeric())
+                && body[shown.len()..].starts_with(|c: char| c.is_ascii_alphanumeric()) {
+                shown.len()
+            } else {
+                shown.graphemes(true)
+                    .zip(body.graphemes(true))
+                    .take_while(|(a, b)| a == b)
+                    .map(|(a, _)| a.len())
+                    .sum()
+            }
         } else {
             body.len()
         };
+        self.preview = if live && fresh { None } else { fold_preview(body) };
         self.target = body.to_owned();
         self.live = live;
         self.stalled = live && !fresh;
@@ -102,6 +114,7 @@ impl Reveal {
             .is_some_and(|time| now.duration_since(time) >= STALL)
         {
             self.stalled = self.live;
+            self.preview = fold_preview(&self.target);
             self.visible_bytes = self.target.len();
             return;
         }
@@ -110,9 +123,12 @@ impl Reveal {
         // Catch up in about a second even after a large network batch.
         self.visible_bytes += remaining
             .graphemes(true)
-            .take((count / 8).max(8))
+            .take((count / if self.interval() > 0.1 { 4 } else { 8 }).max(8))
             .map(str::len)
             .sum::<usize>();
+    }
+    fn interval(&self) -> f64 {
+        if self.target.len() >= 2048 { 0.2 } else { 0.1 }
     }
     fn active(&self) -> bool {
         self.live && !self.stalled
@@ -154,7 +170,167 @@ script_mod! {
     }
 }
 
-#[derive(Script, ScriptHook, Widget)]
+/// Incremental block-level HTML cache for streaming and folded Agent replies.
+/// Parses completed top-level Markdown blocks once at `\n\n` boundaries outside
+/// code fences and only re-parses the growing tail fragment on each reveal tick.
+#[derive(Default)]
+struct StreamHtmlCache {
+    committed_bytes: usize,
+    prefix_html: String,
+    folded: Option<(String, Option<FormattedBody>)>,
+}
+
+impl StreamHtmlCache {
+    fn clear(&mut self) {
+        self.committed_bytes = 0;
+        self.prefix_html.clear();
+        self.folded = None;
+    }
+
+    fn invalidate_prefix_if_rewritten(&mut self, visible_bytes: usize) {
+        if self.committed_bytes > visible_bytes {
+            self.committed_bytes = 0;
+            self.prefix_html.clear();
+        }
+    }
+
+    fn render_streaming_fragment(&mut self, visible: &str) -> Option<FormattedBody> {
+        if self.committed_bytes > visible.len() || !visible.is_char_boundary(self.committed_bytes) {
+            self.committed_bytes = 0;
+            self.prefix_html.clear();
+        }
+        let split = safe_markdown_split(visible);
+        if split > self.committed_bytes {
+            let chunk = &visible[self.committed_bytes..split];
+            if let Some(rendered) = super::presentation::markdown_body(chunk) {
+                self.prefix_html.push_str(&rendered.body);
+                self.committed_bytes = split;
+            } else if !self.prefix_html.is_empty() {
+                push_escaped_paragraph(&mut self.prefix_html, chunk);
+                self.committed_bytes = split;
+            }
+        }
+        let tail = &visible[self.committed_bytes..];
+        if self.prefix_html.is_empty() {
+            return super::presentation::markdown_body(tail);
+        }
+        let mut combined = String::with_capacity(self.prefix_html.len() + tail.len() + 32);
+        combined.push_str(&self.prefix_html);
+        if !tail.trim().is_empty() {
+            if let Some(rendered_tail) = super::presentation::markdown_body(tail) {
+                combined.push_str(&rendered_tail.body);
+            } else {
+                push_escaped_paragraph(&mut combined, tail);
+            }
+        }
+        Some(FormattedBody::html(combined))
+    }
+
+    fn render_folded(&mut self, preview: &str) -> Option<FormattedBody> {
+        if let Some((cached_preview, cached_html)) = &self.folded
+            && cached_preview == preview
+        {
+            return cached_html.clone();
+        }
+        let rendered = super::presentation::markdown_body(preview);
+        self.folded = Some((preview.to_owned(), rendered.clone()));
+        rendered
+    }
+}
+
+fn push_escaped_paragraph(out: &mut String, text: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    out.push_str("<p>");
+    for ch in trimmed.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\n' => out.push_str("<br />"),
+            other => out.push(other),
+        }
+    }
+    out.push_str("</p>\n");
+}
+
+/// Finds the largest byte index `<= text.len()` where a top-level Markdown block
+/// cleanly ends before a new top-level paragraph or ATX heading outside code fences.
+fn safe_markdown_split(text: &str) -> usize {
+    let mut fence: Option<(u8, usize)> = None;
+    let mut prev_blank = false;
+    let mut last_safe = 0usize;
+    let mut offset = 0usize;
+
+    for raw_line in text.split_inclusive('\n') {
+        let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let trimmed_start = line.trim_start_matches(' ');
+        let leading_spaces = line.len() - trimmed_start.len();
+
+        if let Some((fence_ch, fence_len)) = fence {
+            if leading_spaces <= 3 {
+                let run = trimmed_start.bytes().take_while(|&b| b == fence_ch).count();
+                if run >= fence_len && trimmed_start[run..].trim().is_empty() {
+                    fence = None;
+                }
+            }
+            prev_blank = false;
+            offset += raw_line.len();
+            continue;
+        }
+
+        if line.trim().is_empty() {
+            prev_blank = true;
+            offset += raw_line.len();
+            continue;
+        }
+
+        if prev_blank && offset > 0 && starts_clean_top_level_block(line) {
+            last_safe = offset;
+        }
+
+        if leading_spaces <= 3 {
+            let first = trimmed_start.as_bytes().first().copied();
+            if matches!(first, Some(b'`' | b'~')) {
+                let ch = first.unwrap();
+                let run = trimmed_start.bytes().take_while(|&b| b == ch).count();
+                if run >= 3 && (ch == b'~' || !trimmed_start[run..].contains('`')) {
+                    fence = Some((ch, run));
+                }
+            }
+        }
+        prev_blank = false;
+        offset += raw_line.len();
+    }
+    last_safe
+}
+
+fn starts_clean_top_level_block(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    // Indented lines, blockquotes, tables, list items, setext underlines, and
+    // link reference definitions may depend on or continue a preceding block.
+    if matches!(first, b' ' | b'\t' | b'>' | b'|' | b'[' | b'-' | b'*' | b'+' | b'=') {
+        return false;
+    }
+    // Reject ordered list markers (`1. `, `2) `).
+    if first.is_ascii_digit() {
+        let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+        if matches!(bytes.get(digits), Some(b'.' | b')'))
+            && bytes.get(digits + 1).is_none_or(|b| *b == b' ' || *b == b'\t')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Script, Widget)]
 pub struct AgentReply {
     #[deref]
     view: View,
@@ -169,13 +345,37 @@ pub struct AgentReply {
     #[rust]
     phase: usize,
     #[rust]
-    rendered: Option<(String, bool)>,
+    rendered: Option<(usize, bool, bool)>,
+    #[rust]
+    stream_cache: StreamHtmlCache,
+    #[rust]
+    applied_collapsed_gen: Option<u64>,
+    #[rust]
+    applied_language: Option<crate::i18n::Language>,
+}
+
+impl ScriptHook for AgentReply {
+    fn on_after_reload(&mut self, vm: &mut ScriptVm) {
+        vm.with_cx_mut(|cx| {
+            cx.stop_timer(self.timer);
+        });
+        self.timer = Timer::empty();
+        self.identity.clear();
+        self.reveal = Reveal::default();
+        self.formatted = None;
+        self.phase = 0;
+        self.rendered = None;
+        self.stream_cache.clear();
+        self.applied_collapsed_gen = None;
+        self.applied_language = None;
+    }
 }
 impl AgentReply {
     fn render(&mut self, cx: &mut Cx) {
         let active = self.reveal.active();
-        // Do not offer an unfinished streaming fragment as a completed answer.
-        self.view.view(cx, ids!(answer_actions)).set_visible(cx, !self.reveal.live && !self.reveal.target.is_empty());
+        // Keep the message body clean at rest: Copy, Forward, Markdown, and PDF actions
+        // are surfaced progressively via the floating hover toolbar and message context menu.
+        self.view.view(cx, ids!(answer_actions)).set_visible(cx, false);
         for (path, label) in [
             (ids!(answer_actions.answer_copy), "Copy"),
             (ids!(answer_actions.answer_forward), "Forward answer"),
@@ -187,10 +387,11 @@ impl AgentReply {
                 button.set_tooltip_text(crate::i18n::tr(label));
             }
         }
-        let preview = (!active)
-            .then(|| fold_preview(&self.reveal.target))
-            .flatten();
-        let collapsed = cx.global::<CollapsedReplies>().0.contains(&self.identity);
+        let preview = &self.reveal.preview;
+        let collapsed_state = cx.global::<CollapsedReplies>();
+        let collapsed = collapsed_state.ids.contains(&self.identity);
+        self.applied_collapsed_gen = Some(collapsed_state.generation);
+        self.applied_language = Some(crate::i18n::language());
         let folded = preview.is_some() && collapsed;
         let body = if active {
             &self.reveal.target[..self.reveal.visible_bytes]
@@ -201,18 +402,28 @@ impl AgentReply {
         };
         let rich = !active && !folded;
         // Avoid reparsing the same HTML on every frame.
-        let key = (body.to_owned(), rich);
+        let key = (body.len(), rich, folded);
         if self.rendered.as_ref() != Some(&key) {
             let content = self.view.html_or_plaintext(cx, ids!(agent_reply_body));
             // Folded and incrementally revealed bodies are Markdown fragments,
-            // not raw text. Reparse the visible fragment (never slice HTML).
-            let fragment = (!rich && self.formatted.is_some())
-                .then(|| super::presentation::markdown_body(body)).flatten();
+            // not raw text. Reuse the authoritative HTML when caught up to the
+            // full target, cache folded previews, and parse streaming fragments
+            // incrementally at safe block boundaries (never slicing HTML).
+            let use_full_formatted = rich || (active && body.len() == self.reveal.target.len());
+            let fragment = if !use_full_formatted && self.formatted.is_some() {
+                if folded {
+                    self.stream_cache.render_folded(body)
+                } else {
+                    self.stream_cache.render_streaming_fragment(body)
+                }
+            } else {
+                None
+            };
             crate::home::room_screen::populate_text_message_content(
                 cx,
                 &content,
                 body,
-                if rich { self.formatted.as_ref() } else { fragment.as_ref() },
+                if use_full_formatted { self.formatted.as_ref() } else { fragment.as_ref() },
                 None,
                 None,
                 None,
@@ -262,7 +473,7 @@ impl Widget for AgentReply {
             self.reveal.tick(Instant::now());
             self.phase += 1;
             self.timer = if self.reveal.active() {
-                cx.start_timeout(0.1)
+                cx.start_timeout(self.reveal.interval())
             } else {
                 Timer::empty()
             };
@@ -276,20 +487,29 @@ impl Widget for AgentReply {
                     button.visible() && button.clicked(actions)
                 })
             {
-                let collapsed = &mut cx.global::<CollapsedReplies>().0;
-                if !collapsed.remove(&self.identity) {
-                    if collapsed.len() >= 2048 {
-                        collapsed.clear();
+                let collapsed_state = cx.global::<CollapsedReplies>();
+                if !collapsed_state.ids.remove(&self.identity) {
+                    if collapsed_state.ids.len() >= 2048 {
+                        collapsed_state.ids.clear();
                     }
-                    collapsed.insert(self.identity.clone());
+                    collapsed_state.ids.insert(self.identity.clone());
                 }
+                collapsed_state.generation = collapsed_state.generation.wrapping_add(1);
                 self.render(cx);
                 self.redraw(cx);
             }
         }
     }
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        self.render(cx);
+        if self.view.visible() {
+            let collapsed_gen = cx.global::<CollapsedReplies>().generation;
+            let lang = crate::i18n::language();
+            if self.applied_collapsed_gen != Some(collapsed_gen)
+                || self.applied_language != Some(lang)
+            {
+                self.render(cx);
+            }
+        }
         self.view.draw_walk(cx, scope, walk)
     }
 }
@@ -327,16 +547,32 @@ impl AgentReplyRef {
             inner.identity = identity;
             inner.reveal = Reveal::default();
             inner.rendered = None;
+            inner.stream_cache.clear();
         }
         if inner.formatted.as_ref().map(|f| (&f.body, &f.format))
             != formatted.map(|f| (&f.body, &f.format))
         {
+            // Live fragments use their own Markdown. A changed HTML suffix
+            // cannot affect the visible prefix unless formatting toggles.
+            if inner.formatted.is_some() != formatted.is_some() || !inner.reveal.active() {
+                inner.rendered = None;
+            }
             inner.formatted = formatted.cloned();
-            inner.rendered = None;
         }
-        inner.reveal.update(body, live, fresh, Instant::now());
+        let was_active = inner.reveal.active();
+        if inner.reveal.update(body, live, fresh, Instant::now()) {
+            let visible_bytes = inner.reveal.visible_bytes;
+            inner.stream_cache.invalidate_prefix_if_rewritten(visible_bytes);
+            // update retains only identical graphemes. A rewrite that cuts
+            // into the rendered prefix must also invalidate equal-length edits.
+            if !was_active || !inner.reveal.active()
+                || inner.rendered.is_some_and(|(len, _, _)| len > inner.reveal.visible_bytes)
+            {
+                inner.rendered = None;
+            }
+        }
         if inner.reveal.active() && inner.timer.0 == 0 {
-            inner.timer = cx.start_timeout(0.1);
+            inner.timer = cx.start_timeout(inner.reveal.interval());
         }
         if !inner.reveal.active() {
             cx.stop_timer(inner.timer);
@@ -360,6 +596,7 @@ impl AgentReplyRef {
             inner.identity.clear();
             inner.reveal = Reveal::default();
             inner.rendered = None;
+            inner.stream_cache.clear();
         }
     }
 }
@@ -394,7 +631,7 @@ mod tests {
             assert_eq!(reply.clicked_action(&mut cx, &actions), Some(expected));
         }
         assert_eq!(reply.borrow().unwrap().reveal.target, body);
-        assert!(reply.borrow().unwrap().view.view(&mut cx, ids!(answer_actions)).visible());
+        assert!(!reply.borrow().unwrap().view.view(&mut cx, ids!(answer_actions)).visible());
         let uid = reply.borrow().unwrap().view.navigation_bar_button(&mut cx, ids!(answer_actions.answer_pdf)).widget_uid();
         let actions = cx.capture_actions(|cx| cx.widget_action(uid, crate::shared::navigation_bar_button::NavigationBarButtonAction::Clicked));
         reply.populate(&mut cx, "account|other-room|stream".into(), "partial", None, true, true);
@@ -404,7 +641,7 @@ mod tests {
         assert_eq!(reply.clicked_action(&mut cx, &actions), None);
         reply.populate(&mut cx, "other-account|room|final".into(), "new answer", None, false, false);
         assert_eq!(reply.borrow().unwrap().reveal.target, "new answer");
-        assert!(reply.borrow().unwrap().view.view(&mut cx, ids!(answer_actions)).visible());
+        assert!(!reply.borrow().unwrap().view.view(&mut cx, ids!(answer_actions)).visible());
     }
     #[test]
     fn folded_and_expanded_agent_reply_both_use_rich_text() {
@@ -429,7 +666,7 @@ mod tests {
             let uid = inner.view.navigation_bar_button(&mut cx, path).widget_uid();
             let actions = cx.capture_actions(|cx| cx.widget_action(uid, crate::shared::navigation_bar_button::NavigationBarButtonAction::Clicked));
             inner.handle_event(&mut cx, &Event::Actions(actions), &mut Scope::empty());
-            assert_eq!(cx.global::<CollapsedReplies>().0.contains("fixture"), collapsed);
+            assert_eq!(cx.global::<CollapsedReplies>().ids.contains("fixture"), collapsed);
             assert_eq!(inner.view.navigation_bar_button(&mut cx, ids!(agent_reply_expand)).visible(), collapsed);
             assert_eq!(inner.view.navigation_bar_button(&mut cx, ids!(agent_reply_collapse)).visible(), !collapsed);
             assert!(inner.view.view(&mut cx,ids!(agent_reply_body.html_view)).visible());
@@ -469,6 +706,28 @@ mod tests {
         assert!(!r.active());
     }
     #[test]
+    fn long_stream_keeps_graphemes_and_immediately_settles_with_the_original_preview() {
+        let now = Instant::now();
+        let mut r = Reveal::default();
+        let body = "**中文**👨‍👩‍👧‍👦\n".repeat(180);
+        r.update(&body, true, true, now);
+        assert_eq!(r.interval(), 0.2);
+        r.tick(now);
+        let shown = r.visible_bytes;
+        assert!(shown > 0 && shown < body.len());
+        assert!(r.preview.is_none());
+        let appended = format!("{body}more");
+        r.update(&appended, true, true, now);
+        assert_eq!(r.visible_bytes, shown);
+        let edited = appended.replacen("中文", "正文", 1);
+        r.update(&edited, true, true, now);
+        assert_eq!(r.visible_bytes, 2);
+        r.update(&edited, false, true, now);
+        assert_eq!(r.preview, fold_preview(&edited));
+        assert_eq!(r.visible_bytes, edited.len());
+        assert_eq!(r.target, edited);
+    }
+    #[test]
     fn final_edit_removes_the_live_marker() {
         assert!(content_is_live(
             &serde_json::json!({"org.matrix.msc4357.live": {}})
@@ -503,5 +762,101 @@ mod tests {
             inner.view.html_or_plaintext(&mut cx, ids!(agent_reply_body)).clear_selection(&mut cx);
         }
         assert!(!cx.new_draw_event.will_redraw());
+    }
+
+    #[test]
+    fn incremental_stream_cache_splits_blocks_safely_and_sanitizes_html() {
+        let mut cache = StreamHtmlCache::default();
+        let part1 = "## 标题\n\n**时间点很重要：**截至\n\n```rust\nlet x = 1;\n\nlet y = 2;\n```\n\n第二段正文";
+        // Inside the fenced code block, `\n\n` must NOT be treated as a split boundary.
+        let inside_fence = "## 标题\n\n**时间点很重要：**截至\n\n```rust\nlet x = 1;\n\nlet y = 2;";
+        let split_in_fence = safe_markdown_split(inside_fence);
+        assert!(
+            !inside_fence[..split_in_fence].contains("```rust"),
+            "must not split inside an unclosed code fence"
+        );
+        let html1 = cache.render_streaming_fragment(part1).unwrap();
+        assert!(cache.committed_bytes > 0);
+        assert!(html1.body.contains("<h2>标题</h2>"));
+        assert!(html1.body.contains("<strong>时间点很重要：</strong>截至"));
+        assert!(html1.body.contains("<pre>"));
+        assert!(html1.body.contains("第二段正文"));
+
+        // Growing the tail reuses committed prefix without dropping content, and still sanitizes XSS.
+        let part2 = format!("{part1}\n\n**第三段**\n\n<script>evil()</script>");
+        let prev_committed = cache.committed_bytes;
+        let html2 = cache.render_streaming_fragment(&part2).unwrap();
+        assert!(cache.committed_bytes >= prev_committed);
+        assert!(!html2.body.contains("<script"));
+        assert!(html2.body.contains("<strong>第三段</strong>"));
+
+        // Rewrite invalidates committed prefix cleanly.
+        cache.invalidate_prefix_if_rewritten(4);
+        assert_eq!(cache.committed_bytes, 0);
+        assert!(cache.prefix_html.is_empty());
+    }
+
+    #[test]
+    fn reload_stops_streaming_timer_and_resets_cached_render_state() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (template_ref, mut widget) = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, { mod.widgets.AgentReply {} });
+            let template_obj = value.as_object().expect("AgentReply template object");
+            let template_ref = vm.new_object_ref(template_obj);
+            let widget = WidgetRef::script_from_value(vm, value);
+            widget.register_as_ui_root(vm);
+            (template_ref, widget)
+        });
+        let reply = widget.as_agent_reply();
+        reply.populate(
+            &mut cx,
+            "account|room|stream".into(),
+            "Streaming reply body",
+            None,
+            true,
+            true,
+        );
+        {
+            let inner = reply.borrow().unwrap();
+            assert_ne!(inner.timer.0, 0, "live reply must arm reveal timer");
+            assert_eq!(inner.identity, "account|room|stream");
+            assert!(inner.rendered.is_some());
+        }
+
+        // Simulate PortalList `reuse_items: true` reload cycle.
+        cx.with_vm(|vm| {
+            let val: ScriptValue = template_ref.as_object().into();
+            widget.script_apply(vm, &Apply::Reload, &mut Scope::empty(), val);
+        });
+        {
+            let inner = reply.borrow().unwrap();
+            assert_eq!(inner.timer.0, 0, "reload must stop and clear reveal timer");
+            assert!(inner.identity.is_empty());
+            assert!(inner.reveal.target.is_empty());
+            assert!(inner.formatted.is_none());
+            assert!(inner.rendered.is_none());
+            assert!(inner.applied_collapsed_gen.is_none());
+            assert!(inner.applied_language.is_none());
+        }
+
+        // Re-populating the same identity after reload must repopulate the cleared body.
+        reply.populate(
+            &mut cx,
+            "account|room|stream".into(),
+            "Streaming reply body",
+            None,
+            false,
+            false,
+        );
+        let inner = reply.borrow().unwrap();
+        assert_eq!(
+            inner
+                .view
+                .label(&cx, ids!(agent_reply_body.plaintext_view.pt_label))
+                .text(),
+            "Streaming reply body"
+        );
     }
 }

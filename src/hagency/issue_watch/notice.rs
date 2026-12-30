@@ -128,6 +128,9 @@ fn quoted(text: &str) -> String {
 /// The watcher's notice in a timeline event, when it is one.
 pub fn of_event(event: &matrix_sdk_ui::timeline::EventTimelineItem) -> Option<Notice> {
     let raw = event.latest_json()?;
+    if !raw.json().get().contains(MARKER) {
+        return None;
+    }
     // Unreadable JSON is simply not a hand-off: the message renders as sent.
     let value: Value = serde_json::from_str(raw.json().get()).ok()?;
     Notice::from_content(&value["content"])

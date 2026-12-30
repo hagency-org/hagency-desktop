@@ -1,11 +1,12 @@
-//! The rail's avatar button: shows the signed-in user's avatar and opens Settings.
+//! The rail's avatar button: shows the signed-in user's avatar and opens the account menu.
 //! Split out of `navigation_tab_bar.rs` (R4) with no behavior change.
 
 use crate::theme::Snapshot as ThemeSnapshot;
 use makepad_widgets::*;
+use matrix_sdk::encryption::VerificationState;
+use matrix_sdk::ruma::{OwnedMxcUri, OwnedUserId};
 use super::get_own_profile;
 use crate::{
-    avatar_cache,
     login::login_screen::LoginAction,
     logout::logout_confirm_modal::LogoutAction,
     profile::{
@@ -33,7 +34,7 @@ script_mod! {
         // from Rust, so leave the built-in tooltip text empty.
         tooltip_text: ""
         // ...but it still needs a name for assistive technology.
-        a11y_name: #(crate::i18n::tr("Settings"))
+        a11y_name: #(crate::i18n::tr("Account"))
 
         // Use the same size/shape bounds as other buttons in the NavigationTabBar
         width: Fill,
@@ -84,18 +85,8 @@ script_mod! {
     }
 }
 
-/// The icon in the NavigationTabBar that shows the user's avatar.
-///
-/// This widget serves as both the visual user-avatar indicator AND the
-/// entry point to the SettingsScreen — clicking it opens settings and
-/// marks this button as the currently-selected navigation tab.
-///
-/// `ProfileIcon` derefs into [`NavigationBarButton`], so it inherits the
-/// hover/selected background animations and emits
-/// `NavigationBarButtonAction::Clicked` on tap (handled by `NavigationTabBar`
-/// to navigate to the Settings screen). Its dynamic tooltip (which includes
-/// verification badge state) is emitted by this widget itself rather than
-/// using `NavigationBarButton`'s built-in `tooltip_text`.
+/// The desktop account menu trigger. The inner button handles clicks and
+/// selection, while this widget adds the profile and verification tooltip.
 #[derive(Script, Widget)]
 pub struct ProfileIcon {
     #[rust]
@@ -104,13 +95,25 @@ pub struct ProfileIcon {
     pub inner: NavigationBarButton,
     #[rust]
     own_profile: Option<UserProfile>,
+    /// Last avatar binding applied in `draw_walk` so every window redraw doesn't
+    /// re-invoke `memory_budget::load_image_with_cost` -> `collect_images(cx)`.
+    #[rust]
+    bound_avatar: Option<BoundProfileAvatar>,
+}
+
+enum BoundProfileAvatar {
+    Image(OwnedMxcUri, std::sync::Weak<std::sync::Arc<[u8]>>),
+    Text(OwnedUserId, String),
+    Unknown(u64),
 }
 
 impl ScriptHook for ProfileIcon {
     fn on_after_apply(&mut self, vm: &mut ScriptVm, _: &Apply, _: &mut Scope, _: ScriptValue) {
         self.appearance = crate::theme::snapshot_for_vm(vm);
+        self.bound_avatar = None;
     }
     fn on_after_reload(&mut self, vm: &mut ScriptVm) {
+        self.bound_avatar = None;
         vm.with_cx_mut(|cx| {
             if self.own_profile.is_none() {
                 self.own_profile = get_own_profile(cx);
@@ -138,18 +141,17 @@ impl Widget for ProfileIcon {
             self.own_profile = get_own_profile(cx);
         }
 
-        // A UI Signal indicates that a user profile or avatar may have been updated.
+        // A UI Signal indicates that a user profile or avatar may have been updated
+        // (top-level `App` drains the profile and avatar queues before widgets see `Signal`).
         if let Event::Signal = event {
             let mut needs_redraw = false;
             // Refetch our profile if we don't have it yet.
             if self.own_profile.is_none() {
-                user_profile_cache::process_user_profile_updates(cx);
                 self.own_profile = get_own_profile(cx);
                 needs_redraw = self.own_profile.is_some();
             }
-            // If we're waiting for an avatar image, process avatar updates.
+            // If we're waiting for an avatar image, pick it up from the cache.
             if let Some(p) = self.own_profile.as_mut() && p.avatar_state.uri().is_some() {
-                avatar_cache::process_avatar_updates(cx);
                 let new_data = p.avatar_state.update_from_cache(cx);
                 needs_redraw |= new_data.is_some();
                 if new_data.is_some() {
@@ -259,20 +261,29 @@ impl Widget for ProfileIcon {
         let area = self.inner.view.area();
         match event.hits(cx, area) {
             Hit::FingerLongPress(_) | Hit::FingerHoverIn(_) => {
-                let (verification_str, bg_color) = self.inner.view
-                    .verification_badge(cx, ids!(verification_badge))
-                    .tooltip_content();
-                let text = self.own_profile.as_ref().map_or_else(
-                    || String::from("Not logged in (or disconnected).\n\nClick/tap to access all settings."),
-                    |p| crate::i18n::format("Logged in {verification_str}as \"{0}\".\n\nClick/tap to access all settings.", &[("verification_str", (verification_str).to_string()), ("0", (p.displayable_name()).to_string())]),
-                );
                 let mut options = CalloutTooltipOptions {
                     position: if effective_is_desktop(cx) { TooltipPosition::Right } else { TooltipPosition::Top },
                     ..Default::default()
                 };
-                if let Some(c) = bg_color {
-                    options.bg_color = Some(c);
-                }
+                let text = if let Some(profile) = &self.own_profile {
+                    let badge = self.inner.view.verification_badge(cx, ids!(verification_badge));
+                    let template = match badge.verification_state() {
+                        VerificationState::Verified => {
+                            options.text_color = Some(self.appearance.role("color.status.success.foreground"));
+                            options.bg_color = Some(self.appearance.role("color.status.success.background"));
+                            "Logged in and verified as \"{0}\".\n\nClick to manage accounts."
+                        }
+                        VerificationState::Unverified => {
+                            options.text_color = Some(self.appearance.role("color.status.danger.foreground"));
+                            options.bg_color = Some(self.appearance.role("color.status.danger.background"));
+                            "Logged in but not verified as \"{0}\".\n\nClick to manage accounts."
+                        }
+                        VerificationState::Unknown => "Logged in as \"{0}\".\n\nClick to manage accounts.",
+                    };
+                    crate::i18n::format(template, &[("0", profile.displayable_name().to_owned())])
+                } else {
+                    crate::i18n::tr("Not logged in (or disconnected).\n\nClick to manage accounts.").to_owned()
+                };
                 cx.widget_action(
                     self.widget_uid(),
                     TooltipAction::HoverIn {
@@ -293,25 +304,50 @@ impl Widget for ProfileIcon {
         let our_own_avatar = self.inner.view.avatar(cx, ids!(our_own_avatar));
         let Some(own_profile) = self.own_profile.as_ref() else {
             // If we don't have a profile, default to an unknown avatar.
-            our_own_avatar.show_text(
-                cx,
-                Some(self.appearance.role("color.content.disabled")),
-                None, // don't make this avatar clickable; we handle clicks on this ProfileIcon widget directly.
-                "",
-            );
+            if !matches!(self.bound_avatar, Some(BoundProfileAvatar::Unknown(rev)) if rev == self.appearance.revision) {
+                our_own_avatar.show_text(
+                    cx,
+                    Some(self.appearance.role("color.content.disabled")),
+                    None, // don't make this avatar clickable; we handle clicks on this ProfileIcon widget directly.
+                    "",
+                );
+                self.bound_avatar = Some(BoundProfileAvatar::Unknown(self.appearance.revision));
+            }
             return self.inner.draw_walk(cx, scope, walk);
         };
 
         let mut drew_avatar = false;
         if let Some(avatar_image) = own_profile.avatar_state.image() {
-            drew_avatar = our_own_avatar.show_image(
+            let already_bound = matches!(
+                &self.bound_avatar,
+                Some(BoundProfileAvatar::Image(uri, data))
+                    if uri == &avatar_image.uri && std::sync::Weak::ptr_eq(data, &avatar_image.data)
+            ) && (our_own_avatar.borrow().is_some_and(|inner| inner.image(cx, ids!(img_view.img)).has_content())
+                || {
+                    let key = crate::media_cache::MediaFetchScope::capture()
+                        .cache_key(std::path::Path::new(avatar_image.uri.as_str()));
+                    makepad_widgets::makepad_draw::image_cache::is_decoding_image(cx, &key, Some((1, 1)))
+                });
+            if already_bound {
+                drew_avatar = true;
+            } else if our_own_avatar.show_image(
                 cx,
                 None, // don't make this avatar clickable; we handle clicks on this ProfileIcon widget directly.
                 |cx, img| utils::load_avatar_image(&img, cx, avatar_image),
-            ).is_ok();
+            ).is_ok() {
+                self.bound_avatar = Some(BoundProfileAvatar::Image(avatar_image.uri.clone(), avatar_image.data.clone()));
+                drew_avatar = true;
+            }
         }
         if !drew_avatar {
-            our_own_avatar.show_user_text(cx, &own_profile.user_id, own_profile.displayable_name());
+            let name = own_profile.displayable_name();
+            if !matches!(
+                &self.bound_avatar,
+                Some(BoundProfileAvatar::Text(uid, prev_name)) if uid == &own_profile.user_id && prev_name == name
+            ) {
+                our_own_avatar.show_user_text(cx, &own_profile.user_id, name);
+                self.bound_avatar = Some(BoundProfileAvatar::Text(own_profile.user_id.clone(), name.to_owned()));
+            }
         }
 
         self.inner.draw_walk(cx, scope, walk)

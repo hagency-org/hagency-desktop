@@ -8,7 +8,8 @@ use matrix_sdk::{
     encryption::identities::UserIdentity,
     ruma::{OwnedUserId, UserId},
 };
-use std::{cell::RefCell, collections::BTreeMap};
+use rustc_hash::FxHashMap;
+use std::cell::RefCell;
 
 use crate::{
     matrix_context::SessionPin,
@@ -19,13 +20,23 @@ thread_local! {
     /// Whether we've verified each user that the UI has asked about.
     /// The key is a user ID,
     /// and the value is that user's verification state, or `None` while it's being fetched.
-    static USER_VERIFICATION_CACHE: RefCell<BTreeMap<OwnedUserId, Option<UserVerificationState>>> = const { RefCell::new(BTreeMap::new()) };
+    static USER_VERIFICATION_CACHE: RefCell<FxHashMap<OwnedUserId, Option<UserVerificationState>>> = RefCell::new(FxHashMap::default());
     static CACHE_SESSION: RefCell<Option<SessionPin>> = const { RefCell::new(None) };
 }
+
+const MAX_USER_VERIFICATION_CACHE_ENTRIES: usize = 4096;
 
 /// Retire already-rendered trust as well as pending updates on SDK replacement,
 /// including a re-login with the very same Matrix user and device IDs.
 fn refresh_cache_session() -> bool {
+    let still_current = CACHE_SESSION.with_borrow(|session| {
+        session
+            .as_ref()
+            .is_some_and(SessionPin::matches_live_counters)
+    });
+    if still_current {
+        return false;
+    }
     let current = crate::sliding_sync::get_client()
         .and_then(|client| SessionPin::capture(&client))
         .filter(SessionPin::is_current);
@@ -73,6 +84,9 @@ pub fn get_or_fetch_user_verification_state(
     USER_VERIFICATION_CACHE.with_borrow_mut(|cache| {
         if let Some(state) = cache.get(user_id) {
             return *state;
+        }
+        if cache.len() >= MAX_USER_VERIFICATION_CACHE_ENTRIES {
+            cache.clear();
         }
         cache.insert(user_id.to_owned(), None);
         submit_async_request(MatrixRequest::GetUserVerificationState {
@@ -136,11 +150,14 @@ pub fn clear_user_verification_cache(_cx: &mut Cx) {
 }
 
 fn apply_update(
-    cache: &mut BTreeMap<OwnedUserId, Option<UserVerificationState>>,
+    cache: &mut FxHashMap<OwnedUserId, Option<UserVerificationState>>,
     update: UserVerificationUpdate,
 ) {
     match update {
         UserVerificationUpdate::States(states) => {
+            if cache.len().saturating_add(states.len()) > MAX_USER_VERIFICATION_CACHE_ENTRIES {
+                cache.clear();
+            }
             cache.extend(states.into_iter().map(|(user, state)| (user, Some(state))))
         }
         UserVerificationUpdate::OwnIdentityChanged => cache.clear(),
@@ -153,7 +170,7 @@ mod tests {
     #[test]
     fn identity_reset_replaces_trust() {
         let user = ruma::user_id!("@bob:test").to_owned();
-        let mut cache = BTreeMap::new();
+        let mut cache = FxHashMap::default();
         let update = |state| UserVerificationUpdate::States(vec![(user.clone(), state)]);
         apply_update(&mut cache, update(UserVerificationState::Verified));
         assert_eq!(cache[&user], Some(UserVerificationState::Verified));

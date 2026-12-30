@@ -4,7 +4,7 @@ use crate::{
     Scope,
     codex::{Error, Result},
 };
-use hagency_runtime::room_tools::{RoomOperation, ROOM_HISTORY_RESULT_BYTES};
+use hagency_runtime::room_tools::{RoomOperation, ROOM_REPLY_BYTES};
 use tokio::{
     sync::{mpsc, oneshot},
     time::Instant,
@@ -31,7 +31,7 @@ pub struct RoomReply {
 }
 impl RoomReply {
     pub fn new(text: String, is_error: bool) -> Result<Self> {
-        if text.len() > ROOM_HISTORY_RESULT_BYTES {
+        if text.len() > ROOM_REPLY_BYTES {
             return Err(Error::Protocol("room tool result too large"));
         }
         Ok(Self { text, is_error })
@@ -150,6 +150,6 @@ mod tests {
         task.abort();
         pending.closed().await;
         assert!(pending.is_closed());
-        assert!(RoomReply::new("x".repeat(ROOM_HISTORY_RESULT_BYTES + 1), false).is_err());
+        assert!(RoomReply::new("x".repeat(ROOM_REPLY_BYTES + 1), false).is_err());
     }
 }

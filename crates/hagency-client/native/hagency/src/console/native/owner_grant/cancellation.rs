@@ -10,6 +10,9 @@ pub struct OwnerGrantCancellationReview {
     gate: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 impl OwnerGrantCancellationReview {
+    pub(crate) fn park(self) -> std::sync::Arc<std::sync::Mutex<Option<Self>>> {
+        self.manager.owner.clone().park(self)
+    }
     pub fn summary(&self) -> OwnerGrantSummary {
         self.original.summary()
     }

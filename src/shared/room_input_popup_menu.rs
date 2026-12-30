@@ -12,8 +12,9 @@ script_mod! {
     mod.widgets.RoomInputPopupMenuButton = RobrixIconButton {
         height: 38
         width: Fill
+        flow: Flow.Right{wrap: false, row_align: RowAlign.Top}
         margin: 0
-        padding: Inset{left: 10, right: 12, top: 9, bottom: 9}
+        padding: Inset{left: 10, right: 12, top: 0, bottom: 0}
         spacing: 10
         align: Align{x: 0, y: 0.5}
 
@@ -90,8 +91,31 @@ script_mod! {
                 draw_icon.svg: ICON_SQUARES
                 text: #(crate::i18n::tr("Share mini app")) i18n_text: "Share mini app"
             }
+            create_poll_button := mod.widgets.RoomInputPopupMenuButton {
+                draw_icon.svg: ICON_USAGE
+                text: #(crate::i18n::tr("Create poll")) i18n_text: "Create poll"
+            }
+            start_call_button := mod.widgets.RoomInputPopupMenuButton {
+                draw_icon.svg: crate_resource("self://resources/icons/video_call.svg")
+                text: #(crate::i18n::tr("Voice or video call")) i18n_text: "Voice or video call"
+            }
         }
     }
+}
+
+/// Dedicated action emitted when the "Create poll" or "Voice or video call" button in [`RoomInputPopupMenu`] is clicked.
+///
+/// Kept separate from [`RoomInputPopupMenuAction`] so parallel branches do not collide on
+/// `room_screen.rs`'s exhaustive match; Wave 1 integration can handle this directly or fold
+/// it into `RoomInputPopupMenuAction`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RoomInputPopupMenuPollAction {
+    /// Emitted by the RoomInputPopupMenu when the create poll button is clicked.
+    CreatePoll,
+    /// Emitted when the user starts or joins an audio/video call from the `+` menu.
+    StartCall,
+    #[default]
+    None,
 }
 
 /// Widget actions related to the room input popup menu.
@@ -146,6 +170,17 @@ impl Widget for RoomInputPopupMenu {
 
 impl WidgetMatchEvent for RoomInputPopupMenu {
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions, _scope: &mut Scope) {
+        if self.button(cx, ids!(create_poll_button)).clicked(actions) {
+            self.close(cx);
+            cx.widget_action(self.widget_uid(), RoomInputPopupMenuPollAction::CreatePoll);
+            return;
+        }
+        if self.button(cx, ids!(start_call_button)).clicked(actions) {
+            self.close(cx);
+            cx.widget_action(self.widget_uid(), RoomInputPopupMenuPollAction::StartCall);
+            return;
+        }
+
         let action = if self.button(cx, ids!(upload_photo_video_button)).clicked(actions) {
             RoomInputPopupMenuAction::UploadPhotoOrVideo
         } else if self.button(cx, ids!(upload_file_button)).clicked(actions) {
@@ -190,7 +225,10 @@ impl RoomInputPopupMenu {
         self.button(cx, ids!(upload_photo_video_button)).reset_hover(cx);
         self.button(cx, ids!(upload_file_button)).reset_hover(cx);
         self.button(cx, ids!(send_location_button)).reset_hover(cx);
+        self.button(cx, ids!(article_editor_button)).reset_hover(cx);
         self.button(cx, ids!(share_mini_app_button)).reset_hover(cx);
+        self.button(cx, ids!(create_poll_button)).reset_hover(cx);
+        self.button(cx, ids!(start_call_button)).reset_hover(cx);
     }
 
     pub fn is_event_within_popup_menu(&self, cx: &mut Cx, event: &Event) -> bool {
@@ -247,4 +285,50 @@ impl RoomInputPopupMenuRef {
         }
     }
 
+    pub fn create_poll_selected(&self, actions: &Actions) -> bool {
+        matches!(
+            actions.find_widget_action(self.widget_uid()).cast(),
+            RoomInputPopupMenuPollAction::CreatePoll
+        )
+    }
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_poll_button_closes_menu_and_emits_action() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut menu = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, { mod.widgets.RoomInputPopupMenu {} });
+            let menu = RoomInputPopupMenu::script_from_value(vm, value);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "RoomInputPopupMenu script errors: {errors:?}");
+            menu
+        });
+
+        menu.show(&mut cx);
+        assert!(menu.is_open());
+
+        let btn_uid = menu.button(&cx, ids!(create_poll_button)).widget_uid();
+        let click_actions = cx.capture_actions(|cx| {
+            cx.widget_action(btn_uid, ButtonAction::Clicked(KeyModifiers::default()));
+        });
+        let emitted = cx.capture_actions(|cx| {
+            menu.handle_event(cx, &Event::Actions(click_actions), &mut Scope::empty());
+        });
+
+        assert!(!menu.is_open());
+        assert_eq!(
+            emitted
+                .find_widget_action(menu.widget_uid())
+                .cast::<RoomInputPopupMenuPollAction>(),
+            RoomInputPopupMenuPollAction::CreatePoll
+        );
+    }
 }

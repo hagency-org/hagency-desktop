@@ -20,26 +20,27 @@ script_mod! {
 
         width: Fill,
         height: (mod.widgets.ROOM_FILTER_HEIGHT),
+        flow: Flow.Right{wrap: false, row_align: RowAlign.Top},
 
         show_bg: true,
         draw_bg +: {
             // Subtle inset surface so the field reads clearly on white headers /
             // near-white modals as well as on the canvas.
-            color: (RBX_BG_SURFACE_SUBTLE)
-            border_radius: (RBX_RADIUS_XS)
-            border_color: (RBX_STROKE_SOFT)
+            color: mod.widgets.RINX_FIELD
+            border_radius: mod.widgets.RINX_RADIUS_XS
+            border_color: mod.widgets.RINX_BORDER
             border_size: 1.0
         }
 
         padding: Inset{top: 3, bottom: 3, left: 10, right: 4.5}
         margin: 0
-        spacing: 4,
+        spacing: 6,
         align: Align{x: 0.0, y: 0.5},
 
         Icon {
             draw_icon +: {
                 svg: (ICON_SEARCH),
-                color: (RBX_FG_TERTIARY),
+                color: mod.widgets.RINX_INK_TERTIARY,
             }
             icon_walk: Walk{width: 14, height: 14}
         }
@@ -47,8 +48,9 @@ script_mod! {
         input := RobrixTextInput {
             width: Fill,
             height: Fit,
+            min_height: 0,
             flow: Flow.Right { wrap: false },
-            padding: 5
+            padding: Inset{top: 4, bottom: 4, left: 4, right: 4}
             
             empty_text: #(crate::i18n::tr("Filter rooms & spaces...")) i18n_empty_text: "Filter rooms & spaces..."
             autocapitalize: None,
@@ -57,14 +59,14 @@ script_mod! {
             // one inset surface (no white patch over the subtle ring).
             draw_bg +: {
                 border_size: 0.0
-                color: (RBX_BG_SURFACE_SUBTLE)
-                color_hover: (RBX_BG_SURFACE_SUBTLE)
-                color_focus: (RBX_BG_SURFACE_SUBTLE)
-                color_down: (RBX_BG_SURFACE_SUBTLE)
-                color_empty: (RBX_BG_SURFACE_SUBTLE)
+                color: mod.widgets.RINX_FIELD
+                color_hover: mod.widgets.RINX_FIELD
+                color_focus: mod.widgets.RINX_FIELD
+                color_down: mod.widgets.RINX_FIELD
+                color_empty: mod.widgets.RINX_FIELD
             }
             draw_text +: {
-                text_style: REGULAR_TEXT { font_size: (10 * mod.widgets.RINX_TEXT_SCALE) },
+                text_style: REGULAR_TEXT { font_size: mod.widgets.RINX_FONT_SM },
             }
         }
 

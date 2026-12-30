@@ -113,6 +113,11 @@ impl Store {
     /// Accept a catalog if it verifies and is not older than the one held.
     /// The sequence check stops a replayed catalog un-withdrawing an app.
     pub fn accept_catalog(&mut self, json: &str) -> Result<(), String> {
+        if let Some(held) = &self.held
+            && held.json == json
+        {
+            return Ok(());
+        }
         let (catalog, signing_bytes) = if self.github_catalog_required {
             let verified = github_catalog::verify_document(json.as_bytes())?;
             let signing_bytes = verified.catalog().signing_bytes()?;

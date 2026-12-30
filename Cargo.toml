@@ -11,7 +11,7 @@ license = "Apache-2.0"
 readme = "README.md"
 categories = ["gui"]
 repository = "https://github.com/hagency-org/hagency-desktop"
-version = "0.5.0-rc.24"
+version = "0.5.0-rc.28"
 metadata.makepad-auto-version = "zqpv-Yj-K7WNVK2I8h5Okhho46Q="
 
 [package.metadata.cargo-machete]
@@ -140,6 +140,7 @@ blake3 = "1.8"
 num_cpus = "1.17.0"
 rand = "0.8.5"
 rangemap = "1.5.0"
+rustc-hash = "2.1.1"
 sanitize-filename = "0.6"
 serde = "1.0"
 emojis = { version = "=0.9.0", features = ["serde"] }
@@ -210,9 +211,14 @@ tracing-appender = "0.2.5"
 [target.'cfg(target_os = "ios")'.dependencies]
 robius-web-auth-session = { git = "https://github.com/project-robius/robius" }
 
-## On Android, the matrix-sdk no longer sets up TLS roots for rustls by default,
-## so we have to do it manually.
+## Bridge MakepadActivity's OAuth callback and system bar contrast via JNI on Android.
 [target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "0.21.1", default-features = false }
+robius-android-env = { version = "0.2.0", features = ["makepad"] }
+
+## On Android and OHOS, the matrix-sdk no longer sets up TLS roots for rustls by default,
+## so we have to do it manually.
+[target.'cfg(any(target_os = "android", target_env = "ohos"))'.dependencies]
 webpki-root-certs = "1"
 
 # AWS-LC has no pregenerated ABI bindings for OpenHarmony.
@@ -223,7 +229,8 @@ napi-ohos = "0.1.3"
 
 
 ## Article editor on desktop: pasting images and picking several images at once.
-[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))'.dependencies]
+dark-light = "2"
 arboard = { version = "3.4", default-features = false, features = ["image-data"] }
 rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
 
@@ -239,11 +246,7 @@ objc2-foundation = { version = "=0.3.2", default-features = false, features = ["
 objc2-user-notifications = { version = "=0.3.2", default-features = false, features = ["std", "block2", "UNNotificationContent", "UNNotificationRequest", "UNNotificationTrigger", "UNNotificationSettings", "UNUserNotificationCenter"] }
 # The jit line: AppKit calls go through upstream's shared Apple bindings (the fork exposed them
 # as makepad_platform::os::apple::apple_sys and os::apple_util).
-makepad-apple-sys = { path = ".sources/makepad/libs/apple_sys" }
-
-[target.'cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))'.dependencies]
-dark-light = "2"
-
+makepad-apple-sys = { git = "https://github.com/kevinaboos/makepad", branch = "button-grab-key-focus" }
 
 [features]
 # Native-only original-source adoption; confirmation still belongs to the owner.
@@ -273,10 +276,13 @@ development-credential-files = ["hagency-store/development-credential-files"]
 development-native-helper = ["hagency-platform/development-native-helper"]
 # Ordinary Hagency Desktop builds include the native management and worker flow.
 # Instrumentation and isolated fixture support remain explicit opt-ins above.
-default = ["standalone", "agent_chat", "shared-budget-execution"]
+default = ["standalone", "octos-local", "agent_chat", "shared-budget-execution"]
+## Mobile builds (iOS & Android): Matrix collaboration, remote octos, and
+## Hagency control-plane types without local CLI, octos-local, or local daemon.
+mobile = ["standalone", "agent_chat", "shared-budget-execution"]
 ## The standalone app's entry point (window, menus, `app_main!`). A host that
 ## links Rinx as a module disables it.
-standalone = ["octos-local", "octos-remote"]
+standalone = ["octos-remote"]
 ## Standalone Octos modes (ADR 0007). `octos-local`: Rinx owns one local
 ## kernel (the packaged `octos` next to the executable, never one on PATH),
 ## started on the first authorized AI request and stopped on exit.
@@ -323,6 +329,10 @@ name = "palpo_action_room"
 required-features = ["palpo-instrument"]
 
 [patch.crates-io]
+# Unify crates.io makepad-android-state / makepad-jni-sys (pulled by robius-*)
+# with .sources/makepad to avoid duplicate JNI_OnLoad symbols on Android.
+makepad-android-state = { path = ".sources/makepad/libs/android_state" }
+makepad-jni-sys = { path = ".sources/makepad/libs/jni-sys" }
 # Keep direct Ruma types on the same official revision as the SDK.
 ruma = { git = "https://github.com/ruma/ruma", rev = "caf1ac05a9fd347158b60505ef8546a2ff18ae7c" }
 ruma-client-api = { git = "https://github.com/ruma/ruma", rev = "caf1ac05a9fd347158b60505ef8546a2ff18ae7c" }
@@ -394,6 +404,8 @@ debug = false
 [profile.release]
 debug = false
 strip = "symbols"
+lto = "thin"
+codegen-units = 4
 
 ## An optimized profile for development, with full debug info and assertions.
 [profile.debug-opt]
@@ -440,7 +452,7 @@ info_plist = "packaging/ios/Info.additions.plist"
 ## Configuration for `cargo packager`
 [package.metadata.packager]
 product_name = "Hagency Desktop"
-identifier = "org.hagency.desktop"
+identifier = "org.hagency.hagency"
 category = "SocialNetworking"
 authors = [
     "Project Robius <contact@robius.rs>",
@@ -473,8 +485,9 @@ icons = [
     "./resources/icon.ico",
 ]
 out_dir = "./dist"
-# One pinned local assistant runtime; installed beside Rinx by the packager.
-external-binaries = ["./dist/runtime/octos"]
+# Pinned local assistant runtime, minimal process guardian, and standalone headless owner daemon;
+# installed beside Hagency by the packager.
+external-binaries = ["./dist/runtime/octos", "./dist/runtime/hagency-guardian", "./dist/runtime/hagency-daemon"]
 
 ## Here, we define the list of resource directories for both Makepad and Rinx.
 ## The `src` directory is based on `./dist/` as the `out_dir` (above), which is where the
@@ -490,6 +503,8 @@ resources = [
     { src = "./dist/runtime/licenses/octos-LICENSE", target = "licenses/octos-LICENSE" },
     # The packaging hook stages by binary name. Makepad loads by crate name.
     { src = "./dist/resources/hagency", target = "rinx" },
+    # On-demand PDF.js viewer assets (loaded lazily from disk instead of .rodata).
+    { src = "./resources/pdf-preview", target = "resources/pdf-preview" },
 ]
 
 ## We use the `robius-packaging-commands` tool to build the entire Rinx app project,
@@ -505,7 +520,9 @@ robius-packaging-commands before-each-package \
     --binary-name hagency \
     --path-to-binary ./target/release/hagency \
     --add-deb-dep geoclue-2.0 && \
-python3 tools/package-octos.py desktop"""
+python3 tools/package-octos.py desktop && \
+python3 tools/package-guardian.py desktop && \
+python3 tools/package-daemon.py desktop"""
 
 ## This is not yet implemented, so remove it.
 # deep_link_protocols = [
@@ -644,6 +661,7 @@ makepad-markdown = { path = ".sources/makepad/compat/makepad-markdown" }
 makepad-markdown-widgets = { path = ".sources/makepad/compat/makepad-markdown-widgets" }
 
 [patch."https://github.com/kevinaboos/makepad"]
+makepad-apple-sys = { path = ".sources/makepad/libs/apple_sys" }
 makepad-widgets = { path = ".sources/makepad/widgets" }
 makepad-code-editor = { path = ".sources/makepad/code_editor" }
 
@@ -715,5 +733,5 @@ required-features = ["onboarding-test-support"]
 name = "message_metadata_review"
 required-features = ["onboarding-test-support"]
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
 ashpd = { version = "=0.10.3", default-features = false, features = ["async-std"] }

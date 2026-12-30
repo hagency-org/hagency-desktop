@@ -78,6 +78,27 @@ impl Store {
     }
 }
 
+fn hidden_ids(store: &Store) -> std::collections::HashSet<OwnedRoomId> {
+    store.rooms.iter().filter(|(_, state)| state.hidden_through.is_some())
+        .map(|(id, _)| id.clone()).collect()
+}
+
+pub(super) fn hidden_rooms() -> std::collections::HashSet<OwnedRoomId> {
+    with_store(|store| hidden_ids(store))
+}
+
+#[cfg(test)]
+#[test]
+fn hidden_snapshot_excludes_restored_chats_even_with_a_history_cutoff() {
+    let id = ruma::room_id!("!a:example.org").to_owned();
+    let mut store = Store::default();
+    store.rooms.insert(id.clone(), ChatState { hidden_through: Some(10), cleared_through: Some(10) });
+    let before = hidden_ids(&store);
+    assert!(store.rooms.get_mut(&id).unwrap().observe(11));
+    assert!(before.contains(&id));
+    assert!(hidden_ids(&store).is_empty());
+}
+
 pub fn is_hidden(room: &RoomId) -> bool {
     with_store(|s| {
         s.rooms

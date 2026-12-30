@@ -3,7 +3,7 @@
 use super::{NativeError, hash, remove, store, unavailable};
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use hagency_store::private;
-use matrix_sdk_store_encryption::StoreCipher;
+use matrix_sdk_store_encryption::{EncryptedValueBase64, StoreCipher};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -14,6 +14,7 @@ use std::{
 const CHUNK: usize = 32 * 1024;
 const MAX_ENTRIES: usize = 8192;
 const MAX_CHUNKS: usize = 32768;
+const BINARY_BLOCK_MAGIC: &[u8; 4] = b"HCB1";
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Manifest {
@@ -40,13 +41,117 @@ struct Block {
     index: usize,
     bytes: Vec<u8>,
 }
-fn block_id(cipher: &StoreCipher, block: &Block) -> Result<String, NativeError> {
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockFormat {
+    Binary,
+    LegacyJson,
+}
+
+fn hex_encode(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn encode_block(block: &Block) -> Result<Vec<u8>, NativeError> {
+    let scope_len = u32::try_from(block.scope.len()).map_err(|_| unavailable())?;
+    let path_len = u32::try_from(block.path.len()).map_err(|_| unavailable())?;
+    let bytes_len = u32::try_from(block.bytes.len()).map_err(|_| unavailable())?;
+    let index = u64::try_from(block.index).map_err(|_| unavailable())?;
+    let total = BINARY_BLOCK_MAGIC.len()
+        + 4
+        + block.scope.len()
+        + 4
+        + block.path.len()
+        + 8
+        + 4
+        + block.bytes.len();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(BINARY_BLOCK_MAGIC);
+    out.extend_from_slice(&scope_len.to_le_bytes());
+    out.extend_from_slice(block.scope.as_bytes());
+    out.extend_from_slice(&path_len.to_le_bytes());
+    out.extend_from_slice(block.path.as_bytes());
+    out.extend_from_slice(&index.to_le_bytes());
+    out.extend_from_slice(&bytes_len.to_le_bytes());
+    out.extend_from_slice(&block.bytes);
+    Ok(out)
+}
+
+fn decode_block(plain: &[u8]) -> Result<Block, NativeError> {
+    if !plain.starts_with(BINARY_BLOCK_MAGIC) {
+        return Err(unavailable());
+    }
+    let mut rest = &plain[BINARY_BLOCK_MAGIC.len()..];
+    fn take_u32(rest: &mut &[u8]) -> Result<usize, NativeError> {
+        let (head, tail) = rest.split_at_checked(4).ok_or_else(unavailable)?;
+        *rest = tail;
+        Ok(u32::from_le_bytes(head.try_into().map_err(|_| unavailable())?) as usize)
+    }
+    fn take_slice<'a>(rest: &mut &'a [u8], len: usize) -> Result<&'a [u8], NativeError> {
+        let (head, tail) = rest.split_at_checked(len).ok_or_else(unavailable)?;
+        *rest = tail;
+        Ok(head)
+    }
+    let scope_len = take_u32(&mut rest)?;
+    let scope = std::str::from_utf8(take_slice(&mut rest, scope_len)?)
+        .map_err(|_| unavailable())?
+        .to_owned();
+    let path_len = take_u32(&mut rest)?;
+    let path = std::str::from_utf8(take_slice(&mut rest, path_len)?)
+        .map_err(|_| unavailable())?
+        .to_owned();
+    let index_bytes = take_slice(&mut rest, 8)?;
+    let index = usize::try_from(u64::from_le_bytes(
+        index_bytes.try_into().map_err(|_| unavailable())?,
+    ))
+    .map_err(|_| unavailable())?;
+    let bytes_len = take_u32(&mut rest)?;
+    if bytes_len > CHUNK {
+        return Err(unavailable());
+    }
+    let bytes = take_slice(&mut rest, bytes_len)?.to_vec();
+    if !rest.is_empty() {
+        return Err(unavailable());
+    }
+    Ok(Block {
+        scope,
+        path,
+        index,
+        bytes,
+    })
+}
+
+fn block_id_from_plain(cipher: &StoreCipher, plain: &[u8]) -> String {
+    hex_encode(&cipher.hash_key("hagency-shared-claude-native-v1", plain))
+}
+
+fn legacy_block_id(cipher: &StoreCipher, block: &Block) -> Result<String, NativeError> {
     let plain = serde_json::to_vec(block).map_err(|_| unavailable())?;
-    Ok(cipher
-        .hash_key("hagency-shared-claude-native-v1", &plain)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+    Ok(block_id_from_plain(cipher, &plain))
+}
+
+fn encrypt_block_plain(cipher: &StoreCipher, plain: Vec<u8>) -> Result<Vec<u8>, NativeError> {
+    let encrypted = cipher
+        .encrypt_value_base64_data(plain)
+        .map_err(|_| unavailable())?;
+    serde_json::to_vec(&encrypted).map_err(|_| unavailable())
+}
+
+fn decrypt_block(cipher: &StoreCipher, raw: &[u8]) -> Result<(Block, BlockFormat), NativeError> {
+    if let Ok(encrypted) = serde_json::from_slice::<EncryptedValueBase64>(raw) {
+        let plain = cipher
+            .decrypt_value_base64_data(encrypted)
+            .map_err(|_| unavailable())?;
+        return Ok((decode_block(&plain)?, BlockFormat::Binary));
+    }
+    let block: Block = cipher.decrypt_value(raw).map_err(|_| unavailable())?;
+    Ok((block, BlockFormat::LegacyJson))
 }
 
 pub(super) fn cipher(root: &Path) -> Result<StoreCipher, NativeError> {
@@ -266,6 +371,76 @@ mod tests {
         assert!(restore(&cipher, &source, &scope, "assignment", 1, &archive).is_err());
         assert!(!source.join("config").exists());
     }
+    #[test]
+    fn shared_claude_archive_uses_compact_blocks_and_restores_legacy_json_blocks() {
+        let (_tmp, source, archive, cipher) = fixture();
+        let scope = "a".repeat(64);
+        let payload = vec![0xAB; CHUNK];
+        std::fs::write(source.join("config/session"), &payload).unwrap();
+        seal(&cipher, &source, &scope, "assignment", 1, &archive).unwrap();
+        let m = manifest(&cipher, &archive).unwrap().unwrap();
+        let id = m.entries.iter().flat_map(|e| &e.chunks).next().unwrap();
+        let on_disk = std::fs::read(archive.join(id)).unwrap();
+        // Compact binary + base64 envelope for a 32KB chunk is ~44KB, never ~500KB JSON array bloat.
+        assert!(
+            on_disk.len() < 64 * 1024,
+            "expected compact encrypted block < 64 KiB, got {} bytes",
+            on_disk.len()
+        );
+
+        // Verify backward-compatible restore of a legacy JSON-encrypted archive.
+        let legacy_archive = archive.with_file_name("legacy-archive");
+        private::directory(&legacy_archive).unwrap();
+        let legacy_block = Block {
+            scope: scope.clone(),
+            path: "config/session".into(),
+            index: 0,
+            bytes: b"legacy-native-state".to_vec(),
+        };
+        let legacy_id = legacy_block_id(&cipher, &legacy_block).unwrap();
+        private::write_new(
+            &legacy_archive.join(&legacy_id),
+            &cipher.encrypt_value(&legacy_block).unwrap(),
+        )
+        .unwrap();
+        let legacy_manifest = Manifest {
+            version: 1,
+            scope: scope.clone(),
+            directory: source.file_name().unwrap().to_str().unwrap().into(),
+            assignment: "assignment".into(),
+            generation: 1,
+            entries: vec![
+                Entry {
+                    path: "config".into(),
+                    directory: true,
+                    executable: false,
+                    chunks: vec![],
+                },
+                Entry {
+                    path: "config/session".into(),
+                    directory: false,
+                    executable: false,
+                    chunks: vec![legacy_id],
+                },
+                Entry {
+                    path: "home".into(),
+                    directory: true,
+                    executable: false,
+                    chunks: vec![],
+                },
+            ],
+        };
+        private::replace(
+            &legacy_archive.join("manifest"),
+            &cipher.encrypt_value(&legacy_manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(restore(&cipher, &source, &scope, "assignment", 1, &legacy_archive).unwrap());
+        assert_eq!(
+            std::fs::read(source.join("config/session")).unwrap(),
+            b"legacy-native-state"
+        );
+    }
 }
 fn read(path: &Path, limit: usize) -> Result<Vec<u8>, NativeError> {
     let file = private::open(path, false).map_err(store)?;
@@ -418,19 +593,16 @@ pub(super) fn seal(
                     index: entry.chunks.len(),
                     bytes,
                 };
-                let id = block_id(cipher, &block)?;
+                let plain = encode_block(&block)?;
+                let id = block_id_from_plain(cipher, &plain);
                 let target = archive.join(&id);
                 if !target.try_exists().map_err(|_| unavailable())? {
-                    private::write_new(
-                        &target,
-                        &cipher.encrypt_value(&block).map_err(|_| unavailable())?,
-                    )
-                    .map_err(store)?;
+                    let encrypted = encrypt_block_plain(cipher, plain)?;
+                    private::write_new(&target, &encrypted).map_err(store)?;
                 } else {
-                    let retained: Block = cipher
-                        .decrypt_value(&read(&target, 1024 * 1024)?)
-                        .map_err(|_| unavailable())?;
-                    if retained != block {
+                    let (retained, format) =
+                        decrypt_block(cipher, &read(&target, 1024 * 1024)?)?;
+                    if format != BlockFormat::Binary || retained != block {
                         return Err(unavailable());
                     }
                 }
@@ -496,15 +668,18 @@ pub(super) fn restore(
             }
             let mut file = private::open(&path, true).map_err(store)?;
             for (index, id) in entry.chunks.iter().enumerate() {
-                let block: Block = cipher
-                    .decrypt_value(&read(&archive.join(id), 1024 * 1024)?)
-                    .map_err(|_| unavailable())?;
+                let (block, format) =
+                    decrypt_block(cipher, &read(&archive.join(id), 1024 * 1024)?)?;
+                let computed_id = match format {
+                    BlockFormat::Binary => block_id_from_plain(cipher, &encode_block(&block)?),
+                    BlockFormat::LegacyJson => legacy_block_id(cipher, &block)?,
+                };
                 if block.scope != scope
                     || block.path != entry.path
                     || block.index != index
                     || block.bytes.is_empty()
                     || block.bytes.len() > CHUNK
-                    || block_id(cipher, &block)? != *id
+                    || computed_id != *id
                 {
                     return Err(unavailable());
                 }

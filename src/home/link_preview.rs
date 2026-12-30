@@ -15,8 +15,11 @@ use url::Url;
 use crate::{
     home::room_screen::TimelineUpdate,
     media_cache::MediaCache,
-    shared::text_or_image::{TextOrImageRef, TextOrImageWidgetRefExt},
-    shared::navigation_bar_button::NavigationBarButtonWidgetExt,
+    shared::{
+        lazy_view::LazyViewWidgetExt,
+        navigation_bar_button::NavigationBarButtonWidgetRefExt,
+        text_or_image::{TextOrImageRef, TextOrImageWidgetRefExt},
+    },
     sliding_sync::{submit_async_request, MatrixRequest, UrlPreviewError},
 };
 use super::link_preview_policy::is_preview_worth_showing;
@@ -69,15 +72,16 @@ script_mod! {
             width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: #(PREVIEW_GAP)
         }
 
-        collapsible_buttons := View {
-            width: Fill, height: Fit,
-            flow: Right,
-            align: Align{x: 0.5, y: 0.5},
-            padding: Inset{top: 4},
-            visible: false,
+        collapsible_buttons := LazyView {
+            template: View {
+                width: Fill, height: Fit,
+                flow: Right,
+                align: Align{x: 0.5, y: 0.5},
+                padding: Inset{top: 4},
 
-            expand_button := PreviewToggle {icon.draw_icon.svg: ICON_CHEVRON_DOWN}
-            collapse_button := PreviewToggle {visible: false icon.draw_icon.svg: ICON_CHEVRON_UP}
+                expand_button := PreviewToggle {icon.draw_icon.svg: ICON_CHEVRON_DOWN}
+                collapse_button := PreviewToggle {visible: false icon.draw_icon.svg: ICON_CHEVRON_UP}
+            }
         }
 
         preview_template: RoundedView {
@@ -160,6 +164,10 @@ pub struct LinkPreview {
     /// The links that were last populated in this widget, to avoid unnecessary repopulation.
     #[rust]
     last_populated_links: Vec<Url>,
+    /// Index of the currently hovered preview card, so `Event::ClearHover` skips
+    /// `script_apply_eval!` on every non-hovered link preview across the timeline.
+    #[rust]
+    hovered_card: Option<usize>,
     /// `clear` has left this widget empty and nothing changed it since. Messages that never
     /// show previews clear theirs on every draw; a clear that changes nothing must not ask for
     /// a redraw, because one asked for while drawing is drawn in the next frame.
@@ -215,43 +223,89 @@ impl ScriptHook for LinkPreview {
             self.update_button_and_visibility(vm.cx_mut());
         }
     }
+
+    fn on_after_reload(&mut self, vm: &mut ScriptVm) {
+        let old_children = std::mem::take(&mut self.children);
+        self.last_populated_links.clear();
+        self.is_expanded = false;
+        self.columns = 0;
+        self.card_width = 0.0;
+        self.card_height = 0.0;
+        self.hovered_card = None;
+        self.cleared = true;
+        vm.with_cx_mut(|cx| {
+            for child in &old_children {
+                child.text_or_image(cx, ids!(image)).clear(cx);
+            }
+            if let Some(mut previews) = self.view.view(cx, ids!(previews)).borrow_mut() {
+                if !previews.children.is_empty() {
+                    previews.children.clear();
+                    cx.widget_tree_mark_dirty(previews.widget_uid());
+                }
+            }
+            let collapsible = self.view.lazy_view(cx, ids!(collapsible_buttons));
+            if collapsible.visible() {
+                collapsible.set_visible(cx, false);
+            }
+        });
+    }
 }
 
 impl Widget for LinkPreview {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        // clear hovers on every link preview card and the show more/fewer buttons
+        // Clear hovers only when a preview card is actually hovered or toggle is visible.
         if let Event::ClearHover = event {
-            for item in self.children.iter() {
+            if let Some(index) = self.hovered_card.take()
+                && let Some(item) = self.children.get(index)
+            {
                 reset_hover(cx, item);
             }
-            self.reset_toggle_hover(cx);
+            if self.children.len() > 1 {
+                self.reset_toggle_hover(cx);
+            }
         }
 
         // Handle collapsible button clicks
         if let Event::Actions(actions) = event {
-            let expand_btn = self.view.navigation_bar_button(cx, ids!(collapsible_buttons.expand_button));
-            let collapse_btn = self.view.navigation_bar_button(cx, ids!(collapsible_buttons.collapse_button));
-            if expand_btn.clicked(actions) || collapse_btn.clicked(actions) {
-                self.is_expanded = !self.is_expanded;
-                self.update_button_and_visibility(cx);
-                cx.redraw_all();
+            let buttons = self.view.lazy_view(cx, ids!(collapsible_buttons)).content();
+            if !buttons.is_empty() {
+                let expand_btn = buttons.navigation_bar_button(cx, ids!(expand_button));
+                let collapse_btn = buttons.navigation_bar_button(cx, ids!(collapse_button));
+                if expand_btn.clicked(actions) || collapse_btn.clicked(actions) {
+                    self.is_expanded = !self.is_expanded;
+                    self.update_button_and_visibility(cx);
+                    self.redraw(cx);
+                }
             }
         }
 
         for (index, view) in self.children.iter().enumerate().filter(|(_, view)| view.visible()) {
             match event.hits(cx, view.area()) {
                 Hit::FingerHoverIn(_) | Hit::FingerDown(_) => {
-                    let mut view = view.clone();
-                    script_apply_eval!(cx, view, {
-                        draw_bg.color: mod.widgets.RINX_HOVER
-                    });
+                    if self.hovered_card != Some(index) {
+                        if let Some(prev) = self.hovered_card.replace(index)
+                            && let Some(prev_view) = self.children.get(prev)
+                        {
+                            reset_hover(cx, prev_view);
+                        }
+                        let mut view = view.clone();
+                        script_apply_eval!(cx, view, {
+                            draw_bg.color: mod.widgets.RINX_HOVER
+                        });
+                    }
                 }
                 Hit::FingerHoverOut(_) => {
-                    reset_hover(cx, view);
+                    if self.hovered_card == Some(index) {
+                        self.hovered_card = None;
+                        reset_hover(cx, view);
+                    }
                 }
                 Hit::FingerUp(fe) => {
                     // return to normal bg color
-                    reset_hover(cx, view);
+                    if self.hovered_card == Some(index) {
+                        self.hovered_card = None;
+                        reset_hover(cx, view);
+                    }
                     if fe.is_over && fe.is_primary_hit() && fe.was_tap() {
                         if let Some(link) = self.last_populated_links.get(index) {
                             cx.widget_action(
@@ -313,10 +367,12 @@ impl LinkPreview {
             child.set_visible(cx, self.is_expanded || index < self.columns.max(1));
         }
         let hidden = self.children.len().saturating_sub(self.columns.max(1));
+        let collapsible = self.view.lazy_view(cx, ids!(collapsible_buttons));
         if hidden > 0 {
-            self.view.view(cx, ids!(collapsible_buttons)).set_visible(cx, true);
-            let expand_btn = self.view.navigation_bar_button(cx, ids!(collapsible_buttons.expand_button));
-            let collapse_btn = self.view.navigation_bar_button(cx, ids!(collapsible_buttons.collapse_button));
+            collapsible.set_visible(cx, true);
+            let buttons = collapsible.content();
+            let expand_btn = buttons.navigation_bar_button(cx, ids!(expand_button));
+            let collapse_btn = buttons.navigation_bar_button(cx, ids!(collapse_button));
             if self.is_expanded {
                 expand_btn.set_visible(cx, false);
                 collapse_btn.set_visible(cx, true);
@@ -332,13 +388,17 @@ impl LinkPreview {
             }
             self.reset_toggle_hover(cx);
         } else {
-            self.view.view(cx, ids!(collapsible_buttons)).set_visible(cx, false);
+            collapsible.set_visible(cx, false);
         }
     }
 
     fn reset_toggle_hover(&self, cx: &mut Cx) {
-        for path in [ids!(collapsible_buttons.expand_button), ids!(collapsible_buttons.collapse_button)] {
-            if let Some(mut button) = self.view.navigation_bar_button(cx, path).borrow_mut() {
+        let buttons = self.view.lazy_view(cx, ids!(collapsible_buttons)).content();
+        if buttons.is_empty() {
+            return;
+        }
+        for path in [ids!(expand_button), ids!(collapse_button)] {
+            if let Some(mut button) = buttons.navigation_bar_button(cx, path).borrow_mut() {
                 button.animator_play(cx, ids!(hover.off));
                 cx.widget_action(button.widget_uid(), TooltipAction::HoverOut);
             }
@@ -359,6 +419,12 @@ impl LinkPreview {
 }
 
 impl LinkPreviewRef {
+    /// Returns `true` when this widget is visible and currently displays at least one preview card.
+    pub fn has_visible_previews(&self) -> bool {
+        self.borrow()
+            .is_some_and(|inner| inner.visible && !inner.children.is_empty())
+    }
+
     /// Clears any displayed link preview(s), resetting this widget to its empty state.
     ///
     /// Needed for messages that never show link previews (e.g. redacted messages).
@@ -373,6 +439,8 @@ impl LinkPreviewRef {
             inner.is_expanded = false;
             inner.columns = 0;
             inner.card_width = 0.0;
+            inner.card_height = 0.0;
+            inner.hovered_card = None;
             inner.update_button_and_visibility(cx);
             inner.redraw(cx);
             inner.cleared = true;
@@ -400,7 +468,9 @@ impl LinkPreviewRef {
         let mut all_drawn = true;
         let accepted_links: Vec<Url> = previewable_links(links).into_iter().filter(|link| {
             let entry = link_preview_cache.get_or_fetch_link_preview(link.as_str());
-            all_drawn &= !matches!(entry, LinkPreviewCacheEntry::Requested);
+            if matches!(entry, LinkPreviewCacheEntry::Requested) {
+                all_drawn &= link_preview_cache.rows.row.is_some();
+            }
             is_preview_worth_showing(&entry)
         }).collect();
 
@@ -572,6 +642,7 @@ where
 
 /// The cache for link previews, specific to a given timeline.
 pub struct LinkPreviewCache {
+    pub(crate) rows: crate::media_cache::PendingRows<TimestampedCacheEntry>,
     /// The actual cached data.
     cache: BTreeMap<String, Arc<Mutex<TimestampedCacheEntry>>>,
     /// A channel to send updates to a particular timeline when a link preview request has completed.
@@ -588,6 +659,7 @@ impl LinkPreviewCache {
     ) -> Self {
         Self {
             cache: BTreeMap::new(),
+            rows: crate::media_cache::PendingRows::new(),
             timeline_update_sender,
         }
     }
@@ -624,12 +696,15 @@ impl LinkPreviewCache {
         }
 
         if let Some(entry) = self.cache.get(url) {
-            return entry.lock().unwrap().entry.clone();
+            let state = entry.lock().unwrap().entry.clone();
+            if matches!(state, LinkPreviewCacheEntry::Requested) { self.rows.watch(entry); }
+            return state;
         }
         let entry_ref = Arc::new(Mutex::new(TimestampedCacheEntry {
             entry: LinkPreviewCacheEntry::Requested,
             timestamp: Instant::now(),
         }));
+        self.rows.watch(&entry_ref);
         self.cache.insert(url.to_owned(), entry_ref.clone());
         submit_async_request(MatrixRequest::GetUrlPreview {
             url: url.to_owned(),
@@ -638,6 +713,15 @@ impl LinkPreviewCache {
             update_sender: self.timeline_update_sender.clone(),
         });
         LinkPreviewCacheEntry::Requested
+    }
+
+    pub(crate) fn settle_rows(&mut self, drawn: &mut rangemap::RangeSet<usize>) -> bool {
+        self.rows.settle(drawn, |entry, abandoned| {
+            if abandoned && matches!(entry.entry, LinkPreviewCacheEntry::Requested) {
+                entry.entry = LinkPreviewCacheEntry::Failed;
+            }
+            matches!(entry.entry, LinkPreviewCacheEntry::Requested)
+        })
     }
 
     /// Removes all `Requested` and `Failed` entries from the link preview cache,
@@ -795,6 +879,24 @@ mod tests {
     }
 
     #[test]
+    fn preview_completion_invalidates_only_rows_waiting_for_the_document() {
+        let mut cache = LinkPreviewCache::new(None);
+        let entry = Arc::new(Mutex::new(TimestampedCacheEntry {
+            entry: LinkPreviewCacheEntry::Requested, timestamp: Instant::now(),
+        }));
+        cache.cache.insert("url".into(), entry.clone());
+        cache.rows.row = Some(2);
+        cache.get_or_fetch_link_preview("url");
+        let mut drawn = rangemap::RangeSet::new();
+        drawn.insert(0..4);
+        assert!(!cache.settle_rows(&mut drawn));
+        insert_into_cache(entry, Ok(LinkPreviewData::default()), None);
+        assert!(cache.settle_rows(&mut drawn));
+        assert!(!drawn.contains(&2) && drawn.contains(&1) && drawn.contains(&3));
+        assert!(!cache.rows.pending());
+    }
+
+    #[test]
     fn preview_urls_preserve_order_and_only_skip_actual_matrix_domains() {
         let links: Vec<Url> = [
             "https://example.org/article", "mailto:reader@example.org", "ftp://example.org/file",
@@ -818,5 +920,70 @@ mod tests {
         assert_eq!(data.image_size.map(u64::from), Some(1234));
         let empty: LinkPreviewData = serde_json::from_str("{}").unwrap();
         assert!(empty.title.is_none() && empty.image.is_none());
+    }
+
+    #[test]
+    fn reload_clears_preview_children_links_and_collapsible_buttons() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (template_ref, mut widget) = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, { mod.widgets.LinkPreview {} });
+            let template_obj = value.as_object().expect("LinkPreview template object");
+            let template_ref = vm.new_object_ref(template_obj);
+            let widget = WidgetRef::script_from_value(vm, value);
+            (template_ref, widget)
+        });
+        let mut preview_ref = widget.as_link_preview();
+        let links: Vec<Url> = (0..4)
+            .map(|i| format!("https://example.org/{i}").parse().unwrap())
+            .collect();
+        let mut cache = LinkPreviewCache::new(None);
+        for (i, link) in links.iter().enumerate() {
+            cache.insert(
+                link,
+                LinkPreviewData {
+                    title: Some(format!("Link {i}")),
+                    ..Default::default()
+                },
+            );
+        }
+        preview_ref.populate_below_message(
+            &mut cx,
+            &links,
+            &mut MediaCache::new(None),
+            &mut cache,
+            &|_, _, _, _, _, _| true,
+        );
+        {
+            let mut preview = preview_ref.borrow_mut().unwrap();
+            preview.is_expanded = true;
+            preview.hovered_card = Some(0);
+            draw_preview(&mut cx, &mut preview, 500.0);
+            assert_eq!(preview.children.len(), 4);
+            assert!(preview.view.lazy_view(&cx, ids!(collapsible_buttons)).visible());
+        }
+
+        // Simulate PortalList `reuse_items: true` reload cycle.
+        cx.with_vm(|vm| {
+            let val: ScriptValue = template_ref.as_object().into();
+            widget.script_apply(vm, &Apply::Reload, &mut Scope::empty(), val);
+        });
+        let preview = preview_ref.borrow().unwrap();
+        assert!(preview.children.is_empty());
+        assert!(preview.last_populated_links.is_empty());
+        assert!(!preview.is_expanded);
+        assert_eq!(preview.columns, 0);
+        assert_eq!(preview.card_width, 0.0);
+        assert_eq!(preview.card_height, 0.0);
+        assert!(preview.hovered_card.is_none());
+        assert!(
+            preview
+                .view
+                .view(&cx, ids!(previews))
+                .borrow()
+                .is_none_or(|v| v.children.is_empty())
+        );
+        assert!(!preview.view.lazy_view(&cx, ids!(collapsible_buttons)).visible());
     }
 }

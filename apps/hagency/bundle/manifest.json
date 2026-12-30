@@ -76,6 +76,8 @@
     "hagency.personal_agents.service",
     "hagency.personal_agents.chat.open",
     "hagency.personal_agents.chat.encrypt",
+    "hagency.personal_agents.room_roles.list",
+    "hagency.personal_agents.room_roles.save",
     "hagency.personal_agents.observe",
     "hagency.personal_agents.model.choices",
     "hagency.personal_agents.model.save",
@@ -160,7 +162,7 @@
   ],
   "id": "im.palpo.operations",
   "integrity": {
-    "bundle_blake3": "46cfd5cb12868628092c8eabbbb6a2083efb8de8ae3efbe5dee7752bb60756cc"
+    "bundle_blake3": "d2c46c4ed6bcef6733e5e076386a02d0f0d7c2ee7ce032ca4ae94853ea9f42ad"
   },
   "name": "Hagency",
   "requires": [

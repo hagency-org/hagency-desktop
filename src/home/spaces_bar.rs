@@ -5,7 +5,8 @@
 //! 1. a narrow vertical strip, when in Desktop (widescreen) mode,
 //! 2. a wide, short horizontal strip, when in Mobile (narrowscreen) mode.
 
-use std::{borrow::Cow, collections::HashMap};
+use std::borrow::Cow;
+use rustc_hash::FxHashMap as HashMap;
 
 use indexmap::IndexMap;
 
@@ -130,9 +131,9 @@ script_mod! {
         width: Fill { max: (NAVIGATION_TAB_BAR_SIZE * 2) },
         // Non-fixed height: let the label grow down (important on Desktop mode).
         height: Fit
-        margin: 2,
+        margin: Inset{top: 0, bottom: 1, left: 2, right: 2},
         align: Align{ x: 0.5, y: 0.5 }
-        padding: 4,
+        padding: Inset{top: 1, bottom: 2, left: 2, right: 2},
 
         label := Label {
             padding: 0
@@ -460,7 +461,7 @@ pub fn enqueue_spaces_list_update(update: SpacesListUpdate) {
 ///
 /// * In the "desktop" (wide) layout, this is a vertical bar on the left.
 /// * In the "mobile" (narrow) layout, this is a horizontal bar on the bottom.
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct SpacesBar {
     #[deref] view: AdaptiveView,
 
@@ -499,9 +500,19 @@ pub struct SpacesBar {
     #[rust] applied_view_mode: ViewModeOverride,
 }
 
+impl ScriptHook for SpacesBar {
+    fn on_after_new(&mut self, vm: &mut ScriptVm) {
+        vm.with_cx_mut(|cx| self.apply_view_mode(cx.global::<crate::settings::app_preferences::AppPreferencesGlobal>().0.view_mode));
+    }
+
+    fn on_after_reload(&mut self, vm: &mut ScriptVm) {
+        self.on_after_new(vm);
+    }
+}
+
 impl SpacesBar {
     fn apply_view_mode(&mut self, mode: ViewModeOverride) {
-        self.view.set_variant_selector(mode.variant_selector());
+        self.view.set_variant_selector(super::home_screen::rail_selector(mode));
         self.applied_view_mode = mode;
     }
 }
@@ -677,7 +688,7 @@ impl SpacesBar {
         // The matrix SDK frequently issues `Clear` + `Append` updates in one batch,
         // so we optimize for that. One thing we do is save avatars across a Clear + Append
         // to avoid briefly flickering between the placeholder text avatar and the space's real avatar image.
-        let mut cleared_space_avatars: HashMap<OwnedRoomId, FetchedRoomAvatar> = HashMap::new();
+        let mut cleared_space_avatars: HashMap<OwnedRoomId, FetchedRoomAvatar> = HashMap::default();
 
         let mut num_updates: usize = 0;
         let mut should_regenerate_displayed_spaces = false;
@@ -876,6 +887,13 @@ impl SpacesBar {
 
 #[cfg(test)]
 impl SpacesBar {
+    pub(crate) fn add_test_spaces(&mut self, count: usize) {
+        for space in (0..count).map(test_space) {
+            self.all_joined_spaces.insert(space.space_name_id.room_id().clone(), space);
+        }
+        self.regenerate_displayed_joined_spaces();
+    }
+
     /// How many spaces this bar knows of, and how many of those it shows.
     pub(crate) fn joined_space_counts(&self) -> (usize, usize) {
         (self.all_joined_spaces.len(), self.displayed_joined_spaces.len())

@@ -1,5 +1,5 @@
 // SDK timeline residency. Included inside sliding_sync to keep its private owners local.
-const MAX_RETAINED_TIMELINES: usize = 16;
+const MAX_RETAINED_TIMELINES: usize = 32;
 static TIMELINE_CREATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 fn timeline_clock() -> u64 {
     static CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -25,80 +25,104 @@ pub(crate) fn update_timeline_visibility(
                 .request_sender
                 .send_modify(|request| request.is_timeline_open = open);
             current.last_used = timeline_clock();
+            if !open { current.created_at = std::time::Instant::now(); }
         }
     }
     requests
         .send_if_modified(|request| std::mem::replace(&mut request.is_timeline_open, open) != open);
 }
 
+pub(crate) fn room_has_open_thread(id: &RoomId) -> bool {
+    ALL_JOINED_ROOMS.lock().unwrap().get(id).is_some_and(|room|
+        !room.pending_thread_timelines.is_empty() || room.thread_timelines.values()
+            .any(|details| details.request_sender.borrow().is_timeline_open))
+}
+
+fn reclaimable(kind: &TimelineKind, details: &PerTimelineDetails) -> bool {
+    let request = details.request_sender.borrow();
+    !request.is_timeline_open && request.backwards_paginate.is_empty()
+        && !has_timeline_interest(kind) && !details.timeline_update_sender.has_pending_operation()
+}
+
 fn reserve_timeline_slot() -> bool {
-    let mut rooms = ALL_JOINED_ROOMS.lock().unwrap();
-    let count: usize = rooms
-        .values()
-        .map(|room| usize::from(room.main_timeline.is_some()) + room.thread_timelines.len())
-        .sum();
-    if count < MAX_RETAINED_TIMELINES {
-        return true;
-    }
-    let candidate = rooms
-        .values()
-        .flat_map(|room| {
-            let main = room.main_timeline.iter().map(|details| {
-                (
-                    TimelineKind::MainRoom {
-                        room_id: room.room_id.clone(),
-                    },
-                    details,
-                )
-            });
-            let threads = room.thread_timelines.iter().map(|(root, details)| {
-                (
-                    TimelineKind::Thread {
-                        room_id: room.room_id.clone(),
-                        thread_root_event_id: root.clone(),
-                    },
-                    details,
-                )
-            });
-            main.chain(threads)
-        })
-        .filter(|(_, details)| {
-            !details.request_sender.borrow().is_timeline_open
-                && details.timeline_singleton_endpoints.is_none()
-        })
-        .min_by_key(|(_, details)| details.last_used)
-        .map(|(kind, _)| kind);
-    let Some(kind) = candidate else {
-        enqueue_popup_notification(
-            "Too many open chat windows. Close one to open this chat.",
-            PopupKind::Error,
-            Some(6.0),
-        );
-        return false;
+    let evicted = {
+        let mut rooms = ALL_JOINED_ROOMS.lock().unwrap();
+        let count: usize = rooms
+            .values()
+            .map(|room| usize::from(room.main_timeline.is_some()) + room.thread_timelines.len())
+            .sum();
+        if count < MAX_RETAINED_TIMELINES {
+            return true;
+        }
+        let candidate = rooms
+            .values()
+            .flat_map(|room| {
+                let main = room.main_timeline.iter().map(|details| {
+                    (
+                        TimelineKind::MainRoom {
+                            room_id: room.room_id.clone(),
+                        },
+                        details,
+                    )
+                });
+                let threads = room.thread_timelines.iter().map(|(root, details)| {
+                    (
+                        TimelineKind::Thread {
+                            room_id: room.room_id.clone(),
+                            thread_root_event_id: root.clone(),
+                        },
+                        details,
+                    )
+                });
+                main.chain(threads)
+            })
+            .filter(|(kind, details)| reclaimable(kind, details))
+            // Prefer previously claimed, hidden windows. An abandoned creation
+            // without interest can also yield its slot under pressure.
+            .min_by_key(|(_, details)| (details.timeline_singleton_endpoints.is_some(), details.last_used))
+            .map(|(kind, _)| kind);
+        let Some(kind) = candidate else {
+            drop(rooms);
+            enqueue_popup_notification(
+                "Too many open chat windows. Close one to open this chat.",
+                PopupKind::Error,
+                Some(6.0),
+            );
+            return false;
+        };
+        detach_cached_timeline(&mut rooms, &kind)
     };
-    evict_cached_timeline(&mut rooms, &kind);
+    finish_eviction_off_lock(vec![evicted]);
     true
 }
 
-fn evict_cached_timeline(
+struct EvictedResources {
+    _details: PerTimelineDetails,
+    _typing_notice_subscriber: Option<EventHandlerDropGuard>,
+    _pinned_events_subscriber: Option<EventHandlerDropGuard>,
+    kind: TimelineKind,
+    channel: usize,
+}
+
+fn detach_cached_timeline(
     rooms: &mut HashMap<OwnedRoomId, JoinedRoomDetails, ConstHasher>,
     kind: &TimelineKind,
-) {
+) -> EvictedResources {
     let room = rooms.get_mut(kind.room_id()).unwrap();
-    let mut details = match kind {
+    let (mut details, typing_notice_subscriber, pinned_events_subscriber) = match kind {
         TimelineKind::MainRoom { .. } => {
             for task in room.auxiliary_tasks.drain(..) { task.abort(); }
-            room.typing_notice_subscriber.take();
-            room.pinned_events_subscriber.take();
+            let typing = room.typing_notice_subscriber.take();
+            let pinned = room.pinned_events_subscriber.take();
             if let Some(task) = room.identity_resets_subscriber.take() {
                 task.abort();
             }
-            room.main_timeline.take().unwrap()
+            (room.main_timeline.take().unwrap(), typing, pinned)
         }
         TimelineKind::Thread {
             thread_root_event_id,
             ..
-        } => room.thread_timelines.remove(thread_root_event_id).unwrap(),
+        } => (room.thread_timelines.remove(thread_root_event_id).unwrap(), None, None),
     };
     details.timeline_update_sender.discard_snapshots();
     let channel = details.timeline_update_sender.identity();
@@ -112,17 +136,67 @@ fn evict_cached_timeline(
                 .map(|(receiver, _)| receiver),
         },
     );
-    drop(details);
-    Cx::post_action(TimelineCacheEvicted(kind.clone(), channel));
+    EvictedResources {
+        _details: details,
+        _typing_notice_subscriber: typing_notice_subscriber,
+        _pinned_events_subscriber: pinned_events_subscriber,
+        kind: kind.clone(),
+        channel,
+    }
+}
+
+/// Dedicated background dropper thread for evicted `PerTimelineDetails`
+/// (`Arc<Timeline>`, subscriber handles).
+///
+/// Using a persistent `mpsc` worker thread instead of `tokio::task::spawn_blocking`
+/// avoids monomorphizing `tokio::runtime::task::unowned<BlockingTask<...>>` over
+/// deeply nested Matrix SDK `Timeline` types (which triggers a `NoSolution`
+/// normalization ICE in Makepad's `relax` JIT compiler) and eliminates per-eviction
+/// blocking-pool task allocation overhead.
+fn eviction_dropper_tx() -> &'static std::sync::mpsc::Sender<Vec<EvictedResources>> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<Vec<EvictedResources>>> =
+        std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<EvictedResources>>();
+        let _ = std::thread::Builder::new()
+            .name("rinx-timeline-evictor".to_owned())
+            .spawn(move || {
+                while let Ok(batch) = rx.recv() {
+                    drop(batch);
+                }
+            });
+        tx
+    })
+}
+
+/// Drops evicted `PerTimelineDetails` (`Arc<Timeline>`, subscriber handles)
+/// asynchronously off the UI thread and outside `ALL_JOINED_ROOMS` lock custody.
+fn finish_eviction_off_lock(evicted: Vec<EvictedResources>) {
+    if evicted.is_empty() {
+        return;
+    }
+    let notifications: Vec<_> = evicted
+        .iter()
+        .map(|item| (item.kind.clone(), item.channel))
+        .collect();
+    if let Err(err) = eviction_dropper_tx().send(evicted) {
+        drop(err.0);
+    }
+    for (kind, channel) in notifications {
+        Cx::post_action(TimelineCacheEvicted(kind, channel));
+    }
     SignalToUI::set_ui_signal();
 }
 
 pub(crate) fn retire_hidden_timeline(kind: &TimelineKind) {
-    let mut rooms = ALL_JOINED_ROOMS.lock().unwrap();
-    let hidden = get_per_timeline_details(&mut rooms, kind)
-        .is_some_and(|details| !details.request_sender.borrow().is_timeline_open);
-    if hidden {
-        evict_cached_timeline(&mut rooms, kind);
+    let evicted = {
+        let mut rooms = ALL_JOINED_ROOMS.lock().unwrap();
+        let hidden = get_per_timeline_details(&mut rooms, kind)
+            .is_some_and(|details| reclaimable(kind, details));
+        hidden.then(|| detach_cached_timeline(&mut rooms, kind))
+    };
+    if let Some(evicted) = evicted {
+        finish_eviction_off_lock(vec![evicted]);
     }
 }
 
@@ -272,8 +346,26 @@ mod retention_tests {
             note_timeline_interest(&abandoned_kind, owner, false);
             ensure_requested_main_timeline(&abandoned).await;
             assert!(ALL_JOINED_ROOMS.lock().unwrap().get(&abandoned).unwrap().main_timeline.is_none(), "an abandoned open must not create a controller");
+            // Leave all MAX_RETAINED_TIMELINES endpoints unclaimed. A pending interested window
+            // must survive, but the remaining ones should not block the next open.
+            for i in 0..MAX_RETAINED_TIMELINES {
+                let id: OwnedRoomId = format!("!bounded{i}:example.org").try_into().unwrap();
+                ensure_main_timeline(&id).await.unwrap();
+            }
+            let first = TimelineKind::MainRoom { room_id: "!bounded0:example.org".try_into().unwrap() };
+            note_timeline_interest(&first, owner, true);
+            let extra: OwnedRoomId = format!("!bounded{MAX_RETAINED_TIMELINES}:example.org").try_into().unwrap();
+            ensure_main_timeline(&extra).await.expect("unclaimed slots are reclaimable");
+            assert_eq!(has_main_timeline(first.room_id()), Some(true));
+            let second: OwnedRoomId = "!bounded1:example.org".try_into().unwrap();
+            assert_eq!(has_main_timeline(&second), Some(false));
+            note_timeline_interest(&first, owner, false);
+            for i in 0..=MAX_RETAINED_TIMELINES {
+                let room_id = format!("!bounded{i}:example.org").try_into().unwrap();
+                retire_hidden_timeline(&TimelineKind::MainRoom { room_id });
+            }
             let mut endpoints = Vec::new();
-            for i in 0..16 {
+            for i in 0..MAX_RETAINED_TIMELINES {
                 let id: OwnedRoomId = format!("!bounded{i}:example.org").try_into().unwrap();
                 ensure_main_timeline(&id).await.unwrap();
                 let kind = TimelineKind::MainRoom {room_id:id};
@@ -296,7 +388,7 @@ mod retention_tests {
             });
             remember_subscription(endpoints[0].0.room_id(), &origin, &auxiliary);
             drop(origin);
-            let extra: OwnedRoomId = "!bounded16:example.org".try_into().unwrap();
+            let extra: OwnedRoomId = format!("!bounded{MAX_RETAINED_TIMELINES}:example.org").try_into().unwrap();
             assert!(ensure_main_timeline(&extra).await.is_none(), "visible timelines must not be evicted");
             let (old_kind, old) = &endpoints[0];
             update_timeline_visibility(old_kind, &old.update_receiver, &old.request_sender, false);
@@ -310,7 +402,7 @@ mod retention_tests {
             tokio::time::timeout(Duration::from_secs(5), async {
                 while !auxiliary.is_finished() { tokio::task::yield_now().await; }
             }).await.expect("eviction did not abort the auxiliary task");
-            assert_eq!(ALL_JOINED_ROOMS.lock().unwrap().values().filter(|room| room.main_timeline.is_some()).count(), 16);
+            assert_eq!(ALL_JOINED_ROOMS.lock().unwrap().values().filter(|room| room.main_timeline.is_some()).count(), MAX_RETAINED_TIMELINES);
             old.update_sender.send(TimelineUpdate::AttachmentDownloadReset("mxc://example.org/late".into())).unwrap();
             assert!(old.update_sender.send(TimelineUpdate::FirstUpdate {initial_items: Vector::new()}).is_err(), "evicted subscribers cannot republish late snapshots");
             let extra_kind = TimelineKind::MainRoom {room_id:extra.clone()};
@@ -338,39 +430,42 @@ pub(crate) fn collect_unclaimed_timelines() {
         return;
     }
     *last = std::time::Instant::now();
-    let mut rooms = ALL_JOINED_ROOMS.lock().unwrap();
-    let stale: Vec<_> = rooms
-        .values()
-        .flat_map(|room| {
-            let main = room.main_timeline.iter().map(|details| {
-                (
-                    TimelineKind::MainRoom {
-                        room_id: room.room_id.clone(),
-                    },
-                    details,
-                )
-            });
-            let threads = room.thread_timelines.iter().map(|(root, details)| {
-                (
-                    TimelineKind::Thread {
-                        room_id: room.room_id.clone(),
-                        thread_root_event_id: root.clone(),
-                    },
-                    details,
-                )
-            });
-            main.chain(threads)
-        })
-        .filter(|(_, details)| {
-            details.timeline_singleton_endpoints.is_some()
-                && !details.request_sender.borrow().is_timeline_open
-                && details.created_at.elapsed() >= Duration::from_secs(30)
-        })
-        .map(|(kind, _)| kind)
-        .collect();
-    for kind in stale {
-        evict_cached_timeline(&mut rooms, &kind);
-    }
+    let evicted = {
+        let mut rooms = ALL_JOINED_ROOMS.lock().unwrap();
+        let stale: Vec<_> = rooms
+            .values()
+            .flat_map(|room| {
+                let main = room.main_timeline.iter().map(|details| {
+                    (
+                        TimelineKind::MainRoom {
+                            room_id: room.room_id.clone(),
+                        },
+                        details,
+                    )
+                });
+                let threads = room.thread_timelines.iter().map(|(root, details)| {
+                    (
+                        TimelineKind::Thread {
+                            room_id: room.room_id.clone(),
+                            thread_root_event_id: root.clone(),
+                        },
+                        details,
+                    )
+                });
+                main.chain(threads)
+            })
+            .filter(|(kind, details)| {
+                let deadline = if details.timeline_singleton_endpoints.is_some() { 30 } else { 300 };
+                details.created_at.elapsed() >= Duration::from_secs(deadline) && reclaimable(kind, details)
+            })
+            .map(|(kind, _)| kind)
+            .collect();
+        stale
+            .into_iter()
+            .map(|kind| detach_cached_timeline(&mut rooms, &kind))
+            .collect::<Vec<_>>()
+    };
+    finish_eviction_off_lock(evicted);
 }
 
 static TIMELINE_INTEREST: LazyLock<Mutex<HashSet<(TimelineKind, WidgetUid, u64)>>> = LazyLock::new(|| Mutex::new(HashSet::new()));

@@ -7,7 +7,23 @@ mod pending;
 #[cfg(test)]
 pub(crate) mod test_support;
 use backend::{Operation, Progress, Snapshot, Update};
-pub(crate) use backend::{device_signed_in_query, device_signed_on_server};
+pub(crate) use backend::{device_signed_in_query, device_signed_on_server, has_recovery_key};
+
+/// Which local action inside `CryptoSettings` should be opened or focused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CryptoSettingsFocusTarget {
+    /// Focus the existing local recovery key form on this device.
+    RecoveryKey,
+    /// Open the explicitly confirmed encryption identity reset warning (never resets silently).
+    ResetIdentity,
+}
+
+/// Session-scoped request to navigate to and focus a local recovery or reset control.
+#[derive(Clone, Debug)]
+pub(crate) struct CryptoSettingsAction {
+    pub pin: SessionPin,
+    pub target: CryptoSettingsFocusTarget,
+}
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -78,6 +94,43 @@ script_mod! {
                 upload := RinxButton {width: Fit height: SETTINGS_BUTTON_HEIGHT text: #(crate::i18n::tr("Back up pending room keys")) i18n_text: "Back up pending room keys"}
             }
         }
+        export_section := View {
+            width: Fill height: Fit flow: Down spacing: 10 visible: false
+            export_open := RinxButton {
+                width: Fit height: SETTINGS_BUTTON_HEIGHT
+                text: #(crate::i18n::tr("Export room keys…")) i18n_text: "Export room keys…"
+            }
+            export_panel := RoundedView {
+                width: Fill height: Fit flow: Down spacing: 10 visible: false
+                padding: Inset{left: 12 right: 12 top: 10 bottom: 12}
+                show_bg: true
+                draw_bg +: {
+                    color: mod.widgets.RINX_SURFACE
+                    border_color: mod.widgets.RINX_BORDER
+                    border_size: 1.0
+                    border_radius: 4.0
+                }
+                RinxLabel {
+                    width: Fill height: Fit flow: Flow.Right{wrap: true}
+                    text: #(crate::i18n::tr("Export all encrypted Megolm room keys on this device to a passphrase-protected file. Keep both the file and passphrase private.")) i18n_text: "Export all encrypted Megolm room keys on this device to a passphrase-protected file. Keep both the file and passphrase private."
+                }
+                export_passphrase := RobrixTextInput {
+                    width: Fill height: Fit is_password: true
+                    autocapitalize: None autocorrect: Disabled content_type: Password
+                    empty_text: #(crate::i18n::tr("Export passphrase (at least 8 characters)")) i18n_empty_text: "Export passphrase (at least 8 characters)"
+                }
+                export_passphrase_confirm := RobrixTextInput {
+                    width: Fill height: Fit is_password: true
+                    autocapitalize: None autocorrect: Disabled content_type: Password
+                    empty_text: #(crate::i18n::tr("Confirm export passphrase")) i18n_empty_text: "Confirm export passphrase"
+                }
+                View {
+                    width: Fill height: Fit flow: Flow.Right{wrap: true, row_align: RowAlign.Center} spacing: 10 wrap_spacing: 10
+                    export_confirm := RinxButton {width: Fit height: SETTINGS_BUTTON_HEIGHT text: #(crate::i18n::tr("Export key file…")) i18n_text: "Export key file…"}
+                    export_cancel := RinxButton {width: Fit height: SETTINGS_BUTTON_HEIGHT text: #(crate::i18n::tr("Cancel")) i18n_text: "Cancel"}
+                }
+            }
+        }
         reset_section := View {
             width: Fill height: Fit flow: Down spacing: 10 visible: false
             reset_lead := RinxLabel {
@@ -143,6 +196,12 @@ pub struct CryptoSettings {
     /// The reset warning is open: the reset itself is a second, separate press.
     #[rust]
     confirming_reset: bool,
+    /// The manual Megolm room key export passphrase form is open.
+    #[rust]
+    exporting_keys: bool,
+    /// Deferred focus target waiting for the current session's snapshot to finish loading.
+    #[rust]
+    pending_focus: Option<CryptoSettingsFocusTarget>,
 }
 impl Widget for CryptoSettings {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
@@ -176,6 +235,7 @@ impl Widget for CryptoSettings {
                     }
                     Err(error) => {
                         self.state = None;
+                        self.pending_focus = None;
                         self.notice = format!(
                             "{}: {}",
                             crate::i18n::tr("Could not confirm encryption settings"),
@@ -184,6 +244,7 @@ impl Widget for CryptoSettings {
                     }
                 }
                 self.sync(cx);
+                self.apply_pending_focus(cx);
             } else if let Some(progress) = action.downcast_ref::<Progress>() {
                 if self.busy
                     && self.pin.as_ref() == Some(&progress.pin)
@@ -192,6 +253,10 @@ impl Widget for CryptoSettings {
                 {
                     self.notice = crate::i18n::tr(progress.notice).to_owned();
                     self.sync(cx);
+                }
+            } else if let Some(focus) = action.downcast_ref::<CryptoSettingsAction>() {
+                if focus.pin.is_current() {
+                    self.focus_target(cx, focus.pin.clone(), focus.target);
                 }
             }
         }
@@ -207,6 +272,41 @@ impl Widget for CryptoSettings {
         if self.view.button(cx, ids!(reset_cancel)).clicked(actions) {
             self.close_reset(cx);
             self.sync(cx);
+            return;
+        }
+        let can_export = backend::file_picker_supported() && self.state.is_some();
+        if self.view.button(cx, ids!(export_open)).clicked(actions) && can_export {
+            self.exporting_keys = true;
+            self.notice.clear();
+            self.sync(cx);
+            self.view
+                .text_input(cx, ids!(export_passphrase))
+                .set_key_focus(cx);
+            return;
+        }
+        if self.view.button(cx, ids!(export_cancel)).clicked(actions) {
+            self.close_export(cx);
+            self.notice.clear();
+            self.sync(cx);
+            return;
+        }
+        if self.view.button(cx, ids!(export_confirm)).clicked(actions)
+            && self.exporting_keys
+            && can_export
+        {
+            let passphrase = Zeroizing::new(self.view.text_input(cx, ids!(export_passphrase)).text());
+            let confirm = Zeroizing::new(
+                self.view
+                    .text_input(cx, ids!(export_passphrase_confirm))
+                    .text(),
+            );
+            if let Err(err) = backend::validate_export_passphrase(&passphrase, &confirm) {
+                self.notice = crate::i18n::tr(err).to_owned();
+                self.sync(cx);
+                return;
+            }
+            self.close_export(cx);
+            self.start(cx, Operation::ExportRoomKeys(passphrase));
             return;
         }
         let op = if self.view.button(cx, ids!(refresh)).clicked(actions) {
@@ -267,15 +367,71 @@ impl CryptoSettings {
         self.state = None;
         self.busy = false;
         self.notice.clear();
+        self.pending_focus = None;
         self.view.text_input(cx, ids!(key_input)).set_text(cx, "");
+        self.close_export(cx);
         self.close_reset(cx);
         self.sync(cx);
+    }
+    /// Focuses the local recovery key form or opens the confirmed reset warning for `pin`.
+    fn focus_target(&mut self, cx: &mut Cx, pin: SessionPin, target: CryptoSettingsFocusTarget) {
+        if !pin.is_current() {
+            return;
+        }
+        if self.pin.as_ref() != Some(&pin) {
+            self.clear(cx);
+            self.pin = Some(pin);
+        }
+        self.pending_focus = Some(target);
+        if self.state.is_none() && !self.busy {
+            self.start(cx, Operation::Refresh);
+        } else if !self.busy {
+            self.apply_pending_focus(cx);
+        }
+    }
+    fn apply_pending_focus(&mut self, cx: &mut Cx) {
+        if self.busy {
+            return;
+        }
+        let Some(target) = self.pending_focus else {
+            return;
+        };
+        let Some(state) = self.state.as_ref() else {
+            return;
+        };
+        self.pending_focus = None;
+        match target {
+            CryptoSettingsFocusTarget::RecoveryKey => {
+                if state.default_key.is_some() && !state.pending {
+                    self.close_reset(cx);
+                    self.sync(cx);
+                    self.view.text_input(cx, ids!(key_input)).set_key_focus(cx);
+                }
+            }
+            CryptoSettingsFocusTarget::ResetIdentity => {
+                if state.can_reset() {
+                    self.confirming_reset = true;
+                    self.sync(cx);
+                    self.view.text_input(cx, ids!(reset_password)).set_key_focus(cx);
+                }
+            }
+        }
     }
     /// Closes the reset warning and forgets a typed password.
     fn close_reset(&mut self, cx: &mut Cx) {
         self.confirming_reset = false;
         self.view
             .text_input(cx, ids!(reset_password))
+            .set_text(cx, "");
+    }
+    /// Closes the room key export form and forgets any typed passphrases.
+    fn close_export(&mut self, cx: &mut Cx) {
+        self.exporting_keys = false;
+        self.view
+            .text_input(cx, ids!(export_passphrase))
+            .set_text(cx, "");
+        self.view
+            .text_input(cx, ids!(export_passphrase_confirm))
             .set_text(cx, "");
     }
     fn refresh(&mut self, cx: &mut Cx) {
@@ -381,7 +537,26 @@ impl CryptoSettings {
         self.view
             .widget(cx, ids!(upload))
             .set_visible(cx, s.is_some_and(|s| s.backup_connected));
+        let can_export = backend::file_picker_supported() && s.is_some();
         let can_reset = s.is_some_and(Snapshot::can_reset);
+        if !can_export && self.exporting_keys {
+            self.close_export(cx);
+        }
+        self.view
+            .widget(cx, ids!(export_section))
+            .set_visible(cx, can_export);
+        self.view
+            .widget(cx, ids!(export_open))
+            .set_visible(cx, can_export && !self.exporting_keys);
+        self.view
+            .widget(cx, ids!(export_panel))
+            .set_visible(cx, can_export && self.exporting_keys);
+        self.view
+            .text_input(cx, ids!(export_passphrase))
+            .set_disabled(cx, self.busy);
+        self.view
+            .text_input(cx, ids!(export_passphrase_confirm))
+            .set_disabled(cx, self.busy);
         if !can_reset && self.confirming_reset {
             self.close_reset(cx);
         }
@@ -412,6 +587,9 @@ impl CryptoSettings {
             ids!(restore),
             ids!(restore_file),
             ids!(upload),
+            ids!(export_open),
+            ids!(export_confirm),
+            ids!(export_cancel),
         ] {
             self.view.button(cx, id).set_enabled(cx, !self.busy);
         }
@@ -430,6 +608,11 @@ impl CryptoSettingsRef {
     pub(crate) fn clear(&self, cx: &mut Cx) {
         if let Some(mut inner) = self.borrow_mut() {
             inner.clear(cx);
+        }
+    }
+    pub(crate) fn focus_target(&self, cx: &mut Cx, pin: SessionPin, target: CryptoSettingsFocusTarget) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.focus_target(cx, pin, target);
         }
     }
 }
@@ -752,5 +935,177 @@ mod tests {
         state.default_key = None;
         state.pending = true;
         assert!(!state.can_prepare());
+    }
+    #[test]
+    fn focus_actions_open_recovery_or_confirmed_reset_and_clear_on_account_switch() {
+        const NAME: &str = "settings::crypto_settings::tests::focus_actions_open_recovery_or_confirmed_reset_and_clear_on_account_switch";
+        if std::env::var("HAGENCY_CRYPTO_UI_TEST").as_deref() != Ok(NAME) {
+            let profile = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                .env("HAGENCY_CRYPTO_UI_TEST", NAME)
+                .env("HAGENCY_DESKTOP_DATA_DIR", profile.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            use crate::settings::crypto_settings::test_support::{Server, install_link_client};
+            let server = Server::with_handler(false, std::sync::Arc::new(|_| None));
+            let first = server.room().await.client();
+            install_link_client(Some(first.clone()));
+            let first_pin = SessionPin::capture(&first).unwrap();
+
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            let mut panel = cx.with_vm(|vm| {
+                makepad_widgets::script_mod(vm);
+                crate::app::register_widgets(vm);
+                let value = script_eval!(vm,{mod.widgets.CryptoSettings{}});
+                CryptoSettings::script_from_value(vm, value)
+            });
+
+            let send_focus = |panel: &mut CryptoSettings, cx: &mut Cx, pin: SessionPin, target: CryptoSettingsFocusTarget| {
+                let actions = cx.capture_actions(|cx| {
+                    cx.action(CryptoSettingsAction { pin, target });
+                });
+                panel.handle_event(cx, &Event::Actions(actions), &mut Scope::empty());
+            };
+
+            // Deferred focus while a refresh is in flight resolves when the snapshot arrives.
+            panel.pin = Some(first_pin.clone());
+            panel.request = 1;
+            panel.busy = true;
+            send_focus(&mut panel, &mut cx, first_pin.clone(), CryptoSettingsFocusTarget::RecoveryKey);
+            assert_eq!(panel.pending_focus, Some(CryptoSettingsFocusTarget::RecoveryKey));
+            assert!(!panel.confirming_reset);
+
+            let actions = cx.capture_actions(|cx| {
+                cx.action(Update {
+                    pin: first_pin.clone(),
+                    request: 1,
+                    result: Ok(Snapshot {
+                        identity: true,
+                        default_key: Some("existing-recovery-key".into()),
+                        backup: true,
+                        ..Default::default()
+                    }),
+                    notice: None,
+                });
+            });
+            panel.handle_event(&mut cx, &Event::Actions(actions), &mut Scope::empty());
+            assert_eq!(panel.pending_focus, None);
+            assert!(!panel.confirming_reset);
+            assert!(panel.view.widget(&cx, ids!(restore_section)).visible());
+
+            // "Can't confirm" opens the explicit reset warning without running a reset.
+            send_focus(&mut panel, &mut cx, first_pin.clone(), CryptoSettingsFocusTarget::ResetIdentity);
+            assert!(panel.confirming_reset);
+            assert!(panel.view.widget(&cx, ids!(reset_confirm)).visible());
+            assert!(!panel.busy && panel.request == 1, "opening reset warning must never trigger reset silently");
+
+            // Switching to "Use recovery key" closes the reset warning again.
+            send_focus(&mut panel, &mut cx, first_pin.clone(), CryptoSettingsFocusTarget::RecoveryKey);
+            assert!(!panel.confirming_reset);
+            assert!(!panel.view.widget(&cx, ids!(reset_confirm)).visible());
+
+            // Switching accounts clears pending focus and rejects stale focus actions.
+            panel.pending_focus = Some(CryptoSettingsFocusTarget::ResetIdentity);
+            let second = server.room().await.client();
+            install_link_client(Some(second));
+            send_focus(&mut panel, &mut cx, first_pin, CryptoSettingsFocusTarget::ResetIdentity);
+            assert!(panel.pin.is_none());
+            assert!(panel.pending_focus.is_none());
+            assert!(!panel.confirming_reset);
+            install_link_client(None);
+        });
+    }
+
+    #[test]
+    fn export_panel_validates_passphrase_and_clears_secrets_on_cancel() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut panel = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, { mod.widgets.CryptoSettings {} });
+            CryptoSettings::script_from_value(vm, value)
+        });
+        let press = |panel: &mut CryptoSettings, cx: &mut Cx, button: &[LiveId; 1]| {
+            let uid = panel.view.button(cx, button).widget_uid();
+            let actions = cx.capture_actions(|cx| {
+                cx.widget_action(uid, ButtonAction::Clicked(KeyModifiers::default()))
+            });
+            panel.handle_event(cx, &Event::Actions(actions), &mut Scope::empty());
+        };
+
+        // Without a loaded snapshot, export is hidden and cannot be opened.
+        panel.sync(&mut cx);
+        assert!(!panel.view.widget(&cx, ids!(export_section)).visible());
+        press(&mut panel, &mut cx, ids!(export_open));
+        assert!(!panel.exporting_keys);
+
+        // Once a snapshot exists, desktop builds show the export button.
+        panel.state = Some(Snapshot::default());
+        panel.sync(&mut cx);
+        if backend::file_picker_supported() {
+            assert!(panel.view.widget(&cx, ids!(export_section)).visible());
+            assert!(panel.view.button(&cx, ids!(export_open)).visible());
+            assert!(!panel.view.widget(&cx, ids!(export_panel)).visible());
+
+            press(&mut panel, &mut cx, ids!(export_open));
+            assert!(panel.exporting_keys);
+            assert!(panel.view.widget(&cx, ids!(export_panel)).visible());
+
+            // Too-short passphrase shows a validation notice and does not start an operation.
+            panel
+                .view
+                .text_input(&cx, ids!(export_passphrase))
+                .set_text(&mut cx, "short");
+            panel
+                .view
+                .text_input(&cx, ids!(export_passphrase_confirm))
+                .set_text(&mut cx, "short");
+            press(&mut panel, &mut cx, ids!(export_confirm));
+            assert!(!panel.busy);
+            assert!(panel.notice.contains("8 characters"));
+
+            // Mismatched passphrases are also rejected inline.
+            panel
+                .view
+                .text_input(&cx, ids!(export_passphrase))
+                .set_text(&mut cx, "long-passphrase-one");
+            panel
+                .view
+                .text_input(&cx, ids!(export_passphrase_confirm))
+                .set_text(&mut cx, "long-passphrase-two");
+            press(&mut panel, &mut cx, ids!(export_confirm));
+            assert!(!panel.busy);
+            assert!(panel.notice.contains("do not match"));
+
+            // Cancel closes the panel and wipes both passphrase fields.
+            press(&mut panel, &mut cx, ids!(export_cancel));
+            assert!(!panel.exporting_keys);
+            assert!(!panel.view.widget(&cx, ids!(export_panel)).visible());
+            assert!(
+                panel
+                    .view
+                    .text_input(&cx, ids!(export_passphrase))
+                    .text()
+                    .is_empty()
+            );
+            assert!(
+                panel
+                    .view
+                    .text_input(&cx, ids!(export_passphrase_confirm))
+                    .text()
+                    .is_empty()
+            );
+        }
     }
 }

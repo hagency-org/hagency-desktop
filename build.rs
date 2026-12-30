@@ -11,11 +11,23 @@ fn main() {
     let source = root.join(config["source"].as_str().expect("validated source"));
     for app in &catalog.apps {
         let bundle = source.join(&app.directory).join("bundle");
-        println!("cargo:rerun-if-changed={}", bundle.join("manifest.json").display());
         println!("cargo:rerun-if-changed={}", bundle.display());
+        let mut dirs = std::collections::BTreeSet::new();
+        for file in &app.files {
+            let mut path = bundle.clone();
+            for part in file.path.split('/') {
+                path.push(part);
+            }
+            if let Some(parent) = path.parent() {
+                if parent != bundle && dirs.insert(parent.to_path_buf()) {
+                    println!("cargo:rerun-if-changed={}", parent.display());
+                }
+            }
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
     }
-    let catalog_path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("system-apps.json");
-    std::fs::write(catalog_path, serde_json::to_vec(&catalog).unwrap()).expect("embed Rinx system apps");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    embed_system_apps(&catalog, &out);
 
     // cargo-makepad discovers resources of Git/registry dependencies through
     // a package-name.path file beside the compiled libraries. Rinx is also a
@@ -41,6 +53,15 @@ fn main() {
     // when cross-compiling (e.g., building for Android on a Windows CI runner).
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
 
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("ohos") {
+        // napi-derive-ohos emits this predicate into the consuming crate.
+        println!("cargo:rustc-check-cfg=cfg(feature, values(\"noop\"))");
+        // The shell resolves EGL/GLES functions dynamically. Keep both libraries
+        // in DT_NEEDED so the loader resolves them before the first surface.
+        println!("cargo:rustc-link-arg=-Wl,--push-state,--no-as-needed,-lEGL,-lGLESv3,--pop-state");
+        println!("cargo:rustc-link-arg=-Wl,-soname,libmakepad.so");
+    }
+
     // A macOS bundle keeps its resources in `Contents/Resources`, one folder away from the
     // executable in `Contents/MacOS`. The packaging tool passes `MAKEPAD_PACKAGE_DIR=.` for a
     // bundle and leaves finding `Contents/Resources` to a bundle switch of the earlier engine
@@ -61,6 +82,23 @@ fn main() {
             .join("packaging/macos/Info.plist");
         println!("cargo:rerun-if-changed=packaging/macos/Info.plist");
         println!("cargo:rustc-link-arg-bin=hagency=-Wl,-sectcreate,__TEXT,__info_plist,{}", plist.display());
+    }
+
+    // On iOS Simulator, Xcode embeds Keychain entitlements (`application-identifier`
+    // and `keychain-access-groups`) into `__TEXT,__entitlements` rather than the
+    // Mach-O code-signature blob (which macOS `amfid` rejects for ad-hoc simulator
+    // binaries). Without `__TEXT,__entitlements`, Simulator `securityd` rejects
+    // `SecItemAdd` / `SecItemCopyMatching` with `errSecMissingEntitlement (-34018)`.
+    if target_os == "ios"
+        && (std::env::var("CARGO_CFG_TARGET_ABI").as_deref() == Ok("sim")
+            || std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64"))
+    {
+        let entitlements = root.join("packaging/ios/SimulatorEntitlements.plist");
+        println!("cargo:rerun-if-changed=packaging/ios/SimulatorEntitlements.plist");
+        println!(
+            "cargo:rustc-link-arg-bin=hagency=-Wl,-sectcreate,__TEXT,__entitlements,{}",
+            entitlements.display()
+        );
     }
 
     if target_os == "windows" {
@@ -98,6 +136,28 @@ fn main() {
     println!("cargo:rustc-env=TESTFLIGHT_BUILD_NUMBER={testflight_build}");
 }
 
+// Embed precisely the bytes validated by pack(), including its normalized
+// manifests. Generated file names never include input paths or app IDs.
+fn embed_system_apps(catalog: &rinx_system_apps::PackedCatalog, out: &std::path::Path) {
+    use std::fmt::Write;
+    let mut code = String::from("static EMBEDDED: &[EmbeddedApp] = &[\n");
+    for (index, app) in catalog.apps.iter().enumerate() {
+        let native = match app.native {
+            Some(rinx_system_apps::NativeApp::ArticleEditor) => "Some(NativeApp::ArticleEditor)",
+            None => "None",
+        };
+        writeln!(code, "EmbeddedApp {{ directory: {:?}, native: {native}, files: &[", app.directory).unwrap();
+        for (number, file) in app.files.iter().enumerate() {
+            let name = format!("system-app-{index}-{number}.bin");
+            std::fs::write(out.join(&name), &file.bytes).expect("write validated bundle bytes");
+            writeln!(code, "({:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{name}\"))),", file.path).unwrap();
+        }
+        code.push_str("]},\n");
+    }
+    code.push_str("];\n");
+    std::fs::write(out.join("system-apps.rs"), code).expect("write embedded system app index");
+}
+
 fn index_pdf_preview_assets(root: &std::path::Path, out_dir: &std::path::Path) {
     let directory = "resources/pdf-preview";
     println!("cargo:rerun-if-changed={directory}");
@@ -120,6 +180,7 @@ fn index_pdf_preview_assets(root: &std::path::Path, out_dir: &std::path::Path) {
         ("standard_fonts", &["pfb", "ttf"][..], "application/octet-stream"),
         ("decoders", &["js"][..], "text/javascript"),
     ] {
+        println!("cargo:rerun-if-changed={directory}/{subdirectory}");
         let entries =
             std::fs::read_dir(root.join(directory).join(subdirectory)).expect("list PDF assets");
         for entry in entries {
@@ -139,12 +200,15 @@ fn index_pdf_preview_assets(root: &std::path::Path, out_dir: &std::path::Path) {
         }
     }
     assets.sort_unstable();
+    // Emit only the lightweight static (route -> (relative_path, mime)) table;
+    // actual PDF.js bytes (~4.8 MB across 188 files) are loaded on demand from
+    // bundled resources/pdf-preview instead of being embedded in .rodata.
     let mut code = String::from(
-        "fn pdf_preview_asset(path: &[u8]) -> Option<(&'static str, &'static [u8])> {\n    match path {\n",
+        "fn pdf_preview_asset_spec(path: &[u8]) -> Option<(&'static str, &'static str)> {\n    match path {\n",
     );
     for (route, file, mime) in assets {
         code.push_str(&format!(
-            "        b{route:?} => Some(({mime:?}, include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/{directory}/{file}\")))),\n"
+            "        b{route:?} => Some(({file:?}, {mime:?})),\n"
         ));
     }
     code.push_str("        _ => None,\n    }\n}\n");

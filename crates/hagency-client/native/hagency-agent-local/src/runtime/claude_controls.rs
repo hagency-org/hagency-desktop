@@ -221,6 +221,9 @@ impl<'a, C: super::claude_turn::Capture> Controls<'a, C> {
             for block in blocks.filter(|block| block["type"] == "tool_use") {
                 let name = block["name"].as_str().unwrap_or("");
                 output.step(&hagency_runtime::progress::claude_tool_step(name, &block["input"]));
+                if let Some(id) = block["id"].as_str() {
+                    output.observe_tool(id, || Some(hagency_runtime::progress::activity::Activity::tool(name, &block["input"], &[])));
+                }
             }
         }
         if *kind == hagency_runtime::claude::EventKind::Stream {

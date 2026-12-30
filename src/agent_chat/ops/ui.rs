@@ -190,10 +190,19 @@ script_mod! {
     let Button = RobrixNeutralIconButton {width: Fill height: 40 spacing: 0 icon_walk: Walk{width: 0 height: 0}}
     let Input = TextInput {width: Fill height: 38 draw_text +: {text_style: theme.font_regular{font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}}
     mod.widgets.AgentOpsPanel = #(AgentOpsPanel::register_widget(vm)) {
-        ..mod.widgets.SolidView
-        width: Fill height: Fill flow: Down padding: Inset{top: 32 left: 16 right: 16 bottom: 12} spacing: 8
-        draw_bg.color: mod.widgets.RINX_PAGE
-        View {width: Fill height: 40 align: Align{y: 0.5}
+        ..mod.widgets.RoundedView
+        width: Fill { max: 600 }
+        height: Fill { max: 660 }
+        margin: Inset{top: 36, bottom: 24, left: 20, right: 20}
+        flow: Down padding: Inset{top: 16 left: 18 right: 18 bottom: 16} spacing: 8
+        show_bg: true
+        draw_bg +: {
+            color: mod.widgets.RINX_ELEVATED
+            border_color: mod.widgets.RINX_BORDER_OVERLAY
+            border_size: 1.0
+            border_radius: mod.widgets.RINX_RADIUS_LG
+        }
+        View {width: Fill height: 40 spacing: 8 align: Align{y: 0.5}
             close := RinxBackButton {}
             Text {text: #(crate::i18n::tr("Agent Operations")) i18n_text: "Agent Operations"}
         }

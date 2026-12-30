@@ -82,7 +82,14 @@ answer(open,{})
 A.open_personal_agent_page("agent_a")
 let get=index_of("hagency.personal_agents.get")
 assert(get>=0 && calls[get].args.id=="agent_a" && H.page=="personal_agent" && H.personal_id=="agent_a")
-assert(calls[index_of("hagency.personal_agents.status")].args.id=="agent_a")'''),
+assert(calls[index_of("hagency.personal_agents.status")].args.id=="agent_a")
+let roles=index_of("hagency.personal_agents.room_roles.list")
+assert(roles>=0 && count("hagency.personal_agents.room_roles.list")==1 && calls[roles].args.id=="agent_a")
+let snapshot={roles:[] rooms:[]}
+answer(roles,snapshot)
+assert(H.local_roles==snapshot)
+A.local_status_load("agent_a")
+assert(count("hagency.personal_agents.room_roles.list")==1 && H.local_roles==snapshot)'''),
   'paging':('H.page="personal_agents" H.personal_list=listing listing.nextAfter="agent_a"','''button("personal_next").on_click()
 assert(H.personal_list==nil && H.personal_page==2 && calls[0].service=="hagency.personal_agents.list" && calls[0].args.after=="agent_a" && calls[0].args.limit==16)'''),
   'unsupported':('H.personal_detail=detail detail.settings.supported=false detail.settings.observation=nil','''assert(button("personal_edit")==nil)

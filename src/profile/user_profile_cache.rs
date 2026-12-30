@@ -5,7 +5,12 @@
 use crossbeam_queue::SegQueue;
 use makepad_widgets::{warning, Cx, SignalToUI};
 use matrix_sdk::{room::RoomMember, ruma::{OwnedRoomId, OwnedUserId, UserId}};
-use std::{cell::RefCell, collections::{btree_map::Entry, BTreeMap}};
+use rustc_hash::FxHashMap;
+use std::{
+    cell::RefCell,
+    collections::{btree_map::Entry as BTreeEntry, hash_map::Entry, BTreeMap},
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use crate::{shared::avatar::AvatarState, sliding_sync::{submit_async_request, MatrixRequest}};
 
@@ -13,7 +18,7 @@ use super::user_profile::UserProfile;
 
 const MAX_CACHED_PROFILES: usize = 2048;
 
-fn trim_cache(cache: &mut BTreeMap<OwnedUserId, UserProfileCacheEntry>) {
+fn trim_cache(cache: &mut FxHashMap<OwnedUserId, UserProfileCacheEntry>) {
     if cache.len() <= MAX_CACHED_PROFILES {
         return;
     }
@@ -44,7 +49,7 @@ thread_local! {
     /// A cache of each user's profile and the rooms they are a member of, indexed by user ID.
     ///
     /// To be of any use, this cache must only be accessed by the main UI thread.
-    static USER_PROFILE_CACHE: RefCell<BTreeMap<OwnedUserId, UserProfileCacheEntry>> = const { RefCell::new(BTreeMap::new()) };
+    static USER_PROFILE_CACHE: RefCell<FxHashMap<OwnedUserId, UserProfileCacheEntry>> = RefCell::new(FxHashMap::default());
 }
 enum UserProfileCacheEntry {
     /// A request has been issued and we're waiting for it to complete.
@@ -100,11 +105,16 @@ pub fn clear_all_pending_requests() {
 
 /// The queue of user profile updates waiting to be processed by the UI thread's event handler.
 static PENDING_USER_PROFILE_UPDATES: SegQueue<UserProfileUpdate> = SegQueue::new();
+/// Edge-triggered coalescing flag: avoids redundant `SignalToUI::set_ui_signal()`
+/// calls during background profile bursts without losing wakeups.
+static USER_PROFILE_UPDATES_SIGNALED: AtomicBool = AtomicBool::new(false);
 
-/// Enqueues a new user profile update and signals the UI that an update is available.
+/// Enqueues a new user profile update and signals the UI on the empty -> non-empty edge.
 pub fn enqueue_user_profile_update(update: UserProfileUpdate) {
     PENDING_USER_PROFILE_UPDATES.push(update);
-    SignalToUI::set_ui_signal();
+    if !USER_PROFILE_UPDATES_SIGNALED.swap(true, Ordering::SeqCst) {
+        SignalToUI::set_ui_signal();
+    }
 }
 
 /// A user profile update, which can include changes to a user's full profile
@@ -157,7 +167,7 @@ impl UserProfileUpdate {
     }
 
     /// Applies this update to the given user profile info cache.
-    fn apply_to_cache(self, cache: &mut BTreeMap<OwnedUserId, UserProfileCacheEntry>) -> bool {
+    fn apply_to_cache(self, cache: &mut FxHashMap<OwnedUserId, UserProfileCacheEntry>) -> bool {
         match self {
             UserProfileUpdate::Full { new_profile, room_id, room_member } => {
                 match cache.entry(new_profile.user_id.clone()) {
@@ -262,11 +272,11 @@ impl UserProfileUpdate {
                     return false;
                 };
                 match rooms.entry(room_id) {
-                    Entry::Vacant(entry) => { entry.insert(RoomMemberEntry::Failed); }
-                    Entry::Occupied(mut entry) if matches!(entry.get(), RoomMemberEntry::Requested) => {
+                    BTreeEntry::Vacant(entry) => { entry.insert(RoomMemberEntry::Failed); }
+                    BTreeEntry::Occupied(mut entry) if matches!(entry.get(), RoomMemberEntry::Requested) => {
                         entry.insert(RoomMemberEntry::Failed);
                     }
-                    Entry::Occupied(_) => return false,
+                    BTreeEntry::Occupied(_) => return false,
                 }
             }
         }
@@ -279,16 +289,24 @@ impl UserProfileUpdate {
 /// Invalidates consumers only when data arrived. A generic UI signal also
 /// accompanies GPU work and must not itself cause another frame.
 pub fn process_user_profile_updates(cx: &mut Cx) {
+    if !USER_PROFILE_UPDATES_SIGNALED.load(Ordering::Acquire) && PENDING_USER_PROFILE_UPDATES.is_empty() {
+        return;
+    }
     let mut changed = false;
     USER_PROFILE_CACHE.with_borrow_mut(|cache| {
-        while let Some(update) = PENDING_USER_PROFILE_UPDATES.pop() {
-            changed |= update.apply_to_cache(cache);
+        loop {
+            USER_PROFILE_UPDATES_SIGNALED.swap(false, Ordering::SeqCst);
+            while let Some(update) = PENDING_USER_PROFILE_UPDATES.pop() {
+                changed |= update.apply_to_cache(cache);
+            }
+            if PENDING_USER_PROFILE_UPDATES.is_empty() {
+                break;
+            }
         }
         trim_cache(cache);
     });
     if changed {
-        crate::profile::invalidate_display_cache();
-        cx.redraw_all();
+        crate::profile::schedule_cache_redraw(cx);
     }
 }
 
@@ -315,7 +333,7 @@ where
                 match entry.get_mut() {
                     UserProfileCacheEntry::Loaded { user_profile, rooms } => {
                         if let Some(id) = room_id.filter(|_| fetch_if_missing) {
-                            if let Entry::Vacant(room_entry) = rooms.entry(id.clone()) {
+                            if let BTreeEntry::Vacant(room_entry) = rooms.entry(id.clone()) {
                                 room_entry.insert(RoomMemberEntry::Requested);
                                 submit_async_request(MatrixRequest::GetUserProfile {
                                     user_id,
@@ -418,6 +436,7 @@ impl From<CachedName> for Option<String> {
 /// which acts as a guarantee that these thread-local caches are cleared on the main UI thread, 
 pub fn clear_user_profile_cache(_cx: &mut Cx) {
     crate::profile::invalidate_display_cache();
+    USER_PROFILE_UPDATES_SIGNALED.swap(false, Ordering::SeqCst);
     while PENDING_USER_PROFILE_UPDATES.pop().is_some() {}
     // Clear user profile cache
     USER_PROFILE_CACHE.with_borrow_mut(|cache| {
@@ -445,6 +464,8 @@ mod tests_room_member_entry {
             avatar_state: AvatarState::Unknown,
         }));
         process_user_profile_updates(&mut cx);
+        assert!(!cx.new_draw_event.redraw_all);
+        crate::profile::fire_cache_timer(&mut cx);
         assert!(cx.new_draw_event.redraw_all);
         assert_eq!(with_user_profile(&mut cx, user_id.clone(), None, false, |p, _| p.username.clone()).flatten().as_deref(), Some("Updated profile"));
         cx.new_draw_event = Default::default();
@@ -458,7 +479,7 @@ mod tests_room_member_entry {
     #[test]
     fn global_failure_completes_pending_lookup_without_erasing_loaded_data() {
         let user = user_id!("@alice:matrix.org").to_owned();
-        let mut cache = BTreeMap::from([(user.clone(), UserProfileCacheEntry::Requested)]);
+        let mut cache: FxHashMap<_, _> = [(user.clone(), UserProfileCacheEntry::Requested)].into_iter().collect();
         UserProfileUpdate::UserProfileFailed {user_id: user.clone()}.apply_to_cache(&mut cache);
         assert!(matches!(cache[&user], UserProfileCacheEntry::Failed));
         UserProfileUpdate::UserProfileOnly(UserProfile {
@@ -514,14 +535,14 @@ mod tests_room_member_entry {
         }
     }
 
-    fn apply_failed(cache: &mut BTreeMap<OwnedUserId, UserProfileCacheEntry>) {
+    fn apply_failed(cache: &mut FxHashMap<OwnedUserId, UserProfileCacheEntry>) {
         UserProfileUpdate::RoomMemberFailed {
             user_id: user_id!("@alice:matrix.org").to_owned(),
             room_id: room_id!("!room:matrix.org").to_owned(),
         }.apply_to_cache(cache);
     }
 
-    fn room_entry(cache: &BTreeMap<OwnedUserId, UserProfileCacheEntry>) -> Option<&RoomMemberEntry> {
+    fn room_entry(cache: &FxHashMap<OwnedUserId, UserProfileCacheEntry>) -> Option<&RoomMemberEntry> {
         match cache.get(user_id!("@alice:matrix.org"))? {
             UserProfileCacheEntry::Loaded { rooms, .. } => rooms.get(room_id!("!room:matrix.org")),
             UserProfileCacheEntry::Requested | UserProfileCacheEntry::Failed => None,
@@ -532,7 +553,7 @@ mod tests_room_member_entry {
     fn pending_room_entry_becomes_failed() {
         let mut rooms = BTreeMap::new();
         rooms.insert(room_id!("!room:matrix.org").to_owned(), RoomMemberEntry::Requested);
-        let mut cache = BTreeMap::new();
+        let mut cache = FxHashMap::default();
         cache.insert(user_id!("@alice:matrix.org").to_owned(), loaded_entry(rooms));
 
         apply_failed(&mut cache);
@@ -541,7 +562,7 @@ mod tests_room_member_entry {
 
     #[test]
     fn missing_room_entry_is_inserted_as_failed() {
-        let mut cache = BTreeMap::new();
+        let mut cache = FxHashMap::default();
         cache.insert(user_id!("@alice:matrix.org").to_owned(), loaded_entry(BTreeMap::new()));
 
         apply_failed(&mut cache);
@@ -550,14 +571,14 @@ mod tests_room_member_entry {
 
     #[test]
     fn failure_for_an_uncached_user_is_ignored() {
-        let mut cache = BTreeMap::new();
+        let mut cache = FxHashMap::default();
         apply_failed(&mut cache);
         assert!(cache.is_empty());
     }
 
     #[test]
     fn a_still_pending_account_wide_entry_is_left_alone() {
-        let mut cache = BTreeMap::new();
+        let mut cache = FxHashMap::default();
         cache.insert(user_id!("@alice:matrix.org").to_owned(), UserProfileCacheEntry::Requested);
 
         apply_failed(&mut cache);

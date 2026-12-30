@@ -63,6 +63,7 @@ callbacks = {
 let ui={heading:{render:fn(){} set_visible:fn(visible){}} navigation:{render:fn(){} set_visible:fn(visible){}} page_bar:{render:fn(){}} alert_layer:{render:fn(){}} notice:{set_text:fn(text){} set_visible:fn(visible){}} content:{reset_scroll:fn(){H.reset_count=H.reset_count+1} remember_scroll:fn(key){} restore_scroll:fn(key){} body:{render:fn(){} page:{render:fn(){}}}}}
 H.reset_count=0 H.rendered_route=""
 ''' + redraw + '''
+A.defer_redraw=fn(done){done()}
 A.redraw() assert(H.reset_count==1)
 H.binding_filter_draft.agent="unapplied" A.redraw() assert(H.reset_count==1)
 H.binding_after="cursor" A.redraw() assert(H.reset_count==2)

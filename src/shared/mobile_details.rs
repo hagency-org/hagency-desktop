@@ -9,10 +9,10 @@ script_mod! {
         draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular {font_size: (12.5 * mod.widgets.RINX_TEXT_SCALE)}}
     }
     mod.widgets.DetailSection = SolidView {
-        width: Fill height: Fit flow: Down draw_bg.color: mod.widgets.RINX_SURFACE
+        width: Fill height: Fit flow: Down draw_bg +: {color: instance(mod.widgets.RINX_SURFACE)}
     }
     mod.widgets.DetailDivider = SolidView {
-        width: Fill height: 0.5 margin: Inset{left: 20} draw_bg.color: mod.widgets.RINX_BORDER
+        width: Fill height: 0.5 margin: Inset{left: 20} draw_bg +: {color: instance(mod.widgets.RINX_BORDER)}
     }
     mod.widgets.DetailGap = View {width: Fill height: 8}
     mod.widgets.DetailRow = NavigationBarButton {
@@ -38,7 +38,7 @@ script_mod! {
         title := mod.widgets.DetailLabel {draw_text.color: mod.widgets.RINX_ACCENT}
     }
     mod.widgets.DetailHeader = SolidView {
-        width: Fill height: 48 flow: Overlay draw_bg.color: mod.widgets.RINX_PAGE
+        width: Fill height: 48 flow: Overlay draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
         title := mod.widgets.DetailLabel {
             width: Fill height: Fill align: Align{x: 0.5 y: 0.5}
             draw_text.text_style: theme.font_bold {font_size: (12.5 * mod.widgets.RINX_TEXT_SCALE)}
@@ -80,7 +80,7 @@ script_mod! {
     mod.widgets.DetailContactCard = SolidView {
         width: Fill height: Fit flow: Right spacing: 20
         padding: Inset{left: 24 right: 24 top: 24 bottom: 30}
-        align: Align{y: 0.5} draw_bg.color: mod.widgets.RINX_SURFACE
+        align: Align{y: 0.5} draw_bg +: {color: instance(mod.widgets.RINX_SURFACE)}
         avatar := mod.widgets.DetailAvatar {}
         View {
             width: Fill height: Fit flow: Down spacing: 10

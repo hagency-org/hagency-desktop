@@ -5,6 +5,10 @@ use makepad_widgets::ScriptVm;
 pub mod homeserver;
 pub mod login_screen;
 pub mod login_status_modal;
+#[cfg(any(test, all(target_os = "android", feature = "standalone")))]
+mod android_callback;
+#[path = "../ohos_bridge.rs"]
+pub mod ohos_bridge;
 
 pub fn script_mod(vm: &mut ScriptVm) {
     login_status_modal::script_mod(vm);

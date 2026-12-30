@@ -73,8 +73,31 @@ impl EarlierDevices {
                 continue;
             }
             // No `PRAGMA optimize`: the check writes nothing to an earlier store.
-            let config = SqliteStoreConfig::new(&path).passphrase(Some(passphrase)).optimize(false);
-            let Ok(store) = SqliteCryptoStore::open_with_config(&config).await else { continue };
+            // Prefer HKDF raw-key open for current/migrated stores, with read-only
+            // fallback to legacy PBKDF2 passphrase stores.
+            let store = if let Some(raw_key) = super::decode_store_key(passphrase) {
+                let hkdf = SqliteStoreConfig::new(&path).key(Some(&raw_key)).optimize(false);
+                match SqliteCryptoStore::open_with_config(&hkdf).await {
+                    Ok(store) => store,
+                    Err(_) => {
+                        let legacy = SqliteStoreConfig::new(&path)
+                            .passphrase(Some(passphrase))
+                            .optimize(false);
+                        let Ok(store) = SqliteCryptoStore::open_with_config(&legacy).await else {
+                            continue;
+                        };
+                        store
+                    }
+                }
+            } else {
+                let config = SqliteStoreConfig::new(&path)
+                    .passphrase(Some(passphrase))
+                    .optimize(false);
+                let Ok(store) = SqliteCryptoStore::open_with_config(&config).await else {
+                    continue;
+                };
+                store
+            };
             let Ok(Some(account)) = store.load_account().await else { continue };
             if account.user_id() != user || account.device_id().as_str() != name {
                 continue;

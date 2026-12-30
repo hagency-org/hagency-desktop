@@ -157,6 +157,7 @@ fn click_and_return_post_one_event_each_without_logging_the_body() {
         let mut state = crate::tsp::tsp_state_ref().lock().unwrap();
         state.current_local_vid = Some(vid.identifier().into());
         state.current_wallet = Some(crate::tsp::OpenedTspWallet {
+            opened_file: None,
             db,
             vault,
             metadata: Default::default(),

@@ -238,6 +238,9 @@ struct NativeReviewWindow {
     host_gate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 impl OwnerGrantReview {
+    pub(crate) fn park(self) -> std::sync::Arc<std::sync::Mutex<Option<Self>>> {
+        self.manager.owner.clone().park(self)
+    }
     pub fn summary(&self) -> OwnerGrantSummary {
         self.original.summary()
     }

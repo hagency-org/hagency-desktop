@@ -20,7 +20,7 @@ fn host_and_lease() -> (Host, Lease) {
         identity,
         epoch: crate::account_session::epoch(),
         retired: AtomicBool::new(false),
-        reauthentication_required: AtomicBool::new(false),
+        recovery: Default::default(),
         initialising: Default::default(),
         manager: Default::default(),
         grant_access: Default::default(),
@@ -205,11 +205,11 @@ fn read_cache_generation_fences_stale_writes_and_invalidates_on_retire() {
         cache.insert(key.clone(), gen0, json!({"resources": ["a"]}));
         assert!(matches!(
             cache.lookup(&key, Instant::now()),
-            CacheLookup::Fresh(v) if v == json!({"resources": ["a"]})
+            CacheLookup::Fresh(v) if v.value == json!({"resources": ["a"]})
         ));
         assert!(matches!(
             cache.lookup(&key, Instant::now() + READ_CACHE_FRESH_TTL + Duration::from_secs(1)),
-            CacheLookup::Stale(v) if v == json!({"resources": ["a"]})
+            CacheLookup::Stale(v) if v.value == json!({"resources": ["a"]})
         ));
         cache.invalidate();
         assert!(matches!(cache.lookup(&key, Instant::now()), CacheLookup::Miss));
@@ -220,7 +220,7 @@ fn read_cache_generation_fences_stale_writes_and_invalidates_on_retire() {
         cache.insert(key.clone(), gen1, json!({"resources": ["fresh"]}));
         assert!(matches!(
             cache.lookup(&key, Instant::now()),
-            CacheLookup::Fresh(v) if v == json!({"resources": ["fresh"]})
+            CacheLookup::Fresh(v) if v.value == json!({"resources": ["fresh"]})
         ));
     }
     host.retire();
@@ -228,4 +228,55 @@ fn read_cache_generation_fences_stale_writes_and_invalidates_on_retire() {
         host.0.read_cache.lock().unwrap().lookup(&key, Instant::now()),
         CacheLookup::Miss
     ));
+}
+
+#[test]
+fn read_cache_reuses_wire_bytes_and_fences_related_writes() {
+    let mut cache = ReadCache::default();
+    let key = |service| cache_key(service, &json!({}));
+    let pools = key("hagency.pools.list");
+    let local = key("hagency.personal_agents.get");
+    for k in [&pools, &local] { cache.insert(k.clone(), 0, json!({"id":1})); }
+    let wire = cache.entries[&pools].1.wire();
+    cache.invalidate_write(personal_configuration::MODEL);
+    assert!(!cache.entries.contains_key(&local));
+    assert!(Arc::ptr_eq(&wire, &cache.entries[&pools].1.wire()));
+    cache.insert(local.clone(), 0, Value::Null);
+    assert!(!cache.entries.contains_key(&local));
+    cache.invalidate_write("unknown");
+    assert!(cache.entries.is_empty());
+}
+
+#[test]
+fn read_cache_handoff_requires_the_original_session_and_preserves_age() {
+    let (host, lease) = host_and_lease();
+    let key = cache_key("hagency.resources.list", &json!({}));
+    host.0.read_cache.lock().unwrap().insert(key.clone(), 0, json!({"id":1}));
+    let saved = host.take_reads(&lease).unwrap();
+    let at = saved.entries[&key].0;
+    host.restore_reads(&lease, saved);
+    assert_eq!(host.0.read_cache.lock().unwrap().entries[&key].0, at);
+    let saved = host.take_reads(&lease).unwrap();
+    let (other, fresh) = host_and_lease();
+    other.restore_reads(&fresh, saved);
+    assert!(other.0.read_cache.lock().unwrap().entries.is_empty());
+}
+
+#[cfg(all(unix, feature = "resource-adoption"))]
+pub(crate) fn parked_management(
+    service: &crate::hagency::backend::Service,
+    manager: Arc<NativeManagement>,
+    access: ::hagency::daemon::bridge::OwnerGrantAccess,
+) -> impl Fn() + use<> {
+    let (host, lease) = host_and_lease();
+    service.on_local_release(&host.0);
+    *host.0.manager.lock().unwrap() = Some(manager.clone());
+    *host.0.grant_access.lock().unwrap() = Some(access);
+    let pulse = crate::miniapps::space_pulse::SessionCache::default();
+    pulse.park_for_test(service, lease, manager);
+    move || {
+        assert!(host.0.manager.lock().unwrap().is_none());
+        assert!(host.0.grant_access.lock().unwrap().is_none());
+        assert!(pulse.empty());
+    }
 }

@@ -18,10 +18,9 @@ script_mod! {
     // white when selected via the animator below (DrawSvg has no per-state color).
     mod.widgets.NavigationTabButton = mod.widgets.NavigationBarButton {
         width: Fill,
-        // Normally (NAVIGATION_TAB_BAR_SIZE - 12) tall and never taller. In a short
-        // window every rail button gives up height evenly, down to a 44-point
-        // target, before the bottom buttons would be pushed off the rail.
-        height: Fill{weight: 0.0 basis: FitBound.Abs((NAVIGATION_TAB_BAR_SIZE - 12)) shrink: 1.0},
+        // Icon-only rail items stay compact (44pt) so the Spaces list above
+        // them has generous breathing room in standard 800pt desktop windows.
+        height: Fill{weight: 0.0 basis: FitBound.Abs(44.0) shrink: 1.0},
         min_height: FitBound.Abs(44.0),
         padding: (SPACE_XS),
         margin: Inset{top: 2, bottom: 2, left: (SPACE_XS), right: (SPACE_XS)},
@@ -113,6 +112,8 @@ script_mod! {
 
     // A rail button with a short caption under its icon (Chats, Agents, More).
     mod.widgets.RailLabeledButton = mod.widgets.NavigationTabButton {
+        height: Fill{weight: 0.0 basis: FitBound.Abs((NAVIGATION_TAB_BAR_SIZE - 12)) shrink: 1.0}
+        min_height: FitBound.Abs(44.0)
         spacing: 2
         label := Label {
             draw_text +: {color: RBX_NAV_FG text_style: theme.font_regular{font_size: (9 * mod.widgets.RINX_TEXT_SCALE)}}
@@ -128,21 +129,9 @@ script_mod! {
         label.text: #(crate::i18n::tr("Chats")) label.i18n_text: "Chats"
     }
 
-    // The bottom rail item that opens the account menu (ported from robrix2). A plain
-    // icon button, NOT a second ProfileIcon: the menu is an action, not the user's
-    // avatar, and this keeps the rail's icon language consistent with Home and the tools.
-    // The top avatar keeps opening Settings directly.
-    mod.widgets.AccountSwitcherButton = mod.widgets.NavigationTabButton {
-        tooltip_text: #(crate::i18n::tr("Account"))
-        icon +: {
-            draw_icon +: { svg: (mod.widgets.ICON_PEOPLE) }
-        }
-    }
-
-
     mod.widgets.Separator = LineH {
         margin: Inset{top: (SPACE_SM), bottom: (SPACE_SM), left: (SPACE_MD), right: (SPACE_MD)}
-        draw_bg.color: (RBX_NAV_DIVIDER)
+        draw_bg +: {color: instance((RBX_NAV_DIVIDER))}
     }
 
     mod.widgets.MobileTabButton = NavigationBarButton {
@@ -175,7 +164,7 @@ script_mod! {
             height: Fill
 
             show_bg: true
-            draw_bg.color: (RBX_NAV_BG)
+            draw_bg +: {color: instance((RBX_NAV_BG))}
 
             // Two primary items, Chats and Agents (the Buzz-style rail, UX item A1).
             AccountCachedWidget {
@@ -195,7 +184,10 @@ script_mod! {
             // (not one nested group) so short windows shrink them with the rest.
             top_separator := mod.widgets.Separator {visible: false}
             more_spaces := View {
-                visible: false width: Fill height: Fill
+                visible: false width: Fill
+                // Give spaces a share of the available height even when the
+                // buttons need to shrink. Keep growing into all spare room.
+                height: Fill{weight: 1.0 basis: FitBound.Abs(NAVIGATION_TAB_BAR_SIZE) shrink: 0.5}
                 AccountCachedWidget {
                     root_spaces_bar := mod.widgets.SpacesBar {}
                 }
@@ -230,23 +222,28 @@ script_mod! {
 
             bottom_separator := mod.widgets.Separator {}
 
-            // Settings (the avatar) and the account menu stay at the bottom.
+            // One pinned avatar leaves the remaining height for spaces.
             AccountCachedWidget {
                 profile_icon := mod.widgets.ProfileIcon {}
-            }
-            AccountCachedWidget {
-                account_switcher_button := mod.widgets.AccountSwitcherButton {}
             }
         }
 
         Mobile := SolidView {
             new_batch: true flow: Right align: Align{y: 0.5}
             width: Fill height: (56 + mod.widgets.SAFE_INSET_PAD_BOTTOM)
-            padding: Inset{bottom: (mod.widgets.SAFE_INSET_PAD_BOTTOM)}
-            draw_bg.color: mod.widgets.RINX_PAGE
+            padding: Inset{
+                left: (mod.widgets.SAFE_INSET_PAD_LEFT),
+                right: (mod.widgets.SAFE_INSET_PAD_RIGHT),
+                bottom: (mod.widgets.SAFE_INSET_PAD_BOTTOM),
+            }
+            draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
             chats_tab := mod.widgets.MobileTabButton {
                 icon.draw_icon.svg: crate_resource("self://resources/icons/double_chat.svg")
                 label.text: #(crate::i18n::tr("Chats")) label.i18n_text: "Chats"
+            }
+            agents_tab := mod.widgets.MobileTabButton {
+                icon.draw_icon.svg: ICON_ROBOT
+                label.text: #(crate::i18n::tr("Agents")) label.i18n_text: "Agents"
             }
             contacts_tab := mod.widgets.MobileTabButton {icon.draw_icon.svg: ICON_PEOPLE label.text: #(crate::i18n::tr("Contacts")) label.i18n_text: "Contacts"}
             discover_tab := mod.widgets.MobileTabButton {icon.draw_icon.svg: ICON_GLOBE label.text: #(crate::i18n::tr("Discover")) label.i18n_text: "Discover"}

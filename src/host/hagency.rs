@@ -20,13 +20,35 @@ const READ_CACHE_MAX_ENTRIES: usize = 256;
 #[derive(Default)]
 struct ReadCache {
     generation: u64,
-    entries: HashMap<(String, String), (Instant, Value)>,
+    entries: Entries,
     inflight: HashMap<(String, String), (u64, tokio::sync::watch::Receiver<Option<Result<Value, String>>>)>,
 }
 
+type Entries = HashMap<(String, String), (Instant, Arc<CachedRead>)>;
+struct CachedRead {
+    value: Value,
+    json: std::sync::OnceLock<Arc<str>>,
+}
+impl CachedRead {
+    fn wire(&self) -> Arc<str> {
+        self.json.get_or_init(|| self.value.to_string().into()).clone()
+    }
+}
+
+// Only completed replies can move between instances. Keep the original
+// timestamps, and never transfer a native client, waiter or authorization.
+pub(crate) struct SavedReads {
+    entries: Entries,
+    lease: Lease,
+    digest: String,
+    epoch: u64,
+    revision: u64,
+}
+static WRITE_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 enum CacheLookup {
-    Fresh(Value),
-    Stale(Value),
+    Fresh(Arc<CachedRead>),
+    Stale(Arc<CachedRead>),
     Miss,
 }
 
@@ -78,6 +100,23 @@ impl ReadCache {
         self.entries.clear();
         self.inflight.clear();
     }
+    fn invalidate_write(&mut self, service: &str) {
+        // Fence all old leaders even when unrelated completed reads survive.
+        let affected: &[&str] = match service {
+            personal_configuration::MODEL | personal_configuration::RULES | personal_configuration::WORKSPACE =>
+                &["personal_agents.", "agents.", "workspaces.", "onboarding.", "web.", "execution.", "execution_policy.", "pools.agents."],
+            templates::CREATE | templates::UPDATE | templates::DELETE =>
+                &["templates.", "tasks.", "graphs.", "projects."],
+            _ => return self.invalidate(),
+        };
+        self.generation = self.generation.wrapping_add(1);
+        self.inflight.clear();
+        self.entries.retain(|(service, _), _| {
+            let family = service.trim_start_matches("hagency.");
+            !matches!(family, "session" | "inbox.list" | "inbox.get")
+                && !affected.iter().any(|prefix| family.starts_with(prefix))
+        });
+    }
     fn lookup(&mut self, key: &(String, String), now: Instant) -> CacheLookup {
         if let Some((at, value)) = self.entries.get(key) {
             let age = now.saturating_duration_since(*at);
@@ -117,7 +156,7 @@ impl ReadCache {
                 self.entries.remove(&oldest);
             }
         }
-        self.entries.insert(key, (now, value));
+        self.entries.insert(key, (now, Arc::new(CachedRead { value, json: Default::default() })));
     }
 }
 
@@ -167,6 +206,7 @@ fn is_cacheable_read(service: &str) -> bool {
             | "hagency.personal_agents.list"
             | "hagency.personal_agents.get"
             | "hagency.personal_agents.status"
+            | "hagency.personal_agents.room_roles.list"
             | "hagency.personal_agents.model.choices"
             | "hagency.inbox.list"
             | "hagency.inbox.get"
@@ -264,11 +304,26 @@ struct Inner {
     identity: InstanceId,
     epoch: u64,
     retired: AtomicBool,
-    reauthentication_required: AtomicBool,
+    recovery: Mutex<Option<reauthentication::Recovery>>,
     initialising: tokio::sync::Mutex<()>,
     manager: Mutex<Option<Arc<NativeManagement>>>,
     grant_access: Mutex<Option<::hagency::daemon::bridge::OwnerGrantAccess>>,
     read_cache: Mutex<ReadCache>,
+}
+impl crate::hagency::backend::LocalCache for Inner {
+    fn release_local(&self) {
+        let mut manager = self.manager.lock().unwrap_or_else(|p| p.into_inner());
+        let mut grants = self.grant_access.lock().unwrap_or_else(|p| p.into_inner());
+        if manager
+            .as_deref()
+            .is_some_and(|m| matches!(m, NativeManagement::Local(_)) || m.is_retired())
+        {
+            manager.take();
+        }
+        if grants.as_ref().is_some_and(|a| a.is_local() || a.retired()) {
+            grants.take();
+        }
+    }
 }
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -488,7 +543,7 @@ impl Host {
             identity: lease.identity().clone(),
             epoch: crate::account_session::epoch(),
             retired: AtomicBool::new(false),
-            reauthentication_required: AtomicBool::new(false),
+            recovery: Default::default(),
             initialising: Default::default(),
             manager: Default::default(),
             grant_access: Default::default(),
@@ -515,13 +570,50 @@ impl Host {
         Ok(account)
     }
     pub fn invalidate_read_cache(&self) {
+        self.invalidate_write("");
+    }
+    pub(crate) fn invalidate_write(&self, service: &str) {
+        WRITE_REVISION.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut cache) = self.0.read_cache.lock() {
-            cache.invalidate();
+            cache.invalidate_write(service);
+        }
+    }
+    pub(crate) fn take_reads(&self, old: &Lease) -> Option<SavedReads> {
+        if self.0.identity != *old.identity() || self.0.recovery.lock().map_or(true, |r| r.is_some()) {
+            return None;
+        }
+        let mut cache = self.0.read_cache.lock().ok()?;
+        let mut entries = std::mem::take(&mut cache.entries);
+        cache.invalidate();
+        entries.retain(|(service, _), _| service != "hagency.session");
+        Some(SavedReads {
+            entries, lease: old.clone(), digest: self.0.digest.clone(), epoch: self.0.epoch,
+            revision: WRITE_REVISION.load(Ordering::Acquire),
+        })
+    }
+    pub(crate) fn restore_reads(&self, lease: &Lease, saved: SavedReads) {
+        if self.0.identity == *lease.identity() && saved.lease.same_session(lease)
+            && self.0.digest == saved.digest && self.0.epoch == saved.epoch
+            && saved.epoch == crate::account_session::epoch() && lease.check(&self.0.identity.account).is_ok()
+            && let Ok(mut cache) = self.0.read_cache.lock()
+            && saved.revision == WRITE_REVISION.load(Ordering::Acquire)
+        {
+            cache.entries = saved.entries;
         }
     }
     pub fn retire(&self) {
         self.0.retired.store(true, Ordering::Release);
-        self.invalidate_read_cache();
+        if let Ok(mut cache) = self.0.read_cache.lock() { cache.invalidate(); }
+        self.retire_clients();
+    }
+    pub(crate) fn renew(&self, lease: &Lease, digest: &str) -> bool {
+        if self.0.digest != digest || self.check(lease).is_err() { return false; }
+        // The native clients have hard deadlines. Acquire fresh clients on
+        // demand while keeping this instance and its read cache intact.
+        self.retire_clients();
+        true
+    }
+    fn retire_clients(&self) {
         if let Ok(mut access) = self.0.grant_access.lock()
             && let Some(access) = access.take() { access.retire(); }
         if let Ok(mut manager) = self.0.manager.lock()
@@ -541,6 +633,11 @@ impl Host {
             // but its native manager is permanently fenced. Drop its owner
             // handle before a new service tries to acquire the profile lock.
             drop(current.take());
+            self.0
+                .grant_access
+                .lock()
+                .map_err(|_| "management_unavailable")?
+                .take();
         }
         Ok(current.clone())
     }
@@ -555,6 +652,7 @@ impl Host {
             return Ok(manager);
         }
         let service = crate::hagency::backend::Service::for_current()?;
+        service.on_local_release(&self.0);
         let manager = service
             .management_until(ManagementPackage {
                 digest: self.0.digest.clone(),
@@ -563,9 +661,11 @@ impl Host {
                 permissions: permissions(lease),
             }, lease.expires())
             .await.map_err(|error| {self.note_reauthentication_error(&error);error})?;
-        self.0.reauthentication_required.store(false,Ordering::Release);
+        self.clear_recovery();
         #[cfg(feature = "resource-adoption")]
-        let grant_access = if lease.authorize(&self.0.identity.account, grants::REVIEW_GRANT, None).is_ok() {
+        let grant_access = if !crate::hagency::PHONE
+            && lease.authorize(&self.0.identity.account, grants::REVIEW_GRANT, None).is_ok()
+        {
             // Read the actual adopted inventory before enabling native consent.
             match service.current_grant_access_until(ManagementPackage {
                 digest: self.0.digest.clone(), instance: self.0.identity.generation,
@@ -609,7 +709,7 @@ impl Host {
     /// thread so warm hits resolve in the same frame without spawning a Tokio
     /// task or flashing a loading state. Stale hits return immediately and
     /// trigger one deduplicated background refresh fenced by `generation`.
-    pub fn try_read_cached_sync(&self, lease: &Lease, service: &str, args: &Value) -> Option<Value> {
+    pub fn try_read_cached_sync(&self, lease: &Lease, service: &str, args: &Value) -> Option<Arc<str>> {
         if !is_cacheable_read(service)
             || !octosense_app_contract::hagency::SERVICES.contains(&service)
         {
@@ -646,8 +746,8 @@ impl Host {
                 leader_tx,
             );
         }
-        self.prefetch_before_or_after(lease, service, args, Some(&value));
-        Some(value)
+        self.prefetch_before_or_after(lease, service, args, Some(&value.value));
+        Some(value.wire())
     }
 
     pub async fn request(&self, lease: Lease, service: &str, args: Value) -> Result<Value, String> {
@@ -657,9 +757,9 @@ impl Host {
             return Err("unknown_management_service".into());
         }
         if !is_non_mutating_service(service) {
-            self.invalidate_read_cache();
+            self.invalidate_write(service);
             let result = Box::pin(self.request_uncached(lease, service, args)).await;
-            self.invalidate_read_cache();
+            self.invalidate_write(service);
             return result;
         }
         if !is_cacheable_read(service) {
@@ -675,8 +775,8 @@ impl Host {
             match cache.lookup(&key, Instant::now()) {
                 CacheLookup::Fresh(hit) => {
                     drop(cache);
-                    self.prefetch_before_or_after(&lease, service, &args, Some(&hit));
-                    return Ok(hit);
+                    self.prefetch_before_or_after(&lease, service, &args, Some(&hit.value));
+                    return Ok(hit.value.clone());
                 }
                 CacheLookup::Stale(hit) => {
                     let bg = if !cache.inflight.contains_key(&key) {
@@ -712,8 +812,8 @@ impl Host {
                     tx,
                 );
             }
-            self.prefetch_before_or_after(&lease, service, &args, Some(&hit));
-            return Ok(hit);
+            self.prefetch_before_or_after(&lease, service, &args, Some(&hit.value));
+            return Ok(hit.value.clone());
         }
         if let Some(mut rx) = waiter {
             loop {
@@ -818,7 +918,11 @@ impl Host {
         response: Option<&Value>,
     ) {
         match (service, response) {
-            ("hagency.session", Some(_)) => {
+            // The phone opens the overview and asks for its saved commands.
+            // Let the script request the pages it actually visits. Desktop's
+            // speculative account and resource reads also fan out into local
+            // model probes and per-resource diagnostics.
+            ("hagency.session", Some(_)) if !crate::hagency::PHONE => {
                 self.prefetch_read(lease, "hagency.accounts.list", json!({}));
                 self.prefetch_read(lease, "hagency.resources.list", json!({"after": "", "limit": 16}));
                 self.prefetch_read(lease, "hagency.onboarding.status", json!({}));
@@ -1202,7 +1306,12 @@ impl Host {
             "hagency.resources.publish" => Some(ResourceCall::Publish(parse(args)?)),
             _ => None,
         };
-        let manager = self.manager(&lease).await?;
+        let connect = (crate::hagency::PHONE && service == "hagency.session").then(Instant::now);
+        let manager = self.manager(&lease).await;
+        if let Some(start) = connect {
+            makepad_widgets::log!("Hagency connect manager_ms={} ok={}", start.elapsed().as_millis(), manager.is_ok());
+        }
+        let manager = manager?;
         let result = match (command, resource) {
             (None, Some(ResourceCall::Pending)) => manager.saved_commands().await.map_err(|e| e.code)
                 .map(|rows| json!({"commands":rows.into_iter().map(|r| {
@@ -1400,7 +1509,7 @@ fn central_command(service: &str, args: Value) -> Result<Option<ManagementComman
     }))
 }
 #[cfg(test)]
-mod cache_tests;
+pub(crate) mod cache_tests;
 
 #[cfg(test)]
 mod tests {

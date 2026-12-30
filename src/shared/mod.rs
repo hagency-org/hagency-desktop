@@ -19,6 +19,7 @@ pub mod html_or_plaintext;
 mod chat_mermaid;
 pub mod icon_button;
 pub mod jump_to_bottom_button;
+pub mod lazy_view;
 pub mod mention_popup;
 pub mod mentionable_text_input;
 mod mention_text;
@@ -47,6 +48,7 @@ pub mod system_browser;
 pub mod web_browser;
 pub mod web_browser_session;
 pub mod web_browser_window;
+pub(crate) mod secondary_window;
 
 
 pub fn script_mod(vm: &mut ScriptVm) {
@@ -58,6 +60,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
     design_tokens::script_mod(vm);
     pane_splitter::script_mod(vm);
     helpers::script_mod(vm);
+    lazy_view::script_mod(vm);
     navigation_bar_button::script_mod(vm);
     icon_button::script_mod(vm);
     context_menu::script_mod(vm);
@@ -69,13 +72,13 @@ pub fn script_mod(vm: &mut ScriptVm) {
     room_input_popup_menu::script_mod(vm);
     avatar::script_mod(vm);
     mobile_details::script_mod(vm);
+    paced_spinner::script_mod(vm);
     text_or_image::script_mod(vm);
     article_makepad::diagram_view::script_mod(vm);
     inline_image::script_mod(vm);
     html_or_plaintext::script_mod(vm);
     agent_usage::script_mod(vm);
     bouncing_dots::script_mod(vm);
-    paced_spinner::script_mod(vm);
     jump_to_bottom_button::script_mod(vm);
     popup_list::script_mod(vm);
     verification_badge::script_mod(vm);

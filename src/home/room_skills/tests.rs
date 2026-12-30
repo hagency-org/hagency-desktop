@@ -117,3 +117,22 @@ fn raw_event_json_gives_the_same_card_and_skips_messages_that_cannot_carry_one()
     let named = event(json!({"msgtype":"m.notice","body":format!("about {}", skills::SKILL_PROPOSAL_KEY)}));
     assert!(proposal_in_raw(&named, AGENT, ROOM).is_none(), "naming the key is no card");
 }
+
+#[test]
+fn archive_card_removes_only_the_reviewed_skill_revision(){
+    let me="@amy:example.test";
+    let mut content=json!({"io.hagency.skill_proposal":{"id":"sk_a","name":"release","action":"archive","reason":"retired","base_rev":1}});
+    for storage in [Storage::State,Storage::Timeline]{
+        let mut events=Vec::new();
+        let write=plan_write(&save("release","test"),None,me,&levels(),storage).unwrap();
+        let current=apply(&mut events,storage,write.content,"release");
+        let p=trusted_proposal(&content,AGENT,ROOM).unwrap();
+        assert!(accept_plan(&p,current.first(),"@guest:example.test",&levels(),storage).is_err());
+        let w=accept_plan(&p,current.first(),me,&levels(),storage).unwrap();
+        assert_eq!(w.content["rev"],2);
+        assert_eq!(w.content["deleted"],true);
+        assert!(apply(&mut events,storage,w.content,"release").is_empty());
+    }
+    content["io.hagency.skill_proposal"]["action"]=json!("invalid");
+    assert!(trusted_proposal(&content,AGENT,ROOM).is_none());
+}

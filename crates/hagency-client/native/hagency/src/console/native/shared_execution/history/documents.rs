@@ -249,7 +249,7 @@ mod tests {
             documents: Documents::default(),
             native_compaction: false,
             context_remaining: 0,
-            last_usage: None, child_budgets: HashMap::new(), later: None,
+            last_usage: None, extra:Default::default(), child_budgets: HashMap::new(), later: None,
         };
         let mut record = record();
         reader.documents.describe(&mut record);

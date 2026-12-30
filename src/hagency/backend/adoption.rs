@@ -132,12 +132,13 @@ impl Service {
                 .await
                 .map_err(|e| e.code)?;
         self.check()?;
-        self.local_management_only()?;
-        *self
+        let mut slot = self
             .0
             .current_initialization
             .lock()
-            .map_err(|_| "management_unavailable")? = selected.clone();
+            .map_err(|_| "management_unavailable")?;
+        self.local_management_only()?;
+        *slot = selected.clone();
         Ok(selected)
     }
     #[cfg(feature = "resource-adoption")]

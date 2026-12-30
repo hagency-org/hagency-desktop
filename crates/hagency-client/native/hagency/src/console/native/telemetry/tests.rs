@@ -379,3 +379,32 @@ fn the_hot_ledger_is_measured_rarely_while_far_below_its_limit() {
     assert!(inner.hot_size.is_some_and(|size| size<4*1024*1024));
     assert_eq!(inner.hot_size_skips,40-1-32);
 }
+
+#[test]
+fn event_counter_survives_upgrade_duplicates_failed_updates_and_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("telemetry");
+    let store = store::Store::open(&root, 0).unwrap();
+    let db = rusqlite::Connection::open(store.path()).unwrap();
+    let counts = || db.query_row(
+        "SELECT value,(SELECT COUNT(*) FROM usage_events) FROM meta WHERE key='usage_event_count'",
+        [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+    ).unwrap();
+    store.put_binding(&binding("e1", "a"), 0).unwrap();
+    assert!(store.put_event(&event("e1", 100, 1, 1), "epoch").unwrap());
+    assert!(!store.put_event(&event("e1", 100, 1, 1), "epoch").unwrap());
+    assert_eq!(counts(), (1, 1));
+    drop(store);
+    db.execute("DELETE FROM meta WHERE key='usage_event_count'", []).unwrap();
+    let store = store::Store::open(&root, 1).unwrap();
+    assert_eq!(counts(), (1, 1));
+    db.execute_batch("CREATE TRIGGER refuse_counter BEFORE UPDATE OF value ON meta
+        WHEN OLD.key='usage_event_count' BEGIN SELECT RAISE(ABORT,'refused'); END").unwrap();
+    assert!(store.put_event(&event("e1", 150, 2, 2), "epoch").is_err());
+    assert_eq!(counts(), (1, 1));
+    db.execute_batch("DROP TRIGGER refuse_counter").unwrap();
+    assert!(store.put_event(&event("e1", 150, 2, 2), "epoch").unwrap());
+    assert_eq!(counts(), (2, 2));
+    store.checkpoint().unwrap();
+    assert_eq!(counts(), (0, 0));
+}

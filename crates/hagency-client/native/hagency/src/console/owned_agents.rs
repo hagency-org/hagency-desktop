@@ -20,6 +20,7 @@ mod earlier_archive;
 mod issue_watch;
 #[cfg(test)]
 mod profile_directory_tests;
+mod room_roles;
 
 pub(super) fn router() -> Router {
     Router::with_path("owned-agents")
@@ -117,6 +118,7 @@ fn runtime_error(e: super::owned_runtime::RuntimeError) -> OwnerError {
     use super::owned_runtime::{RuntimeError::*, STORAGE_UNAVAILABLE};
     match e {
         Approval => error(409, "invalid_tool_approval"),
+        ApprovalExpired => error(409, "approval_expired"),
         Authorization => error(401, "owner_authorization_required"),
         AlreadyActive => error(409, "agent_runtime_already_active"),
         LeaseBusy => error(409, "agent_lease_busy"),
@@ -345,6 +347,14 @@ async fn require_execution_device(
     depot: &Depot,
     agent: &str,
 ) -> Result<(), OwnerError> {
+    checked_agent(req, depot, agent, true).await.map(|_| ())
+}
+async fn checked_agent(
+    req: &Request,
+    depot: &Depot,
+    agent: &str,
+    writing: bool,
+) -> Result<OwnerReply, OwnerError> {
     let reply = api(
         req,
         depot,
@@ -358,6 +368,16 @@ async fn require_execution_device(
         .authorized_device()
         .await
         .map_err(crate::console::proof_refused(error, 401, "owner_authorization_required"))?;
+    validate_agent(&reply, &device, agent, writing)?;
+    recheck(depot).map_err(|_| error(401, "sign_in_required"))?;
+    Ok(reply)
+}
+fn validate_agent(
+    reply: &OwnerReply,
+    device: &super::server_login::AuthorizedDevice,
+    agent: &str,
+    writing: bool,
+) -> Result<(), OwnerError> {
     if reply.owner != device.owner_mxid()
         || reply.origin != device.origin()
         || reply.issuer != device.issuer()
@@ -370,10 +390,10 @@ async fn require_execution_device(
     if record.id != agent || record.owner_user_id != device.user_id() {
         return Err(error(403, "owner_scope_required"));
     }
-    if record.execution_device_id.as_deref() != Some(device.device_id()) || record.generation <= 0 {
+    if writing && (record.execution_device_id.as_deref() != Some(device.device_id()) || record.generation <= 0) {
         return Err(error(409, "agent_execution_device_required"));
     }
-    recheck(depot).map_err(|_| error(401, "sign_in_required"))
+    Ok(())
 }
 async fn verified(
     req: &Request,
@@ -506,18 +526,24 @@ fn checked_profile_directory(
     };
     let marker = directory.join("profile-identity.json");
     if !marker.exists() {
-        if std::fs::read_dir(&directory)
-            .map_err(|_| Error::Unavailable)?
-            .next()
-            .is_some()
-        {
-            return Err(Error::Unauthorized);
+        // The configuration worker and the first ledger checkout can race
+        // here. A pending atomic write must not look like foreign data.
+        static INITIALIZING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = INITIALIZING.lock().map_err(|_| Error::Unavailable)?;
+        if !marker.exists() {
+            if std::fs::read_dir(&directory)
+                .map_err(|_| Error::Unavailable)?
+                .next()
+                .is_some()
+            {
+                return Err(Error::Unauthorized);
+            }
+            hagency_store::private::replace(
+                &marker,
+                &serde_json::to_vec(&expected).map_err(|_| Error::Unavailable)?,
+            )
+            .map_err(|_| Error::Unavailable)?;
         }
-        hagency_store::private::replace(
-            &marker,
-            &serde_json::to_vec(&expected).map_err(|_| Error::Unavailable)?,
-        )
-        .map_err(|_| Error::Unavailable)?;
     }
     let stored: LocalProfileIdentity =
         serde_json::from_slice(&read_identity_marker(&marker)?).map_err(|_| Error::Unavailable)?;
@@ -530,6 +556,7 @@ fn checked_profile_directory(
 
 /// Personal operations additionally validate the actual database's immutable
 /// owner/profile pin. Journal namespace validation alone cannot replace this.
+#[cfg(test)]
 pub(crate) fn ledger_path(
     root: &Path,
     origin: &str,
@@ -537,17 +564,97 @@ pub(crate) fn ledger_path(
     subject: &str,
     owner: &str,
 ) -> Result<PathBuf, Error> {
-    let profile = checked_profile_directory(root, origin, issuer, subject, owner)?;
-    let path = profile.path.join("agent-local.sqlite");
-    // An earlier build's archive of this ledger is deleted, not opened: this
-    // owner then starts with an empty one.
-    earlier_archive::discard(&path, owner, &profile.digest)?;
-    hagency_store::private::open(&path, true)
-        .or_else(|_| hagency_store::private::open(&path, false))
-        .map_err(|_| Error::Unavailable)?;
-    // Pin the database too: directory markers alone cannot make copied data valid.
-    Ledger::open_scoped(&path, owner, &profile.digest).map_err(|_| Error::Unauthorized)?;
+    let cache = LedgerCache::default();
+    let path = cache.open(root, origin, issuer, subject, owner)?.path.clone();
     Ok(path)
+}
+
+// Scoped to one Console. All callers borrow on the blocking pool, never
+// across an await. Replacing the file or changing profile evicts the slot.
+#[derive(Clone, Default)]
+pub(super) struct LedgerCache(std::sync::Arc<std::sync::Mutex<Option<Opened>>>);
+pub(super) struct Opened {
+    pub path: PathBuf,
+    pub digest: String,
+    pub ledger: Ledger,
+    #[cfg(unix)]
+    file: (u64, u64, u32, u32, u64),
+}
+pub(super) struct Checkout<'a>(std::sync::MutexGuard<'a, Option<Opened>>);
+impl std::ops::Deref for Checkout<'_> {
+    type Target = Opened;
+    fn deref(&self) -> &Opened { self.0.as_ref().unwrap() }
+}
+impl std::ops::DerefMut for Checkout<'_> {
+    fn deref_mut(&mut self) -> &mut Opened { self.0.as_mut().unwrap() }
+}
+// Without Unix file identity, never retain handles that could block deletion.
+#[cfg(not(unix))]
+impl Drop for Checkout<'_> {
+    fn drop(&mut self) { self.0.take(); }
+}
+impl LedgerCache {
+    pub(super) async fn clear(&self) {
+        let cache = self.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            cache.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }).await;
+    }
+    pub(super) fn open(&self, root: &Path, origin: &str, issuer: &str, subject: &str, owner: &str) -> Result<Checkout<'_>, Error> {
+        let mut slot = self.0.lock().map_err(|_| Error::Unavailable)?;
+        let previous = slot.take();
+        let profile = checked_profile_directory(root, origin, issuer, subject, owner)?;
+        let path = profile.path.join("agent-local.sqlite");
+        #[cfg(unix)]
+        let file_id = || -> Result<(u64, u64, u32, u32, u64), Error> {
+            use std::os::unix::fs::MetadataExt;
+            // Closing another fd here could release SQLite's POSIX record locks.
+            let m = std::fs::symlink_metadata(&path).map_err(|_| Error::Unavailable)?;
+            if !m.is_file() { return Err(Error::Unauthorized); }
+            Ok((m.dev(), m.ino(), m.uid(), m.mode(), m.nlink()))
+        };
+        #[cfg(unix)]
+        if let Some(old) = previous && old.path == path && old.digest == profile.digest
+            && file_id().ok() == Some(old.file)
+        {
+            old.ledger.check_scope(owner, &profile.digest).map_err(|_| Error::Unauthorized)?;
+            *slot = Some(old);
+            return Ok(Checkout(slot));
+        }
+        #[cfg(not(unix))]
+        drop(previous);
+        earlier_archive::discard(&path, owner, &profile.digest)?;
+        hagency_store::private::open(&path, true)
+            .or_else(|_| hagency_store::private::open(&path, false))
+            .map_err(|_| Error::Unavailable)?;
+        #[cfg(unix)]
+        let file = file_id()?;
+        let ledger = Ledger::open_scoped(&path, owner, &profile.digest).map_err(|_| Error::Unauthorized)?;
+        #[cfg(unix)]
+        if file_id()? != file { return Err(Error::Unauthorized); }
+        *slot = Some(Opened { path, digest: profile.digest, ledger, #[cfg(unix)] file });
+        Ok(Checkout(slot))
+    }
+    fn for_reply(&self, root: &Path, reply: &OwnerReply) -> Result<Checkout<'_>, OwnerError> {
+        self.open(root, &reply.origin, &reply.issuer, &reply.subject, &reply.owner)
+            .map_err(|_| error(503, "local_state_unavailable"))
+    }
+    async fn model(&self, root: PathBuf, reply: &OwnerReply, agent: String, scope: Option<Scope>) -> Result<ModelProfile, OwnerError> {
+        let cache = self.clone();
+        let (origin, issuer, subject, owner) = (reply.origin.clone(), reply.issuer.clone(), reply.subject.clone(), reply.owner.clone());
+        tokio::task::spawn_blocking(move || {
+            let mut db = cache.open(&root, &origin, &issuer, &subject, &owner)
+                .map_err(|_| error(503, "local_state_unavailable"))?;
+            let profile = if let Some(scope) = scope {
+                db.ledger.register_binding(&owner, &scope).map_err(local_error)?;
+                db.ledger.model_profile(&scope).map_err(local_error)?
+            } else {
+                db.ledger.agent_model_profile(&owner, &agent)
+                    .map_err(|e| runtime_error(super::owned_runtime::runtime_ledger_error("agent_service_profile_read", e)))?
+            };
+            profile.ok_or_else(|| error(409, "runtime_profile_unavailable"))
+        }).await.map_err(|_| error(503, "local_state_unavailable"))?
+    }
 }
 
 fn read_identity_marker(path: &Path) -> Result<Vec<u8>, Error> {
@@ -569,29 +676,6 @@ fn read_identity_marker(path: &Path) -> Result<Vec<u8>, Error> {
     Ok(raw)
 }
 
-fn ledger(root: &Path, reply: &OwnerReply, scope: &Scope) -> Result<Ledger, OwnerError> {
-    let path = ledger_path(
-        root,
-        &reply.origin,
-        &reply.issuer,
-        &reply.subject,
-        &reply.owner,
-    )
-    .map_err(|_| error(503, "local_state_unavailable"))?;
-    let mut ledger = Ledger::open_scoped(
-        &path,
-        &reply.owner,
-        &profile_identity(&reply.origin, &reply.issuer, &reply.subject, &reply.owner)
-            .map_err(|_| error(403, "owner_scope_required"))?,
-    )
-    .map_err(local_error)?;
-    hagency_store::private::open(&path, false)
-        .map_err(|_| error(503, "local_state_unavailable"))?;
-    ledger
-        .register_binding(&reply.owner, scope)
-        .map_err(local_error)?;
-    Ok(ledger)
-}
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -654,6 +738,13 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
         .filter(|s| !s.is_empty())
         .collect();
     let method = req.method().clone();
+    if parts.as_slice() == ["service-statuses"] {
+        if method != Method::GET || req.uri().query().is_some() { return Err(error(400, "invalid_arguments")); }
+        let host = console(depot).map_err(|_| error(503, "local_state_unavailable"))?;
+        let statuses = host.0.owned_runtime.agent_service_statuses(host).await.map_err(runtime_error)?;
+        recheck(depot).map_err(|_| error(401, "sign_in_required"))?;
+        return Ok(statuses);
+    }
     if parts.as_slice()==["room-candidates"] {
         if method!=Method::GET || req.uri().query().is_some(){return Err(error(400,"invalid_arguments"));}
         let reply=api(req,depot,OwnerOperation::RoomAgents).await?;
@@ -867,10 +958,11 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
         if parts.len() == 2 && parts[1] == "issue-watch" {
             return issue_watch::handle(req, depot, agent).await;
         }
+        if parts.len() == 2 && parts[1] == "room-roles" {
+            return room_roles::handle(req, depot, agent).await;
+        }
         if parts.len() == 2 && ["agent-policy", "agent-model-profile"].contains(&parts[1]) {
-            if method != Method::GET {
-                require_execution_device(req, depot, &agent).await?;
-            }
+            let reply = checked_agent(req, depot, &agent, method != Method::GET).await?;
             if req.uri().query().is_some() {
                 return Err(error(400, "invalid_arguments"));
             }
@@ -930,14 +1022,6 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
             } else {
                 return Err(error(405, "unsupported_operation"));
             };
-            let reply = api(req, depot, OwnerOperation::Agents).await?;
-            let agents: Vec<ServerAgent> = serde_json::from_value(reply.value["agents"].clone())
-                .map_err(|_| error(502, "invalid_server_response"))?;
-            // This endpoint returns only the authenticated principal's agents;
-            // ownerUserId is the server domain ID, not a Matrix ID.
-            if !agents.iter().any(|record| record.id == agent) {
-                return Err(error(403, "owner_scope_required"));
-            }
             let root = console(depot)
                 .map_err(|_| error(503, "local_state_unavailable"))?
                 .0
@@ -961,19 +1045,10 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
                     .into_owned();
             }
             recheck(depot).map_err(|_| error(401, "sign_in_required"))?;
+            let cache = console(depot).map_err(|_| error(503, "local_state_unavailable"))?.0.owned_runtime.ledger.clone();
             return tokio::task::spawn_blocking(move || {
-                let path = ledger_path(&root, &reply.origin, &reply.issuer, &reply.subject, &reply.owner)
-                    .map_err(|e| {
-                        tracing::warn!(error = ?e, "local Agent ledger path unavailable");
-                        error(503, "local_state_unavailable")
-                    })?;
-                let identity = profile_identity(&reply.origin, &reply.issuer, &reply.subject, &reply.owner)
-                    .map_err(|_| error(403, "owner_scope_required"))?;
-                let mut ledger = Ledger::open_scoped(&path, &reply.owner, &identity).map_err(local_error)?;
-                hagency_store::private::open(&path, false).map_err(|e| {
-                    tracing::warn!(error = ?e, "local Agent ledger file is not private");
-                    error(503, "local_state_unavailable")
-                })?;
+                let mut db = cache.for_reply(&root, &reply)?;
+                let ledger = &mut db.ledger;
                 if let Some((revision, policy)) = change {
                     ledger.set_agent_policy(&reply.owner, &agent, revision, &policy).map_err(local_error)?;
                 }
@@ -1050,24 +1125,7 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
                     .server_login
                     .state_directory()
                     .ok_or_else(|| error(503, "local_state_unavailable"))?;
-                let path = ledger_path(
-                    &root,
-                    &reply.origin,
-                    &reply.issuer,
-                    &reply.subject,
-                    &reply.owner,
-                )
-                .map_err(|_| error(503, "local_state_unavailable"))?;
-                let profile_id =
-                    profile_identity(&reply.origin, &reply.issuer, &reply.subject, &reply.owner)
-                        .map_err(|_| error(403, "owner_scope_required"))?;
-                let ledger =
-                    Ledger::open_scoped(&path, &reply.owner, &profile_id)
-                        .map_err(|error| runtime_error(super::owned_runtime::runtime_ledger_error("agent_service_profile_open", error)))?;
-                let profile = ledger
-                    .agent_model_profile(&reply.owner, &agent)
-                    .map_err(|error| runtime_error(super::owned_runtime::runtime_ledger_error("agent_service_profile_read", error)))?
-                    .ok_or_else(|| error(409, "runtime_profile_unavailable"))?;
+                let profile = host.0.owned_runtime.ledger.model(root.clone(), &reply, agent.clone(), None).await?;
                 if !input.accepts_shared_workspace(&profile.workspace_root) {
                     return Err(error(409, "shared_workspace_changed"));
                 }
@@ -1216,10 +1274,7 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
                     requester: device.owner_mxid().into(),
                 };
                 let (reply, scope, root) = verified(req, depot, &agent, &selected).await?;
-                let profile = ledger(&root, &reply, &scope)?
-                    .model_profile(&scope)
-                    .map_err(local_error)?
-                    .ok_or(error(409, "runtime_profile_unavailable"))?;
+                let profile = host.0.owned_runtime.ledger.model(root.clone(), &reply, agent.clone(), Some(scope.clone())).await?;
                 let provider = super::owner_provider::external::paths_for_reference(
                     &root,
                     &reply.origin,
@@ -1442,8 +1497,11 @@ async fn call(req: &mut Request, depot: &Depot) -> Result<Value, OwnerError> {
             };
             let (reply, scope, root) = verified(req, depot, &agent, &selected).await?;
             recheck(depot).map_err(|_| error(401, "sign_in_required"))?;
+            let cache = console(depot).map_err(|_| error(503, "local_state_unavailable"))?.0.owned_runtime.ledger.clone();
             return tokio::task::spawn_blocking(move || {
-                let mut ledger = ledger(&root, &reply, &scope)?;
+                let mut db = cache.for_reply(&root, &reply)?;
+                let ledger = &mut db.ledger;
+                ledger.register_binding(&reply.owner, &scope).map_err(local_error)?;
                 match change {
                     Change::Read => {}
                     Change::Policy(mut input) => {
@@ -1506,6 +1564,25 @@ async fn dispatch(req: &mut Request, depot: &Depot, res: &mut Response) {
 mod profile_tests {
     use super::*;
     #[test]
+    fn single_agent_checks_owner_and_requires_assignment_only_for_writes() {
+        let (device, _) = super::super::server_login::fixture_device("https://host/", "user", "@u:host");
+        let mut reply = OwnerReply {
+            origin: device.origin().into(), owner: device.owner_mxid().into(),
+            issuer: device.issuer().into(), subject: device.subject().into(),
+            value: json!({"agent":{"id":"a","ownerUserId":"user","executionDeviceId":null,
+                "state":"active","generation":1,"displayName":"A","puppetMxid":"@a:host"}}),
+        };
+        assert!(validate_agent(&reply, &device, "a", false).is_ok());
+        assert!(validate_agent(&reply, &device, "b", false).is_err());
+        assert!(validate_agent(&reply, &device, "a", true).is_err());
+        reply.value["agent"]["executionDeviceId"] = json!(device.device_id());
+        assert!(validate_agent(&reply, &device, "a", true).is_ok());
+        reply.value["agent"]["generation"] = json!(0);
+        assert!(validate_agent(&reply, &device, "a", true).is_err());
+        reply.value["agent"]["ownerUserId"] = json!("other");
+        assert!(validate_agent(&reply, &device, "a", false).is_err());
+    }
+    #[test]
     fn shared_start_requires_the_workspace_shown_to_the_owner() {
         let missing: StartRuntime = serde_json::from_value(json!({"sharedWorkspace":true})).unwrap();
         assert!(!missing.accepts_shared_workspace("/project"));
@@ -1530,6 +1607,21 @@ mod profile_tests {
         assert_eq!(result["binding"]["threadAutoReply"], true);
         assert!(result["binding"].get("token").is_none());
     }
+    #[test]
+    fn reused_ledger_checks_profile_and_releases_its_slot() {
+        let temp = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();
+        let root = temp.path().join("state");
+        let cache = LedgerCache::default();
+        let owner = "@a:example.org";
+        let open = || cache.open(&root, "https://example.org/", "https://example.org/auth/", "sub", owner);
+        let path = open().unwrap().path.clone();
+        assert!(open().unwrap().ledger.check_scope(owner, &"0".repeat(64)).is_err());
+        std::fs::remove_file(path.with_file_name("profile-identity.json")).unwrap();
+        assert!(open().is_err());
+        assert!(cache.0.lock().unwrap().is_none());
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn profile_marker_accepts_long_identity_and_rejects_oversized_metadata() {
         let temp = hagency_platform::legacy_writer::test_support::initialized_tempdir().unwrap();

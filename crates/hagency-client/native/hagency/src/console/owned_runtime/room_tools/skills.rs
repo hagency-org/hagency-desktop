@@ -28,7 +28,7 @@ impl SkillIo for Source {
 }
 
 /// Current skills. State is never consulted in an encrypted room.
-fn current(room: &MemoryRoom) -> Vec<Skill> {
+pub(in crate::console) fn current(room: &MemoryRoom) -> Vec<Skill> {
     match storage_for(room.encrypted) {
         Storage::State => skills::reduce_state(&room.events),
         Storage::Timeline => skills::reduce_timeline(&room.scan.events, &room.levels).0,
@@ -48,19 +48,33 @@ pub(super) async fn handle<I: SkillIo>(io: &I, operation: &SkillOperation) -> St
         Err(code) => return json!({"error": code}).to_string(),
     };
     match operation {
+        SkillOperation::Directory {offset} => skills::directory(&current(&room), *offset),
         SkillOperation::Read { name, offset } => skills::render_read(&current(&room), name, *offset),
-        SkillOperation::Propose { skill, reason } => {
-            let edit = current(&room).iter().any(|s| s.name == skill.name);
-            propose(io, skill, reason, edit).await
+        SkillOperation::Propose { skill, reason,archive } => {
+            let existing = current(&room).into_iter().find(|s| s.name == skill.name);
+            let base = existing.as_ref().map(|s| s.rev);
+            if *archive && base.is_none(){return json!({"error":"invalid_arguments","tool":"skill_propose","reason":"Choose an existing skill name from skill_read"}).to_string()}
+            let mut proposed = skill.clone();
+            if *archive && let Some(prev) = &existing {
+                proposed.description = prev.description.clone();
+            }
+            propose(io, &proposed, reason, base, *archive).await
         }
     }
 }
 
-async fn propose<I: SkillIo>(io: &I, skill: &Skill, reason: &str, edit: bool) -> String {
+async fn propose<I: SkillIo>(io: &I, skill: &Skill, reason: &str, base: Option<u64>,archive:bool) -> String {
+    let edit=base.is_some();
     let (dispatch, event, agent) = io.identity();
     let digest = format!("{:x}", Sha256::digest(format!("{dispatch}\0{}\0{}", skill.name, skill.body)));
+    let digest=if archive{format!("{:x}",Sha256::digest(format!("archive:{base:?}:{digest}")))}else{digest};
     let id = format!("sk_{}", &digest[..16]);
-    let content = skills::proposal::proposal_content(&id, skill, reason, event, agent, edit);
+    let mut content = skills::proposal::proposal_content(&id, skill, reason, event, agent, edit);
+    if archive{
+        content[skills::SKILL_PROPOSAL_KEY]["action"]=json!("archive");
+        content[skills::SKILL_PROPOSAL_KEY]["base_rev"]=json!(base);
+        content["body"]=json!(format!("Archive team skill {}: {reason}",skill.name));
+    }
     match io.post(&format!("hagency_skill_{}", &digest[..24]), content).await {
         Ok(event_id) => json!({"status":"proposed","proposal_id":id,"event_id":event_id,"edit":edit,
             "note":"Not saved yet: a person with enough power level must accept the card."})

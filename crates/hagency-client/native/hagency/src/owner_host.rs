@@ -7,6 +7,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+pub(crate) const REVOCATION_HISTORY: &str = "server-login-revocation-history.json";
 const MARKER: &str = "hagency-client-owned-v1.json";
 const MARKER_BYTES: &[u8] = b"{\"format\":\"hagency-owned-agent-client\",\"version\":1}\n";
 const LOCK: &str = ".owner-client.lock";
@@ -16,6 +17,8 @@ pub enum Error {
     State,
     #[error("another owner-client process is using this state directory")]
     AlreadyRunning,
+    #[error("process or system open file descriptor limit exhausted")]
+    TooManyOpenFiles,
     #[error("use a nonzero loopback listen address")]
     Address,
     #[error("native owner management is unavailable")]
@@ -23,19 +26,131 @@ pub enum Error {
     #[error("owner-client HTTP listener failed")]
     Server,
 }
+
+#[cfg(unix)]
+const TARGET_OPEN_FILES: u64 = 65_536;
+#[cfg(unix)]
+const FALLBACK_OPEN_FILES: u64 = 10_240;
+
+/// Raise `RLIMIT_NOFILE` soft limit to `min(rlim_max, 65536)`, falling back to
+/// `min(rlim_max, 10240)` on platforms such as macOS where `OPEN_MAX` caps
+/// `setrlimit(RLIMIT_NOFILE)`.
+#[cfg(unix)]
+fn raise_open_file_limit() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let limit = getrlimit(Resource::Nofile);
+    let current = limit.current.unwrap_or(u64::MAX);
+    for desired in [TARGET_OPEN_FILES, FALLBACK_OPEN_FILES] {
+        let wanted = limit.maximum.map_or(desired, |max| max.min(desired));
+        if current >= wanted {
+            return;
+        }
+        let raised = Rlimit {
+            current: Some(wanted),
+            maximum: limit.maximum,
+        };
+        if setrlimit(Resource::Nofile, raised).is_ok() {
+            tracing::info!(soft = wanted, "OwnerHost raised open file limit");
+            return;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn ensure_open_file_limit() {
+    static RAISED: std::sync::Once = std::sync::Once::new();
+    RAISED.call_once(raise_open_file_limit);
+}
+
+fn is_fd_exhausted(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        matches!(
+            rustix::io::Errno::from_io_error(error),
+            Some(rustix::io::Errno::MFILE | rustix::io::Errno::NFILE)
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+fn map_io_lock_error(error: std::io::Error) -> Error {
+    if is_fd_exhausted(&error) {
+        tracing::error!(
+            error = %error,
+            "state lock verification failed due to open file limit exhaustion (EMFILE/ENFILE)"
+        );
+        Error::TooManyOpenFiles
+    } else {
+        Error::State
+    }
+}
+
+fn map_store_lock_error(error: hagency_store::Error) -> Error {
+    match error {
+        hagency_store::Error::Io(io_error) if is_fd_exhausted(&io_error) => {
+            tracing::error!(
+                error = %io_error,
+                "state lock verification failed due to open file limit exhaustion (EMFILE/ENFILE)"
+            );
+            Error::TooManyOpenFiles
+        }
+        _ => Error::State,
+    }
+}
+// Count by canonical path: a new open can win the kernel lock between
+// closing the file and dropping the previous registration.
+static HELD_ROOTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>> =
+    std::sync::LazyLock::new(Default::default);
+struct HeldRoot(PathBuf);
+impl HeldRoot {
+    fn new(path: &Path) -> Self {
+        *HELD_ROOTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(path.to_owned())
+            .or_default() += 1;
+        Self(path.to_owned())
+    }
+}
+impl Drop for HeldRoot {
+    fn drop(&mut self) {
+        let mut roots = HELD_ROOTS.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(count) = roots.get_mut(&self.0) {
+            *count -= 1;
+            if *count == 0 {
+                roots.remove(&self.0);
+            }
+        }
+    }
+}
+pub fn held_in_this_process(root: &Path) -> bool {
+    let path = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+    HELD_ROOTS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains_key(&path)
+}
 struct State {
     path: PathBuf,
     _lock: std::fs::File,
+    // Field order matters: close the file before reporting release.
+    _held: HeldRoot,
     directory: std::fs::File,
 }
 fn allowed_entry(name: &str) -> bool {
     // Accept a retired browser socket left in an existing root; never open or recreate it.
-    matches!(name,MARKER|LOCK|"server-login.json"|"server-login-sdk-resume.json"|"server-login-revocations.json"|"server-login-profiles.json"|"owned-agent-owners"|"shared-matrix-devices"|"owner-console.sock")
+    matches!(name,MARKER|LOCK|REVOCATION_HISTORY|"server-login.json"|"server-login-sdk-resume.json"|"server-login-revocations.json"|"server-login-profiles.json"|"owned-agent-owners"|"shared-matrix-devices"|"owner-console.sock")
         || (cfg!(feature = "resource-adoption") && name == "adopted-management-initializer-v1.json")
         // Interrupted private JSON replacement files are never opened/imported.
         || (name.len()==21 && name.starts_with('.') && name.ends_with(".tmp") && name.as_bytes()[1..17].iter().all(|b|b.is_ascii_hexdigit()))
 }
 fn prepare(path: &Path) -> Result<State, Error> {
+    #[cfg(unix)]
+    ensure_open_file_limit();
     if !path.is_absolute() {
         return Err(Error::State);
     }
@@ -79,6 +194,7 @@ fn prepare(path: &Path) -> Result<State, Error> {
         .map_err(|_| Error::State)?
         .into_std_file();
     Ok(State {
+        _held: HeldRoot::new(&path),
         path,
         _lock: lock,
         directory,
@@ -179,21 +295,22 @@ impl OwnerHost {
             self.state.path.parent().ok_or(Error::State)?,
             cap_std::ambient_authority(),
         )
-        .map_err(|_| Error::State)?;
+        .map_err(map_io_lock_error)?;
         let current = parent
             .open_dir_nofollow(self.state.path.file_name().ok_or(Error::State)?)
-            .map_err(|_| Error::State)?
+            .map_err(map_io_lock_error)?
             .into_std_file();
         let lock = hagency_store::private::open(&self.state.path.join(LOCK), false)
-            .map_err(|_| Error::State)?;
+            .map_err(map_store_lock_error)?;
         if !hagency_platform::same_directory(&self.state.directory, &current)
-            .map_err(|_| Error::State)?
-            || !hagency_platform::same_file(&self.state._lock, &lock).map_err(|_| Error::State)?
+            .map_err(map_io_lock_error)?
+            || !hagency_platform::same_file(&self.state._lock, &lock)
+                .map_err(map_io_lock_error)?
         {
             return Err(Error::State);
         }
-        hagency_store::private::check_handle(&current).map_err(|_| Error::State)?;
-        hagency_store::private::check_handle(&lock).map_err(|_| Error::State)
+        hagency_store::private::check_handle(&current).map_err(map_store_lock_error)?;
+        hagency_store::private::check_handle(&lock).map_err(map_store_lock_error)
     }
     pub fn router(self) -> Router {
         Router::new()
@@ -219,8 +336,8 @@ impl OwnerHost {
         let mut serving = Box::pin(server.try_serve(self.clone().router()));
         let result = tokio::select! { result=&mut serving=>result.map_err(|_|Error::Server),_=shutdown.cancelled()=>Ok(())};
         self.console.retire();
-        self.console.stop_owned_runtimes().await;
-        self.console.stop_owner_provider().await;
+        Box::pin(self.console.stop_owned_runtimes()).await;
+        Box::pin(self.console.stop_owner_provider()).await;
         handle.stop_graceful(Some(Duration::from_secs(5)));
         if result.is_ok() {
             serving.await.map_err(|_| Error::Server)?;
@@ -289,6 +406,22 @@ mod tests {
         assert!(!temp.path().join("operator.token").exists());
     }
     #[test]
+    fn revocation_history_preserves_exclusive_access_and_reopen() {
+        let temp = temporary();
+        let state = prepare(temp.path()).unwrap();
+        let path = state.path.join(REVOCATION_HISTORY);
+        hagency_store::private::replace(&path, b"[]").unwrap();
+        assert!(matches!(prepare(temp.path()), Err(Error::AlreadyRunning)));
+        drop(state);
+        #[cfg(unix)]
+        assert!(is_owner_root_format(temp.path()));
+        drop(prepare(temp.path()).unwrap());
+        assert_eq!(std::fs::read(path).unwrap(), b"[]");
+        std::fs::write(temp.path().join("server-login-foreign.json"), b"[]").unwrap();
+        assert!(matches!(prepare(temp.path()), Err(Error::State)));
+    }
+
+    #[test]
     fn shared_matrix_device_storage_survives_owner_restart() {
         let temp = temporary();
         let state = prepare(temp.path()).unwrap();
@@ -347,6 +480,53 @@ mod tests {
         host.console.retire();
         host.console.stop_owned_runtimes().await;
         host.console.stop_owner_provider().await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fd_exhaustion_is_distinguished_from_state_root_change_and_nofile_is_raised() {
+        raise_open_file_limit();
+        let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+        let expected_min = limit
+            .maximum
+            .map_or(FALLBACK_OPEN_FILES, |max| max.min(FALLBACK_OPEN_FILES));
+        assert!(
+            limit.current.unwrap_or(u64::MAX) >= expected_min,
+            "expected RLIMIT_NOFILE soft limit >= {expected_min}, got {:?}",
+            limit.current
+        );
+
+        let emfile = std::io::Error::from_raw_os_error(rustix::io::Errno::MFILE.raw_os_error());
+        let enfile = std::io::Error::from_raw_os_error(rustix::io::Errno::NFILE.raw_os_error());
+        let enoent = std::io::Error::from_raw_os_error(rustix::io::Errno::NOENT.raw_os_error());
+        assert!(matches!(map_io_lock_error(emfile), Error::TooManyOpenFiles));
+        assert!(matches!(map_io_lock_error(enfile), Error::TooManyOpenFiles));
+        assert!(matches!(map_io_lock_error(enoent), Error::State));
+        assert!(matches!(
+            map_store_lock_error(hagency_store::Error::Io(std::io::Error::from_raw_os_error(
+                rustix::io::Errno::MFILE.raw_os_error(),
+            ))),
+            Error::TooManyOpenFiles
+        ));
+        assert!(matches!(
+            map_store_lock_error(hagency_store::Error::Private),
+            Error::State
+        ));
+    }
+
+    #[test]
+    fn owner_host_serve_future_stays_compact_on_stack() {
+        fn assert_compact<'a, F: std::future::Future + 'a>(
+            _: fn(OwnerHost, SocketAddr, &'a tokio_util::sync::CancellationToken) -> F,
+        ) {
+            let size = std::mem::size_of::<F>();
+            eprintln!("[future-sizes] OwnerHost::serve={size}B");
+            assert!(
+                size < 2048,
+                "OwnerHost::serve Future size {size}B exceeds 2048B budget"
+            );
+        }
+        assert_compact(OwnerHost::serve);
     }
 
     #[tokio::test]

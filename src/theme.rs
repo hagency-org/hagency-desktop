@@ -60,6 +60,13 @@ pub struct Snapshot {
 #[derive(Default)]
 struct Runtime {
     heaps: HashMap<usize, State>,
+    snapshots: HashMap<usize, CachedSnapshot>,
+}
+struct CachedSnapshot {
+    sheet: Option<StyleSheet>,
+    resolved_key: [u64; 14],
+    font_family: String,
+    snapshot: Snapshot,
 }
 #[derive(Default)]
 struct State {
@@ -139,8 +146,15 @@ impl Selection {
 }
 
 fn platform_family(vm: &mut ScriptVm) -> DesktopStyle {
+    #[cfg(target_env = "ohos")]
+    {
+        let _ = vm;
+        return DesktopStyle::Android;
+    }
+    #[cfg(not(target_env = "ohos"))]
     match vm.cx().os_type() {
-        // JIT PORT: upstream makepad dropped OpenHarmony.
+        // OpenHarmony is matched by `#[cfg(target_env = "ohos")]` above so both
+        // host and ohos targets compile against the pinned makepad checkout.
         OsType::Android(_) => DesktopStyle::Android,
         OsType::Ios(_) => DesktopStyle::Ios,
         OsType::Windows => DesktopStyle::Windows,
@@ -214,6 +228,11 @@ pub fn snapshot(cx: &mut Cx) -> Snapshot {
     cx.with_vm(snapshot_for_vm)
 }
 
+/// Cheaply returns the current theme snapshot revision without cloning the token map.
+pub fn revision(cx: &mut Cx) -> u64 {
+    cx.with_vm(|vm| snapshot_for_vm(vm).revision)
+}
+
 pub fn snapshot_for_vm(vm: &mut ScriptVm) -> Snapshot {
     let theme = vm.module(id!(theme));
     let color = |vm: &mut ScriptVm, name: &str, fallback| {
@@ -246,11 +265,56 @@ pub fn snapshot_for_vm(vm: &mut ScriptVm) -> Snapshot {
         .value(theme, id!(corner_radius).into(), NoTrap)
         .as_number()
         .unwrap_or(6.);
+    let number = |vm: &mut ScriptVm, name: &str, fallback: f64| {
+        vm.bx
+            .heap
+            .value(theme, LiveId::from_str(name).into(), NoTrap)
+            .as_number()
+            .unwrap_or(fallback)
+    };
+    let text_scale = number(vm, "octo_typography_scale", 1.);
+    let spacing_scale = number(vm, "octo_metrics_spacing", 1.);
+    let control_height = number(vm, "octo_control_height", 44.);
+    let reading_width = number(vm, "octo_reading_width", 760.);
+    let page_gutter = number(vm, "octo_page_gutter", 16.);
+    let motion_ms = number(vm, "octo_motion_ms", 150.);
+    let font_value = vm
+        .bx
+        .heap
+        .value(theme, id!(octo_typography_family).into(), NoTrap);
+    let mut font_family = String::new();
+    vm.bx.heap.cast_to_string(font_value, &mut font_family);
+    let resolved_key = [
+        argb(page) as u64,
+        argb(surface) as u64,
+        argb(field) as u64,
+        argb(ink) as u64,
+        argb(accent) as u64,
+        argb(on_accent) as u64,
+        argb(border) as u64,
+        radius.to_bits(),
+        text_scale.to_bits(),
+        spacing_scale.to_bits(),
+        control_height.to_bits(),
+        reading_width.to_bits(),
+        page_gutter.to_bits(),
+        motion_ms.to_bits(),
+    ];
+    let current_sheet = desktop_style::current(vm);
+    let heap_key = vm.bx.heap.heap_key();
+    if let Some(cached) = vm.cx_mut().global::<Runtime>().snapshots.get(&heap_key)
+        && cached.resolved_key == resolved_key
+        && cached.font_family == font_family
+        && cached.sheet == current_sheet
+    {
+        return cached.snapshot.clone();
+    }
     // Installation precedes widget reapply. Include resolved values so a read
     // between those steps cannot make consumers cache the old palette as new.
     let material = format!(
         "{}{page:?}{surface:?}{field:?}{ink:?}{accent:?}{on_accent:?}{border:?}{radius}",
-        desktop_style::current(vm)
+        current_sheet
+            .as_ref()
             .map(|s| s.to_json())
             .unwrap_or_default()
     );
@@ -288,19 +352,12 @@ pub fn snapshot_for_vm(vm: &mut ScriptVm) -> Snapshot {
             octosense_theme_contract::color(&format!("{:06x}", argb(value) & 0xffffff)).unwrap(),
         );
     }
-    let number = |vm: &mut ScriptVm, name: &str, fallback: f64| {
-        vm.bx
-            .heap
-            .value(theme, LiveId::from_str(name).into(), NoTrap)
-            .as_number()
-            .unwrap_or(fallback)
-    };
-    result.text_scale = number(vm, "octo_typography_scale", 1.);
-    result.spacing_scale = number(vm, "octo_metrics_spacing", 1.);
-    result.control_height = number(vm, "octo_control_height", 44.);
-    result.reading_width = number(vm, "octo_reading_width", 760.);
-    result.page_gutter = number(vm, "octo_page_gutter", 16.);
-    result.motion_ms = number(vm, "octo_motion_ms", 150.);
+    result.text_scale = text_scale;
+    result.spacing_scale = spacing_scale;
+    result.control_height = control_height;
+    result.reading_width = reading_width;
+    result.page_gutter = page_gutter;
+    result.motion_ms = motion_ms;
     for (key, n) in [
         ("shape.surface.radius", result.radius),
         ("metrics.control.height", result.control_height),
@@ -318,12 +375,6 @@ pub fn snapshot_for_vm(vm: &mut ScriptVm) -> Snapshot {
         octosense_theme_contract::number(result.spacing_scale),
     );
     tokens.get_mut("motion.duration").unwrap().value["value"] = serde_json::json!(result.motion_ms);
-    let font_value = vm
-        .bx
-        .heap
-        .value(theme, id!(octo_typography_family).into(), NoTrap);
-    let mut font_family = String::new();
-    vm.bx.heap.cast_to_string(font_value, &mut font_family);
     if matches!(font_family.as_str(), "system" | "mono") {
         tokens.get_mut("typography.family").unwrap().value = serde_json::json!(font_family);
     }
@@ -332,6 +383,15 @@ pub fn snapshot_for_vm(vm: &mut ScriptVm) -> Snapshot {
     result.hover = result.role("color.state.hover");
     result.pressed = result.role("color.state.pressed");
     result.selected = result.role("color.state.selected");
+    vm.cx_mut().global::<Runtime>().snapshots.insert(
+        heap_key,
+        CachedSnapshot {
+            sheet: current_sheet,
+            resolved_key,
+            font_family,
+            snapshot: result.clone(),
+        },
+    );
     result
 }
 
@@ -397,6 +457,8 @@ pub fn script_mod(vm: &mut ScriptVm) {
     let accent_hover = mix(s.accent, away, 0.08);
     let accent_down = mix(s.accent, away, 0.16);
     let dark = luminance(s.page) < 0.5;
+    #[cfg(target_os = "ios")]
+    crate::ios_scene::sync_user_interface_style(dark);
     // An anchoring navigation surface derived from the active theme, so
     // custom palettes and host-owned themes retain authority over its colors.
     let nav_bg = if dark { s.page } else { mix(s.ink, s.accent, 0.12) };
@@ -406,6 +468,53 @@ pub fn script_mod(vm: &mut ScriptVm) {
     let nav_selected = mix(nav_bg, s.accent, 0.28);
     let nav_border = mix(nav_bg, nav_ink, 0.20);
     let row = s.row_selected();
+    // Elevated surface: one step lighter than cards in dark mode so floating
+    // menus, popovers and modals separate cleanly without heavy borders.
+    let elevated = if dark { mix(s.surface, s.ink, 0.05) } else { s.surface };
+    // Four-step foreground ink hierarchy: primary -> secondary (RINX_MUTED) ->
+    // tertiary (timestamps, placeholders, still >= 4.5:1 AA) -> disabled.
+    let ink_tertiary = ensure_contrast(
+        mix(s.muted, s.page, 0.35),
+        &[s.page, s.surface, elevated, s.field],
+        s.ink,
+        4.6,
+    );
+    // Four-step stroke hierarchy: subtle hairline -> default card border ->
+    // overlay edge -> strong input/control stroke (>= 3.0:1 non-text AA).
+    let border_subtle = mix(s.border, s.surface, 0.40);
+    let border_overlay = mix(s.border, s.ink, 0.16);
+    let border_strong = ensure_contrast(
+        mix(s.border, s.ink, 0.32),
+        &[s.page, s.surface],
+        s.ink,
+        3.05,
+    );
+    // Translucent interaction washes for Overlay hit-covers drawn over text.
+    let wash_hover = vec4(s.ink.x, s.ink.y, s.ink.z, if dark { 0.08 } else { 0.06 });
+    let wash_pressed = vec4(s.ink.x, s.ink.y, s.ink.z, if dark { 0.14 } else { 0.12 });
+    // Six-hue semantic syntax palette, clamped >= 4.65:1 against both the code
+    // block fill and card surface so custom .octotheme backgrounds stay legible.
+    let code_bg = s.role("color.code.background");
+    let code_fg = s.role("color.code.foreground");
+    let syntax = |light_hex: u32, dark_hex: u32| {
+        ensure_contrast(
+            rgb(if dark { dark_hex } else { light_hex }),
+            &[code_bg, s.surface],
+            code_fg,
+            4.65,
+        )
+    };
+    let syn_keyword = syntax(0x6d28d9, 0xc4b5fd);
+    let syn_string = syntax(0x0f653e, 0x6ee7b7);
+    let syn_function = syntax(0x1d4ed8, 0x93c5fd);
+    let syn_number = syntax(0x9a3412, 0xfdba74);
+    let syn_type = syntax(0x095e6c, 0x67e8f9);
+    let syn_comment = ensure_contrast(
+        mix(code_fg, code_bg, 0.36),
+        &[code_bg, s.surface],
+        code_fg,
+        4.65,
+    );
     // TextFlow paints its selection rectangles over glyphs. Keep the highlight
     // translucent so selected text remains legible on both light and dark UI.
     let text_selection_bg = vec4(
@@ -417,8 +526,11 @@ pub fn script_mod(vm: &mut ScriptVm) {
     script_eval!(vm, {
         mod.widgets.RINX_PAGE = #(s.page)
         mod.widgets.RINX_SURFACE = #(s.surface)
+        mod.widgets.RINX_ELEVATED = #(elevated)
         mod.widgets.RINX_FIELD = #(s.field)
         mod.widgets.RINX_INK = #(s.ink)
+        mod.widgets.RINX_INK_SECONDARY = #(s.muted)
+        mod.widgets.RINX_INK_TERTIARY = #(ink_tertiary)
         mod.widgets.RINX_NAV_BG = #(nav_bg)
         mod.widgets.RINX_NAV_INK = #(nav_ink)
         mod.widgets.RINX_NAV_MUTED = #(nav_muted)
@@ -428,9 +540,14 @@ pub fn script_mod(vm: &mut ScriptVm) {
         mod.widgets.RINX_MUTED = #(s.muted)
         mod.widgets.RINX_ACCENT = #(s.accent)
         mod.widgets.RINX_ON_ACCENT = #(s.on_accent)
+        mod.widgets.RINX_BORDER_SUBTLE = #(border_subtle)
         mod.widgets.RINX_BORDER = #(s.border)
+        mod.widgets.RINX_BORDER_OVERLAY = #(border_overlay)
+        mod.widgets.RINX_BORDER_STRONG = #(border_strong)
         mod.widgets.RINX_HOVER = #(s.hover)
         mod.widgets.RINX_PRESSED = #(s.pressed)
+        mod.widgets.RINX_WASH_HOVER = #(wash_hover)
+        mod.widgets.RINX_WASH_PRESSED = #(wash_pressed)
         mod.widgets.RINX_SELECTED = #(s.selected)
         mod.widgets.RINX_ROW_SELECTED = #(row.bg)
         mod.widgets.RINX_ROW_SELECTED_HOVER = #(row.hover)
@@ -439,6 +556,12 @@ pub fn script_mod(vm: &mut ScriptVm) {
         mod.widgets.RINX_TEXT_SELECTION_BG = #(text_selection_bg)
         mod.widgets.RINX_ACCENT_HOVER = #(accent_hover)
         mod.widgets.RINX_ACCENT_DOWN = #(accent_down)
+        mod.widgets.RINX_SYNTAX_KEYWORD = #(syn_keyword)
+        mod.widgets.RINX_SYNTAX_STRING = #(syn_string)
+        mod.widgets.RINX_SYNTAX_FUNCTION = #(syn_function)
+        mod.widgets.RINX_SYNTAX_NUMBER = #(syn_number)
+        mod.widgets.RINX_SYNTAX_TYPE = #(syn_type)
+        mod.widgets.RINX_SYNTAX_COMMENT = #(syn_comment)
         mod.widgets.RINX_DARK = #(dark)
     });
     for (name, role) in [
@@ -463,18 +586,89 @@ pub fn script_mod(vm: &mut ScriptVm) {
             .heap
             .set_value(widgets, LiveId::from_str(name).into(), value, NoTrap);
     }
+    let ctrl_lg = s.control_height.max(24. * s.text_scale + 20.);
+    let ctrl_md = (36. * s.text_scale).max(36.).min(ctrl_lg);
+    let ctrl_sm = (28. * s.text_scale).max(28.).min(ctrl_md);
+    let row_h = (40. * s.text_scale).max(40.);
+    // Makepad's `Sdf2d.box` renders twice the supplied `border_radius` in
+    // visual logical pixels. Scale the CSS/design radius into a balanced
+    // modern desktop SDF ladder — structured and slightly crisp without
+    // feeling sharp (default 6pt -> ~2.0 / 2.7 / 3.4 / 4.05 SDF, i.e.
+    // ~4px / 5.4px / 6.8px / 8px visual corner radii).
+    let r_sdf = (s.radius * 0.45).clamp(0., 5.2);
     script_eval!(vm, {
         mod.widgets.RINX_TEXT_SCALE = #(s.text_scale)
+        mod.widgets.RINX_FONT_2XS = #(8.5 * s.text_scale)
+        mod.widgets.RINX_FONT_XS = #(9.5 * s.text_scale)
+        mod.widgets.RINX_FONT_SM = #(10.5 * s.text_scale)
+        mod.widgets.RINX_FONT_MD = #(11. * s.text_scale)
+        mod.widgets.RINX_FONT_LG = #(13.5 * s.text_scale)
+        mod.widgets.RINX_FONT_XL = #(17. * s.text_scale)
+        mod.widgets.RINX_FONT_2XL = #(22. * s.text_scale)
+        mod.widgets.RINX_FONT_MONO = #(10.5 * s.text_scale)
         mod.widgets.RINX_BODY_SIZE = #(11. * s.text_scale)
         mod.widgets.RINX_META_SIZE = #(9.5 * s.text_scale)
         mod.widgets.RINX_TITLE_SIZE = #(17. * s.text_scale)
+        mod.widgets.RINX_RADIUS_NONE = 0.0
+        mod.widgets.RINX_RADIUS_XS = #(r_sdf * 0.75)
+        mod.widgets.RINX_RADIUS_SM = #(r_sdf)
+        mod.widgets.RINX_RADIUS_MD = #(r_sdf * 1.25)
+        mod.widgets.RINX_RADIUS_LG = #(r_sdf * 1.5)
+        mod.widgets.RINX_RADIUS_PILL = 999.0
         mod.widgets.RINX_SPACING = #(s.spacing_scale)
-        mod.widgets.RINX_CONTROL_HEIGHT = #(s.control_height.max(24. * s.text_scale + 20.))
+        mod.widgets.RINX_SPACE_1 = #(4. * s.spacing_scale)
+        mod.widgets.RINX_SPACE_2 = #(8. * s.spacing_scale)
+        mod.widgets.RINX_SPACE_3 = #(12. * s.spacing_scale)
+        mod.widgets.RINX_SPACE_4 = #(16. * s.spacing_scale)
+        mod.widgets.RINX_SPACE_5 = #(20. * s.spacing_scale)
+        mod.widgets.RINX_SPACE_6 = #(24. * s.spacing_scale)
+        mod.widgets.RINX_SPACE_8 = #(32. * s.spacing_scale)
+        mod.widgets.RINX_CTRL_SM = #(ctrl_sm)
+        mod.widgets.RINX_CTRL_MD = #(ctrl_md)
+        mod.widgets.RINX_CTRL_LG = #(ctrl_lg)
+        mod.widgets.RINX_CONTROL_HEIGHT = #(ctrl_lg)
+        mod.widgets.RINX_ROW_H = #(row_h)
+        mod.widgets.RINX_ICON_XS = 12.0
+        mod.widgets.RINX_ICON_SM = 16.0
+        mod.widgets.RINX_ICON_MD = 20.0
+        mod.widgets.RINX_ICON_LG = 24.0
+        mod.widgets.RINX_AVATAR_SM = 28.0
+        mod.widgets.RINX_AVATAR_MD = 38.0
+        mod.widgets.RINX_AVATAR_LG = 48.0
+        mod.widgets.RINX_AVATAR_XL = 72.0
         mod.widgets.RINX_READING_WIDTH = #(s.reading_width)
         mod.widgets.RINX_GUTTER = #(s.page_gutter)
         mod.widgets.RINX_MOTION = #(s.motion_ms / 1000.)
     });
     controls::script_mod(vm);
+}
+
+#[cfg(test)]
+pub(crate) fn reapply_controls(vm: &mut ScriptVm) {
+    controls::script_mod(vm);
+}
+
+// The pinned Android HAL only forwards APP_BACKGROUND, not STATUS_BAR_DARK_ICONS.
+// Use the Activity's UI-thread setter on standalone startup and theme reapply.
+// Embedded widgets and mini app VMs must not change the host window's bars.
+#[cfg(target_os = "android")]
+pub(crate) fn sync_android_system_bars(vm: &mut ScriptVm) {
+    let dark_icons = luminance(snapshot_for_vm(vm).page) >= 0.5;
+    let result = robius_android_env::with_activity(|env, activity| {
+        let call = env.call_method(
+            activity,
+            "setSystemBarAppearance",
+            "(Z)V",
+            &[jni::objects::JValue::Bool(dark_icons.into())],
+        );
+        if call.is_err() && env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        call.map(|_| ())
+    });
+    if !matches!(result, Ok(Ok(()))) {
+        makepad_widgets::warning!("Could not set Android system bar appearance: {result:?}");
+    }
 }
 
 fn luminance(c: Vec4f) -> f32 {
@@ -488,6 +682,22 @@ fn luminance(c: Vec4f) -> f32 {
     0.2126 * linear(c.x) + 0.7152 * linear(c.y) + 0.0722 * linear(c.z)
 }
 
+fn contrast_ratio(a: Vec4f, b: Vec4f) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+fn ensure_contrast(fg: Vec4f, bgs: &[Vec4f], toward: Vec4f, min_ratio: f32) -> Vec4f {
+    let mut out = fg;
+    for step in 0..=40 {
+        out = mix(fg, toward, step as f32 / 40.);
+        if bgs.iter().all(|bg| contrast_ratio(out, *bg) >= min_ratio) {
+            break;
+        }
+    }
+    out
+}
+
 mod controls {
     use makepad_widgets::*;
     script_mod! {
@@ -497,7 +707,20 @@ mod controls {
         mod.widgets.RinxPageTitle = mod.widgets.RinxLabel {draw_text.text_style: theme.font_bold{font_size: RINX_TITLE_SIZE}}
         mod.widgets.RinxHint = mod.widgets.RinxLabel {draw_text +: {color: RINX_MUTED text_style.font_size: RINX_META_SIZE}}
         let button_pixel = Button.draw_bg.pixel
+        // Unified shared button layout:
+        // - Use non-wrapping Flow.Right with RowAlign.Top so turtle align.y=0.5
+        //   centers every icon and text walk once without double-shifting shorter items.
+        // - Disable cap-height-only ink_centered shifting, which uses the primary
+        //   font's cap-height band (860/1000 in PingFang SC) and pushes lowercase
+        //   English and CJK fallback glyphs downward below center.
+        // - Keep zero vertical padding on fixed-height buttons so scaled labels
+        //   never overflow inner height and sink.
+        // Keep these on the canonical prototypes here rather than re-wrapping in
+        // another module so spreads like `RinxKeyButton` still copy `draw_bg`.
         mod.widgets.RinxFocusButton = Button {
+            min_height: 0
+            flow: Flow.Right{wrap: false, row_align: RowAlign.Top}
+            align: Align{x: 0.5, y: 0.5}
             draw_bg +: {
                 button_pixel: button_pixel
                 focus_ring: instance(0.0)
@@ -533,6 +756,7 @@ mod controls {
                     return sdf.result + face * (1.0 - sdf.result.a)
                 }
             }
+            draw_text +: {ink_centered: false}
             animator +: {focus: {
                 default: @off
                 off: AnimatorState {from: {all: Snap} apply: {draw_bg: {focus_ring: 0.0}}}
@@ -540,7 +764,9 @@ mod controls {
             }}
         }
         mod.widgets.RinxButton = mod.widgets.RinxFocusButton {
-            height: RINX_CONTROL_HEIGHT padding: Inset{left: 14 * RINX_SPACING right: 14 * RINX_SPACING top: 8 bottom: 8}
+            flow: Flow.Right{wrap: false, row_align: RowAlign.Top}
+            align: Align{x: 0.5, y: 0.5}
+            height: RINX_CONTROL_HEIGHT padding: Inset{left: 14 * RINX_SPACING right: 14 * RINX_SPACING top: 0 bottom: 0}
             grab_key_focus: false
             animator.hover.off.from.all.duration: RINX_MOTION
             animator.hover.on.from.all.duration: RINX_MOTION
@@ -548,9 +774,9 @@ mod controls {
                 color: RINX_SURFACE color_focus: RINX_SURFACE color_hover: RINX_HOVER color_down: RINX_PRESSED
                 color_2: vec4(-1., -1., -1., -1.)
                 border_color: RINX_BORDER border_color_hover: RINX_BORDER border_color_down: RINX_BORDER
-                border_color_focus: RINX_BORDER border_size: 1 border_radius: theme.corner_radius
+                border_color_focus: RINX_BORDER border_size: 1 border_radius: RINX_RADIUS_SM
             }
-            draw_text +: {color: RINX_INK color_hover: RINX_INK color_down: RINX_INK color_focus: RINX_INK text_style: theme.font_regular{font_size: RINX_BODY_SIZE}}
+            draw_text +: {color: RINX_INK color_hover: RINX_INK color_down: RINX_INK color_focus: RINX_INK ink_centered: false text_style: theme.font_regular{font_size: RINX_BODY_SIZE}}
             draw_icon +: {color: RINX_INK}
         }
         mod.widgets.RinxPrimaryButton = mod.widgets.RinxButton {
@@ -563,7 +789,7 @@ mod controls {
         mod.widgets.RinxInput = TextInput {
             height: RINX_CONTROL_HEIGHT padding: Inset{left: 12 * RINX_SPACING right: 12 * RINX_SPACING top: 10 bottom: 10}
             draw_bg +: {color: RINX_FIELD color_hover: RINX_FIELD color_focus: RINX_FIELD color_empty: RINX_FIELD
-                border_color: RINX_BORDER border_color_focus: RINX_ACCENT border_radius: theme.corner_radius}
+                border_color: RINX_BORDER border_color_focus: RINX_ACCENT border_radius: RINX_RADIUS_SM}
             draw_text +: {color: RINX_INK color_hover: RINX_INK color_focus: RINX_INK text_style: theme.font_regular{font_size: RINX_BODY_SIZE}}
             draw_cursor.color: RINX_ACCENT
         }
@@ -610,6 +836,8 @@ pub(crate) mod tests {
                         (s.muted, s.page),
                         (s.muted, s.surface),
                         (s.on_accent, s.accent),
+                        (s.role("color.status.success.foreground"), s.role("color.status.success.background")),
+                        (s.role("color.status.danger.foreground"), s.role("color.status.danger.background")),
                     ] {
                         assert!(
                             contrast(ink, bg) >= 4.5,
@@ -668,5 +896,70 @@ pub(crate) mod tests {
             .unwrap(),
             Selection::default()
         );
+    }
+
+    #[test]
+    fn mobile_android_family_used_on_ohos_resolves_light_and_dark_roles() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        for (index, appearance) in [Appearance::Light, Appearance::Dark].into_iter().enumerate() {
+            cx.with_vm(|vm| {
+                let selection = Selection {
+                    appearance,
+                    accent: Accent::Teal,
+                };
+                let apply_family = |vm: &mut ScriptVm| {
+                    desktop_style::install(vm, selection.stylesheet(DesktopStyle::Android));
+                    vm.bx.captured_errors = Some(Vec::new());
+                    makepad_widgets::script_mod(vm);
+                    script_mod(vm);
+                    let errors = vm.take_errors();
+                    assert!(errors.is_empty(), "Android/OHOS theme registration failed: {errors:?}");
+                };
+                if index == 0 {
+                    apply_family(vm);
+                } else {
+                    vm.with_reload(apply_family);
+                }
+                let s = snapshot_for_vm(vm);
+                assert_ne!(s.page, s.surface);
+                assert_ne!(s.surface, s.field);
+                let is_dark = luminance(s.page) < 0.5;
+                assert_eq!(is_dark, appearance == Appearance::Dark);
+            });
+        }
+    }
+
+    #[test]
+    fn control_height_ladder_preserves_canonical_large_target_and_monotonic_order() {
+        for text_scale in [1.0_f64, 1.35, 1.5, 2.0] {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            cx.with_vm(|vm| {
+                install(vm, Selection::default());
+                let theme = vm.module(id!(theme));
+                vm.bx.heap.set_value(
+                    theme,
+                    LiveId::from_str("octo_typography_scale").into(),
+                    text_scale.into(),
+                    NoTrap,
+                );
+                vm.with_reload(script_mod);
+                let widgets = vm.module(id!(widgets));
+                let read = |name: &str| {
+                    vm.bx
+                        .heap
+                        .value(widgets, LiveId::from_str(name).into(), NoTrap)
+                        .as_number()
+                        .unwrap_or_else(|| panic!("missing numeric token {name}"))
+                };
+                let sm = read("RINX_CTRL_SM");
+                let md = read("RINX_CTRL_MD");
+                let lg = read("RINX_CTRL_LG");
+                let legacy = read("RINX_CONTROL_HEIGHT");
+                let expected_lg = 44.0_f64.max(24.0 * text_scale + 20.0);
+                assert!((lg - expected_lg).abs() < 1e-6, "scale={text_scale}: lg={lg} != {expected_lg}");
+                assert!((legacy - lg).abs() < 1e-6, "scale={text_scale}: legacy={legacy} != lg={lg}");
+                assert!(sm <= md && md <= lg, "scale={text_scale}: expected {sm} <= {md} <= {lg}");
+            });
+        }
     }
 }

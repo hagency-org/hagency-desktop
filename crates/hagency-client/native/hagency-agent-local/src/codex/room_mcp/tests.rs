@@ -93,7 +93,7 @@ async fn a_call_whose_item_id_is_not_its_call_id_reaches_the_host_once() {
     // The same call id is not accepted a second time.
     assert_eq!(call(&bridge.state, bridge.tools, &good).await["isError"], true);
     assert!(receives.try_recv().is_err());
-    assert_eq!(bridge.config["tools"].as_object().unwrap().len(), 8);
+    assert_eq!(bridge.config["tools"].as_object().unwrap().len(), 5 + hagency_runtime::room_tools::ROOM_TIMER_TOOLS.len());
 }
 #[tokio::test]
 async fn native_descendant_and_each_call_are_bound_to_original_observation() {

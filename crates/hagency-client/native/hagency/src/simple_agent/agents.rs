@@ -27,24 +27,17 @@ pub const NAME_TAKEN: &str = "agent_name_taken";
 /// The Agent setup made is assigned to another device of the owner.
 pub const ON_ANOTHER_DEVICE: &str = "agent_on_another_device";
 
-async fn find_record(
-    exec: &dyn CommandExecutor,
+fn find_record(
+    listed: &serde_json::Value,
     wanted: impl Fn(&serde_json::Value) -> bool,
-) -> Result<Option<serde_json::Value>, NativeError> {
-    let listed = step(exec, "agents", Command::Agents).await?;
-    Ok(listed["agents"].as_array().and_then(|agents| agents.iter().find(|a| wanted(a) && is_reusable(a)).cloned()))
-}
-
-async fn find_where(
-    exec: &dyn CommandExecutor,
-    wanted: impl Fn(&serde_json::Value) -> bool,
-) -> Result<Option<(String, String)>, NativeError> {
-    Ok(find_record(exec, wanted).await?.map(|a| (text(&a, "id"), text(&a, "puppetMxid"))))
+) -> Option<serde_json::Value> {
+    listed["agents"].as_array().and_then(|agents| agents.iter().find(|a| wanted(a) && is_reusable(a)).cloned())
 }
 
 /// An existing Agent with this display name, so reruns are idempotent.
 pub async fn find_agent(exec: &dyn CommandExecutor, name: &str) -> Result<Option<(String, String)>, NativeError> {
-    find_where(exec, |a| a["displayName"] == name).await
+    let listed = step(exec, "agents", Command::Agents).await?;
+    Ok(find_record(&listed, |a| a["displayName"] == name).map(|a| (text(&a, "id"), text(&a, "puppetMxid"))))
 }
 
 /// The device an Agent runs on, if any.
@@ -67,8 +60,8 @@ pub(super) fn may_finish_by_name(agent: &serde_json::Value, current_device: Opti
 
 /// The owner's Agent with display name `name` that Create may finish, or
 /// none; an Agent setup must not touch fails with [`NAME_TAKEN`].
-async fn finishable_by_name(exec: &dyn CommandExecutor, name: &str) -> Result<Option<(String, String)>, NativeError> {
-    let Some(agent) = find_record(exec, |a| a["displayName"] == name).await? else { return Ok(None) };
+async fn finishable_by_name(exec: &dyn CommandExecutor, name: &str, listed: &serde_json::Value) -> Result<Option<(String, String)>, NativeError> {
+    let Some(agent) = find_record(listed, |a| a["displayName"] == name) else { return Ok(None) };
     let current = match execution_device(&agent) {
         Some(_) => step(exec, "devices", Command::Devices).await?["currentDeviceId"].as_str().map(str::to_owned),
         None => None,
@@ -84,10 +77,11 @@ pub(super) async fn resolve_agent(
     exec: &dyn CommandExecutor,
     name: &str,
     identity: AgentIdentity<'_>,
+    listed: &serde_json::Value,
 ) -> Result<(String, String, bool), NativeError> {
     let existing = match identity {
-        AgentIdentity::ByName => finishable_by_name(exec, name).await?,
-        AgentIdentity::Known(Some(id)) => find_where(exec, |a| a["id"] == id).await?,
+        AgentIdentity::ByName => finishable_by_name(exec, name, listed).await?,
+        AgentIdentity::Known(Some(id)) => find_record(listed, |a| a["id"] == id).map(|a| (text(&a, "id"), text(&a, "puppetMxid"))),
         AgentIdentity::Known(None) => None,
     };
     match existing {

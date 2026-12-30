@@ -15,7 +15,7 @@ pub enum LibraryAction {
     Article,
     SpacePulse,
 }
-#[derive(Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Tab {
     Recent,
     #[default]
@@ -200,11 +200,11 @@ script_mod! {
                             color: mod.widgets.RINX_SURFACE
                             border_color: mod.widgets.RINX_BORDER
                             border_size: 1
-                            border_radius: theme.corner_radius
+                            border_radius: mod.widgets.RINX_RADIUS_MD
                         }
                         row := NavigationBarButton {
                             width: Fill height: Fit flow: Right spacing: 10 padding: Inset{left: 12 right: 12 top: 12 bottom: 12} align: Align{x: 0.0 y: 0.5}
-                            draw_bg +: {border_radius: theme.corner_radius}
+                            draw_bg +: {border_radius: 2.5}
                             icon_box := View {
                                 width: 40 height: 40 flow: Overlay align: Align{x: 0.5 y: 0.5}
                                 article_icon := Icon {
@@ -287,10 +287,19 @@ pub struct MiniAppLibrary {
     job: u64,
     #[rust]
     icons: HashMap<WidgetUid, String>,
+    #[rust]
+    applied_tab_style: Option<(Tab, u64)>,
+    #[rust]
+    snapshot_rev: u64,
+    #[rust]
+    visible_filter_key: Option<(u64, Tab, String, crate::i18n::Language)>,
+    #[rust]
+    hide_header: bool,
 }
 impl ScriptHook for MiniAppLibrary {
     fn on_after_apply(&mut self, vm: &mut ScriptVm, apply: &Apply, _scope: &mut Scope, _value: ScriptValue) {
         self.theme = crate::theme::snapshot_for_vm(vm);
+        self.applied_tab_style = None;
         if apply.is_script_reapply() {
             let cx = vm.cx_mut();
             let text = translate_catalog_text(&self.status_raw);
@@ -322,6 +331,7 @@ impl MiniAppLibrary {
     fn reset_for_account(&mut self, cx: &mut Cx, owner: Option<String>) {
         self.worker = None;
         self.snapshot = Snapshot::default();
+        self.snapshot_rev = self.snapshot_rev.wrapping_add(1);
         self.selected = None;
         self.query.clear();
         self.icons.clear();
@@ -406,10 +416,14 @@ impl MiniAppLibrary {
         {
             return;
         }
-        let worker = Worker::new(account_library_root(account));
-        let _ = worker.request(0, Command::Record(id.into()));
-        // Dropping `worker` queues CheckIdle after Record, so recent.json is
-        // saved and `.lock` is released once no other panel is open.
+        // Recording a recent app click when the library worker is not open only
+        // needs `recent.json` under the account root — avoid opening and
+        // Sigstore-verifying the entire catalog cache on every click.
+        let root = account_library_root(account);
+        let id = id.to_owned();
+        crate::sliding_sync::backend_runtime().spawn_blocking(move || {
+            let _ = rinx_miniapp_catalog::Client::record_recent_only(root, &id);
+        });
     }
     fn back(&mut self, cx: &mut Cx) {
         if self.selected.take().is_some() {
@@ -492,6 +506,7 @@ impl MiniAppLibrary {
             .unwrap_or_default();
         for reply in replies {
             self.snapshot = reply.snapshot;
+            self.snapshot_rev = self.snapshot_rev.wrapping_add(1);
             if reply.job == self.job || (reply.job == 0 && reply.result.is_err()) {
                 self.busy = false;
             }
@@ -716,6 +731,7 @@ impl Widget for MiniAppLibrary {
     }
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         let details = self.selected.is_some();
+        self.view.view(cx, ids!(header)).set_visible(cx, !self.hide_header);
         self.view
             .view(cx, ids!(collection))
             .set_visible(cx, !details);
@@ -723,18 +739,22 @@ impl Widget for MiniAppLibrary {
         self.view
             .button(cx, ids!(header.developer))
             .set_visible(cx, !details);
-        for (path, tab) in [
-            (ids!(tabs.recent), Tab::Recent),
-            (ids!(tabs.mine), Tab::Mine),
-            (ids!(tabs.browse), Tab::Browse),
-        ] {
-            let mut button = self.view.button(cx, path);
-            let color = if self.tab == tab {
-                self.theme.accent
-            } else {
-                self.theme.muted
-            };
-            script_apply_eval!(cx, button, {draw_text +: {color: #(color)}});
+        let tab_style_key = (self.tab.clone(), self.theme.revision);
+        if self.applied_tab_style.as_ref() != Some(&tab_style_key) {
+            self.applied_tab_style = Some(tab_style_key);
+            for (path, tab) in [
+                (ids!(tabs.recent), Tab::Recent),
+                (ids!(tabs.mine), Tab::Mine),
+                (ids!(tabs.browse), Tab::Browse),
+            ] {
+                let mut button = self.view.button(cx, path);
+                let color = if self.tab == tab {
+                    self.theme.accent
+                } else {
+                    self.theme.muted
+                };
+                script_apply_eval!(cx, button, {draw_text +: {color: #(color)}});
+            }
         }
         let title = self
             .selected
@@ -818,7 +838,11 @@ impl Widget for MiniAppLibrary {
                 .label(cx, ids!(details.remove_note))
                 .set_visible(cx, app.installed);
         }
-        self.visible = self.filtered();
+        let filter_key = (self.snapshot_rev, self.tab.clone(), self.query.clone(), crate::i18n::language());
+        if self.visible_filter_key.as_ref() != Some(&filter_key) {
+            self.visible = self.filtered();
+            self.visible_filter_key = Some(filter_key);
+        }
         let empty = !details && !self.busy && self.visible.is_empty();
         self.view.label(cx, ids!(empty)).set_visible(cx, empty);
         if empty {
@@ -930,6 +954,20 @@ impl MiniAppLibraryRef {
             }
         }
         false
+    }
+    pub fn set_embedded_header(&self, cx: &mut Cx, visible: bool) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.hide_header = !visible;
+            inner.view.view(cx, ids!(header)).set_visible(cx, visible);
+        }
+    }
+    pub fn refresh(&self, cx: &mut Cx) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.refresh(cx);
+        }
+    }
+    pub fn selected_title(&self) -> Option<String> {
+        self.borrow().and_then(|inner| inner.selected.as_ref().map(|a| a.name.clone()))
     }
 }
 

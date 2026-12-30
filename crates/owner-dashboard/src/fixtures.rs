@@ -26,7 +26,7 @@ pub fn clock() -> Clock {
 pub const OWNER: &str = "@owner:example.test";
 
 pub const SCENARIOS: &[&str] = &[
-    "connecting", "daemon-absent", "incompatible", "auth-expired", "failed", "unconfigured", "starting",
+    "connecting", "daemon-absent", "unsupported-platform", "incompatible", "auth-expired", "failed", "unconfigured", "starting",
     "running", "paused", "draining", "stopped", "offline", "hosting-failed", "empty", "large", "long-names",
     "shared-account", "unknown", "stale", "rejected", "uncertain", "awaiting", "stop-confirm", "disconnected",
     "setup", "setup-replace", "setup-other-owner", "setup-signing-in", "setup-registering", "setup-confirming", "setup-failed",
@@ -244,6 +244,7 @@ pub fn scenario(name: &str) -> Option<DashboardState> {
     match name {
         "connecting" => {}
         "daemon-absent" => state.set_connection(ConnectionStatus::DaemonUnavailable),
+        "unsupported-platform" => state.set_connection(ConnectionStatus::UnsupportedPlatform),
         "incompatible" => state.set_connection(ConnectionStatus::Incompatible { daemon_version: Some(2) }),
         "auth-expired" => state.set_connection(ConnectionStatus::AuthExpired),
         "failed" => state.connection_failed("Connection refused (os error 61)"),

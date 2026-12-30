@@ -177,6 +177,19 @@ pub fn open_url_external(url: &str) {
         return;
     }
     log!("Opening URL \"{}\"", url);
+    #[cfg(target_env = "ohos")]
+    {
+        if !crate::login::ohos_bridge::rinx_request_open_url(url.to_owned()) {
+            error!("Failed to queue URL {:?} for OpenHarmony external open.", url);
+            enqueue_popup_notification(
+                crate::i18n::format("Could not open URL: {url}", &[("url", (url).to_string())]),
+                PopupKind::Error,
+                Some(6.0),
+            );
+        }
+        return;
+    }
+    #[cfg(not(target_env = "ohos"))]
     if let Err(e) = robius_open::Uri::new(url).open() {
         error!("Failed to open URL {:?}. Error: {:?}", url, e);
         enqueue_popup_notification(
@@ -336,11 +349,18 @@ pub fn load_avatar_image(
     cx: &mut Cx,
     avatar: &AvatarImage,
 ) -> Result<(), ImageError> {
-    load_image_with_cache_key(
+    let data = match crate::avatar_cache::photo_bytes(&avatar.data) {
+        Some(bytes) => bytes,
+        None => match crate::avatar_cache::get_or_fetch_avatar(cx, &avatar.uri) {
+            crate::avatar_cache::AvatarCacheEntry::Loaded(bytes) => bytes,
+            _ => return Err(ImageError::Worker("Avatar pending".into())),
+        },
+    };
+    crate::memory_budget::load_avatar_thumbnail(
         img,
         cx,
         std::path::Path::new(avatar.uri.as_str()),
-        std::sync::Arc::clone(&avatar.data),
+        data,
     )
 }
 
@@ -552,6 +572,8 @@ pub enum VecDiff<T> {
     PopBack,
     /// Truncate the list to the given length.
     Truncate { length: usize },
+    /// Replace the whole list with the given elements.
+    Reset { values: Vec<T> },
 }
 
 
@@ -917,8 +939,8 @@ pub const AVATAR_THUMBNAIL_FORMAT: MediaFormatConst = MediaFormatConst::Thumbnai
         method: Method::Scale,
         // while we typically show avatars at around 40x40,
         // fetching a higher quality one is needed for good downscaling.
-        width: 192,
-        height: 192,
+        width: crate::memory_budget::AVATAR_SIDE as u32,
+        height: crate::memory_budget::AVATAR_SIDE as u32,
         animated: false,
     }
 );

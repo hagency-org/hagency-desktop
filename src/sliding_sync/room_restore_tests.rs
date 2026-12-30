@@ -85,7 +85,7 @@ impl Fixture {
         );
         assert!(
             self.screen
-                .view(&self.cx, ids!(restore_status_spinner))
+                .widget(&self.cx, ids!(restore_status_spinner))
                 .visible()
         );
     }
@@ -99,7 +99,7 @@ impl Fixture {
         assert!(
             !self
                 .screen
-                .view(&self.cx, ids!(restore_status_spinner))
+                .widget(&self.cx, ids!(restore_status_spinner))
                 .visible()
         );
         assert!(self.screen.button(&self.cx, ids!(restore_retry)).visible());
@@ -127,7 +127,7 @@ impl Fixture {
         assert!(
             !self
                 .screen
-                .view(&self.cx, ids!(restore_status_spinner))
+                .widget(&self.cx, ids!(restore_status_spinner))
                 .visible()
         );
         assert!(!self.screen.button(&self.cx, ids!(restore_retry)).visible());

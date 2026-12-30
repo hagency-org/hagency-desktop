@@ -22,7 +22,18 @@ name = os.path.basename(sys.argv[0])
 line = " ".join(args)
 start = time.time()
 slow = any(part in line for part in os.environ.get("STAND_IN_SLOW", "").split("|") if part)
-time.sleep(1.5 if slow else 0.01 * (1 + random.random()))
+# Let a post-probe worker release the blocked check even on a busy runner.
+if os.environ.get("STAND_IN_SLOW"):
+    released = os.path.join(os.environ["STAND_IN_ONCE"], "post-probe-started")
+    if os.environ.get("HAGENCY_TEST_RUNTIME_PROBE"):
+        open(released, "a").close()
+    if slow:
+        deadline = time.monotonic() + 60
+        while not os.path.exists(released):
+            if time.monotonic() >= deadline:
+                sys.exit("No post-probe check started within 60 seconds")
+            time.sleep(0.02)
+time.sleep(0.01 * (1 + random.random()))
 code = 1 if any(part in line for part in os.environ.get("STAND_IN_FAIL", "").split("|") if part) else 0
 # A test that fails every time, and one that fails the first time the command runs.
 test_fails = any(part in line for part in os.environ.get("STAND_IN_FAIL_TESTS", "").split("|") if part)
@@ -183,8 +194,9 @@ def main():
         expect("six at a time: order rules hold", not order_faults(ran, output, listed), order_faults(ran, output, listed)[:3])
         expect("six at a time: every check has its log", all((output / f"{name}.log").is_file() for name in every))
 
-        done, ran, report = fixture.run("--jobs", "4", slow="hagency-store --features shared-budget-execution,resource-adoption --test management_intents")
-        long = [r for r in ran if r["end"] - r["start"] > 1]
+        blocked = "hagency-store --features shared-budget-execution,resource-adoption --test management_intents"
+        done, ran, report = fixture.run("--jobs", "4", slow=blocked)
+        long = [r for r in ran if blocked in " ".join(r["args"])]
         probe = next(index for index, key in enumerate(listed) if "--message-format=json" in key)
         place = {key: index for index, key in enumerate(listed)}
         expect("a long check listed before the probe build holds up nothing listed after it",

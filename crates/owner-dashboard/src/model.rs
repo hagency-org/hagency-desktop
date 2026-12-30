@@ -92,9 +92,20 @@ impl SetupView {
     }
 }
 
+/// Local evidence for a daemon waiting on an owner data lock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HandoffHolder {
+    #[default]
+    Unknown,
+    ThisWindow,
+    OtherWindow,
+    LeftoverDaemon,
+}
+
 /// Host controls shown with a hosted owner's dashboard.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostOptions {
+    pub handoff_holder: HandoffHolder,
     /// Keep the resource pool running after the host app quits.
     pub keep_running: bool,
     /// A service installation or removal is in progress.
@@ -1484,11 +1495,18 @@ fn present(state: &DashboardState, clock: Clock) -> Presentation {
         let (status, _, body) = hosting_status(s.hosting.state, locale);
         let waiting_for_handoff = matches!(s.hosting.state, HostingState::Starting | HostingState::Offline)
             && matches!(s.hosting.detail.as_deref(), Some("owner_resource_registry_busy" | "native_owner_root_busy"));
+        let holder = state.options.as_ref().map(|o| o.handoff_holder).unwrap_or_default();
+        let (title, explanation) = match holder {
+            HandoffHolder::ThisWindow => (Msg::LocalReleaseTitle, Msg::LocalReleaseBody),
+            HandoffHolder::OtherWindow => (Msg::OtherWindowTitle, Msg::OtherWindowBody),
+            HandoffHolder::LeftoverDaemon => (Msg::OldDaemonTitle, Msg::OldDaemonBody),
+            HandoffHolder::Unknown => (Msg::StateOwnerHandoffTitle, Msg::StateOwnerHandoffBody),
+        };
         let status = if waiting_for_handoff {
-            Status::new(Tone::Progress, Glyph::Clock, tr(locale, Msg::StateOwnerHandoffTitle))
+            Status::new(Tone::Progress, Glyph::Clock, tr(locale, title))
         } else { status };
         let body = match s.hosting.state {
-            _ if waiting_for_handoff => tr(locale, Msg::StateOwnerHandoffBody).to_owned(),
+            _ if waiting_for_handoff => tr(locale, explanation).to_owned(),
             HostingState::Draining => match s.hosting.active_runs {
                 Some(n) => phrase::draining(locale, n),
                 None => tr(locale, body).to_owned(),
@@ -1520,7 +1538,12 @@ fn present(state: &DashboardState, clock: Clock) -> Presentation {
             show_resume: matches!(st, HostingState::Paused | HostingState::Draining | HostingState::Stopped | HostingState::Failed | HostingState::Offline),
             show_stop: matches!(st, HostingState::Running | HostingState::Starting | HostingState::Paused | HostingState::Draining),
             show_setup: st == HostingState::Unconfigured,
-            show_takeover: waiting_for_handoff,
+            show_takeover: waiting_for_handoff
+                && match holder {
+                    HandoffHolder::ThisWindow => false,
+                    HandoffHolder::OtherWindow => state.options.as_ref().is_some_and(|o| o.foreign_service),
+                    _ => true,
+                },
             can_takeover: !state.options.as_ref().is_some_and(|o| o.busy),
         }
     });

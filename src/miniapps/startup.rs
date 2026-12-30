@@ -1102,6 +1102,49 @@ host.request("fixture.pending",{},fn(result){ui.content.reply.set_text("original
     }
 
     #[test]
+    fn native_hagency_startup_capped_reopen_restores_draft_and_accepts_next_callback() {
+        let (mut cx, mut panel, directory) = fixture();
+        let card = panel.view.splash(&cx, ids!(card));
+        let mut settings = crate::miniapps::sandbox::IsolateSettings::for_app(
+            &panel.package.as_ref().unwrap().policy,
+            directory.path(),
+        );
+        settings.system_app();
+        std::fs::create_dir_all(&settings.jail_root).unwrap();
+        std::fs::write(
+            settings.jail_root.join("onboarding-v1.json"),
+            r#"{"version":1,"workspace":"manager"}"#,
+        ).unwrap();
+        // The first isolate registers its widgets eagerly. Reopening exercises
+        // the cached list of modules, with the same cap and saved draft.
+        for pass in ["first", "reopened"] {
+            panel.lease = Some(lease());
+            crate::miniapps::sandbox::apply(&card, &mut cx, &settings);
+            panel.install_script_source(&mut cx, r#"
+heading := View{}
+navigation := View{}
+notice := mod.widgets.RinxLabel{text:"Connect"}
+content := View{input := mod.widgets.RinxInput{}}
+let state = {workspace:""}
+let restore = fn(){
+    let stored = fs.read("onboarding-v1.json").parse_json()
+    state.workspace = stored.workspace
+}
+let follow_up = fn(tag){fs.write("result", state.workspace + ":" + tag)}
+"#).unwrap();
+            assert!(card.last_errors().is_empty(), "{:?}", card.last_errors());
+            assert!(card.call_script_fn(&mut cx, id!(restore), &[]));
+            assert!(card.call_script_fn_with_strings(&mut cx, id!(follow_up), &[pass]));
+            // The hook API only reports whether it found the function.
+            assert_eq!(
+                std::fs::read_to_string(settings.jail_root.join("result")).unwrap(),
+                format!("manager:{pass}"),
+            );
+            panel.stop(&mut cx);
+        }
+    }
+
+    #[test]
     fn shipped_hagency_bundle_defines_each_helper_once() {
         // A later `A.name = fn` silently replaces an earlier one. A second
         // `A.local_name` once broke every resource title in the bundle.
@@ -1363,7 +1406,7 @@ host.request("fixture.pending",{},fn(result){ui.content.reply.set_text("original
         card.set_policy(&mut cx, Some(vec![]), Some(50_000_000));
         card.set_time_budget(&mut cx, Some(SYSTEM_APP_TIME_BUDGET));
         let harness = format!(
-            "{source}\nlet perf_probe_connect = fn(){{ A.connect() }}\nlet perf_probe_resources = fn(){{ A.navigate(\"resources\") }}\n"
+            "{source}\nA.defer_redraw=fn(done){{done()}}\nlet perf_probe_connect = fn(){{ A.connect() }}\nlet perf_probe_resources = fn(){{ A.navigate(\"resources\") }}\n"
         );
         card.set_text(&mut cx, &harness);
         assert!(hagency_root_installed(&card));
@@ -1561,6 +1604,7 @@ host.request("fixture.pending",{},fn(result){ui.content.reply.set_text("original
             assert!(instrumented.contains("let _connect_timers = []"));
             let harness = format!(
                 r#"{instrumented}
+A.defer_redraw=fn(done){{done()}}
 let cf_redraw = fn(){{ A.redraw() }}
 let cf_connect = fn(){{ A.connect() }}
 let cf_fire_last_timer = fn(){{
@@ -1650,9 +1694,9 @@ let cf_assert_ready_and_noop_timer = fn(){{
                 "The Hagency hosting service on this computer isn’t running. Click Hosting at the top right to start it, then try again."
             };
             let reauth_notice = if cn {
-                "Hagency 需要重新登录。"
+                "Hagency 需要设备授权。"
             } else {
-                "A fresh sign-in is needed for Hagency."
+                "Hagency needs device authorization."
             };
 
             // 1. Initial !H.ready state: retry button enabled with connect label; notice hidden.
@@ -1728,6 +1772,7 @@ let cf_assert_ready_and_noop_timer = fn(){{
             cx.handle_script_tasks();
             let signin = cx.widget_tree().find_within(card.widget_uid(), ids!(signin_again));
             assert!(!signin.is_empty(), "cn={cn}: signin_again button must appear immediately");
+            assert_eq!(signin.text(), if cn { "重新授权此设备" } else { "Reauthorize device" });
             assert!(signin.borrow::<crate::miniapps::design::MiniAppButton>().unwrap().enabled());
             let notice = cx.widget_tree().find_within(card.widget_uid(), ids!(notice));
             assert!(notice.visible());

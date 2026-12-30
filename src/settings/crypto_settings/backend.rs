@@ -15,8 +15,39 @@ use matrix_sdk::{
     },
 };
 use matrix_sdk_base::crypto::secret_storage::SecretStorageKey;
+use std::path::Path;
 use std::sync::Mutex;
 use zeroize::Zeroizing;
+
+pub(super) const MIN_EXPORT_PASSPHRASE_LEN: usize = 8;
+pub(super) const MAX_EXPORT_PASSPHRASE_LEN: usize = 1024;
+
+/// Validates a single export passphrase for length and non-blank content.
+pub(super) fn validate_export_passphrase_value(passphrase: &str) -> Result<(), &'static str> {
+    if passphrase.trim().is_empty() {
+        return Err("Enter a passphrase to protect the exported room keys.");
+    }
+    let len = passphrase.chars().count();
+    if len < MIN_EXPORT_PASSPHRASE_LEN {
+        return Err("Use an export passphrase of at least 8 characters.");
+    }
+    if len > MAX_EXPORT_PASSPHRASE_LEN {
+        return Err("Export passphrase is too long.");
+    }
+    Ok(())
+}
+
+/// Validates both export passphrase inputs (policy + confirmation match).
+pub(super) fn validate_export_passphrase(
+    passphrase: &str,
+    confirm: &str,
+) -> Result<(), &'static str> {
+    validate_export_passphrase_value(passphrase)?;
+    if passphrase != confirm {
+        return Err("Export passphrases do not match.");
+    }
+    Ok(())
+}
 
 static OPERATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 struct SavedKey {
@@ -77,6 +108,8 @@ pub(super) enum Operation {
     Enable,
     RestoreFile,
     Restore(Zeroizing<String>),
+    /// Export all locally held Megolm room keys encrypted with a user-supplied passphrase.
+    ExportRoomKeys(Zeroizing<String>),
     Upload,
     /// Replace the account's encryption identity. Carries the account password, which the
     /// server may ask for to confirm; empty when the person gave none.
@@ -141,6 +174,11 @@ async fn default_key(client: &Client) -> Result<Option<String>> {
         .context("Invalid secret-storage state; no setup changes were made")?;
     ensure!(!value.key_id.is_empty(), "Invalid secret-storage key ID");
     Ok(Some(value.key_id))
+}
+
+/// Whether the account currently has a default secret-storage recovery key configured.
+pub(crate) async fn has_recovery_key(client: &Client) -> bool {
+    matches!(default_key(client).await, Ok(Some(_)))
 }
 /// Whether the server holds this device's signature by the account's current self-signing key:
 /// what other people's clients check. The local store counts the device as signed from the
@@ -237,8 +275,33 @@ pub(super) fn file_picker_supported() -> bool {
         all(target_os = "linux", not(target_env = "ohos"))
     ))
 }
+#[derive(Clone, Copy)]
+enum KeyFileDialog {
+    SaveRecoveryKey,
+    OpenRecoveryKey,
+    SaveRoomKeyExport,
+}
+
+impl KeyFileDialog {
+    fn title(self) -> &'static str {
+        match self {
+            Self::SaveRecoveryKey => "Save your recovery key privately",
+            Self::OpenRecoveryKey => "Choose your recovery key file",
+            Self::SaveRoomKeyExport => "Export encrypted room keys",
+        }
+    }
+
+    fn save_file_name(self) -> Option<&'static str> {
+        match self {
+            Self::SaveRecoveryKey => Some("hagency-recovery-key.txt"),
+            Self::OpenRecoveryKey => None,
+            Self::SaveRoomKeyExport => Some("hagency-room-keys.txt"),
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
-async fn pick_path(save: bool) -> Result<Option<std::path::PathBuf>> {
+async fn pick_path(kind: KeyFileDialog) -> Result<Option<std::path::PathBuf>> {
     use makepad_apple_sys::*;
     static DIALOG: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let permit = DIALOG
@@ -253,13 +316,9 @@ async fn pick_path(save: bool) -> Result<Option<std::path::PathBuf>> {
             if !pin.is_current() {
                 return None;
             }
-            let picker = rfd::FileDialog::new().set_title(if save {
-                "Save your recovery key privately"
-            } else {
-                "Choose your recovery key file"
-            });
-            if save {
-                picker.set_file_name("hagency-recovery-key.txt").save_file()
+            let picker = rfd::FileDialog::new().set_title(kind.title());
+            if let Some(default_name) = kind.save_file_name() {
+                picker.set_file_name(default_name).save_file()
             } else {
                 picker.pick_file()
             }
@@ -286,17 +345,10 @@ async fn pick_path(save: bool) -> Result<Option<std::path::PathBuf>> {
     target_os = "windows",
     all(target_os = "linux", not(target_env = "ohos"))
 ))]
-async fn pick_path(save: bool) -> Result<Option<std::path::PathBuf>> {
-    let picker = rfd::AsyncFileDialog::new().set_title(if save {
-        "Save your recovery key privately"
-    } else {
-        "Choose your recovery key file"
-    });
-    let picked = if save {
-        picker
-            .set_file_name("hagency-recovery-key.txt")
-            .save_file()
-            .await
+async fn pick_path(kind: KeyFileDialog) -> Result<Option<std::path::PathBuf>> {
+    let picker = rfd::AsyncFileDialog::new().set_title(kind.title());
+    let picked = if let Some(default_name) = kind.save_file_name() {
+        picker.set_file_name(default_name).save_file().await
     } else {
         picker.pick_file().await
     };
@@ -307,16 +359,124 @@ async fn pick_path(save: bool) -> Result<Option<std::path::PathBuf>> {
     target_os = "windows",
     all(target_os = "linux", not(target_env = "ohos"))
 )))]
-async fn pick_path(_save: bool) -> Result<Option<std::path::PathBuf>> {
+async fn pick_path(_kind: KeyFileDialog) -> Result<Option<std::path::PathBuf>> {
     anyhow::bail!(
-        "File-based recovery setup is available in the desktop app. Paste an existing recovery key to restore this device."
+        "File-based key management is available in the desktop app. Paste an existing recovery key to restore this device."
     )
 }
 async fn pick_key() -> Result<Option<Zeroizing<String>>> {
-    let Some(path) = pick_path(false).await? else {
+    let Some(path) = pick_path(KeyFileDialog::OpenRecoveryKey).await? else {
         return Ok(None);
     };
     Ok(Some(pending::load_key(&path)?))
+}
+
+fn tighten_exported_key_file_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        let mode = std::fs::symlink_metadata(path)?.permissions().mode() & 0o777;
+        ensure!(
+            mode == 0o600,
+            "Exported room key file permissions could not be restricted to owner-only"
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Exports all locally known Megolm room keys encrypted with `passphrase` into `path`
+/// via an atomically replaced, owner-private temporary file so overwritten destinations
+/// never expose a world-readable window on Unix or stay unsealed on Windows.
+pub(super) async fn export_room_keys_to_path(
+    client: &Client,
+    path: &Path,
+    passphrase: Zeroizing<String>,
+) -> Result<()> {
+    validate_export_passphrase_value(&passphrase).map_err(anyhow::Error::msg)?;
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        ensure!(
+            !meta.file_type().is_symlink(),
+            "Refusing to export room keys through a symbolic link"
+        );
+        ensure!(
+            meta.is_file(),
+            "Choose a regular file destination for room keys"
+        );
+    }
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temp_path = parent.join(format!(".hagency-room-keys-{}.tmp", uuid::Uuid::new_v4()));
+
+    // Create and seal the temporary file with owner-only mode/ACL BEFORE writing any key bytes.
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::{
+                Foundation::{GENERIC_READ, GENERIC_WRITE},
+                Storage::FileSystem::{WRITE_DAC, WRITE_OWNER},
+            };
+            options.access_mode(GENERIC_READ.0 | GENERIC_WRITE.0 | WRITE_DAC.0 | WRITE_OWNER.0);
+        }
+        let file = options.open(&temp_path)?;
+        if let Err(err) = hagency_store::private::seal_created_file_handle(&file) {
+            drop(file);
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(err.into());
+        }
+    }
+
+    let export_result: Result<()> = async {
+        client
+            .encryption()
+            .export_room_keys(temp_path.clone(), &passphrase, |_| true)
+            .await?;
+        tighten_exported_key_file_permissions(&temp_path)?;
+        #[cfg(any(unix, windows))]
+        {
+            let handle = std::fs::File::open(&temp_path)?;
+            hagency_store::private::check_handle(&handle)?;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            ensure!(
+                !meta.file_type().is_symlink(),
+                "Refusing to export room keys through a symbolic link"
+            );
+            ensure!(
+                meta.is_file(),
+                "Choose a regular file destination for room keys"
+            );
+        }
+        std::fs::rename(&temp_path, path)?;
+        tighten_exported_key_file_permissions(path)?;
+        #[cfg(any(unix, windows))]
+        {
+            let handle = std::fs::File::open(path)?;
+            hagency_store::private::check_handle(&handle)?;
+        }
+        Ok(())
+    }
+    .await;
+
+    if export_result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    export_result
 }
 
 async fn recover(client: &Client, key: &str) -> Result<()> {
@@ -544,7 +704,7 @@ async fn perform(
         }
         Operation::Save => {
             let key = saved_key(pin, false)?;
-            let Some(path) = pick_path(true).await? else {
+            let Some(path) = pick_path(KeyFileDialog::SaveRecoveryKey).await? else {
                 return Ok(None);
             };
             current(pin)?;
@@ -664,6 +824,17 @@ async fn perform(
                 "Recovery key accepted. Available room keys will be downloaded as needed.",
             ));
         }
+        Operation::ExportRoomKeys(passphrase) => {
+            validate_export_passphrase_value(&passphrase).map_err(anyhow::Error::msg)?;
+            let Some(path) = pick_path(KeyFileDialog::SaveRoomKeyExport).await? else {
+                return Ok(None);
+            };
+            current(pin)?;
+            export_room_keys_to_path(client, &path, passphrase).await?;
+            return Ok(Some(
+                "Encrypted room keys exported. Keep the key file and passphrase private.",
+            ));
+        }
         Operation::Upload => {
             ensure!(
                 client.encryption().backups().are_enabled().await,
@@ -707,3 +878,152 @@ pub(super) fn launch(pin: SessionPin, request: u64, op: Operation) {
 #[cfg(test)]
 #[path = "reset_tests.rs"]
 mod reset_tests;
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    #[test]
+    fn export_passphrase_validation_enforces_length_and_confirmation() {
+        assert!(validate_export_passphrase("", "").is_err());
+        assert!(validate_export_passphrase("       ", "       ").is_err());
+        assert!(validate_export_passphrase("short7!", "short7!").is_err());
+        assert!(validate_export_passphrase("valid-passphrase", "different-pass").is_err());
+        assert!(
+            validate_export_passphrase(&"x".repeat(MAX_EXPORT_PASSPHRASE_LEN + 1), &"x".repeat(MAX_EXPORT_PASSPHRASE_LEN + 1))
+                .is_err()
+        );
+        assert!(validate_export_passphrase("correct-horse-battery", "correct-horse-battery").is_ok());
+    }
+
+    #[test]
+    fn export_room_keys_to_path_writes_private_megolm_export_and_rejects_symlinks() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let client = Client::builder()
+                .http_client(
+                    matrix_sdk::reqwest::Client::builder()
+                        .no_proxy()
+                        .build()
+                        .unwrap(),
+                )
+                .homeserver_url("http://127.0.0.1:9")
+                .server_versions([matrix_sdk::ruma::api::MatrixVersion::V1_11])
+                .build()
+                .await
+                .unwrap();
+            client
+                .matrix_auth()
+                .restore_session(
+                    serde_json::from_value(serde_json::json!({
+                        "access_token": "fixture",
+                        "user_id": "@alice:example.org",
+                        "device_id": "EXPORTTEST"
+                    }))
+                    .unwrap(),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+
+            let dir = tempfile::tempdir().unwrap();
+            let export_path = dir.path().join("megolm-keys.txt");
+            let passphrase = Zeroizing::new("super-secret-export-passphrase".to_owned());
+
+            // Short passphrases are rejected before touching disk.
+            assert!(
+                export_room_keys_to_path(
+                    &client,
+                    &export_path,
+                    Zeroizing::new("tiny".to_owned()),
+                )
+                .await
+                .is_err()
+            );
+            assert!(!export_path.exists());
+
+            export_room_keys_to_path(&client, &export_path, passphrase.clone())
+                .await
+                .expect("export room keys should succeed");
+
+            let exported_text = std::fs::read_to_string(&export_path).unwrap();
+            assert!(
+                exported_text.contains("-----BEGIN MEGOLM SESSION DATA-----"),
+                "unexpected export format: {exported_text}"
+            );
+            assert!(exported_text.contains("-----END MEGOLM SESSION DATA-----"));
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&export_path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "exported room key file must be 0o600, got {mode:o}");
+            }
+
+            // Round-trip import succeeds with the export passphrase and fails with a wrong one.
+            let imported = client
+                .encryption()
+                .import_room_keys(export_path.clone(), &passphrase)
+                .await
+                .expect("import with matching passphrase should succeed");
+            assert_eq!(imported.total_count, 0);
+            assert!(
+                client
+                    .encryption()
+                    .import_room_keys(export_path.clone(), "wrong-passphrase")
+                    .await
+                    .is_err()
+            );
+
+            // Overwriting an existing permissive file atomically replaces it with a freshly sealed file.
+            let overwrite_path = dir.path().join("existing-export.txt");
+            std::fs::write(&overwrite_path, "legacy unsealed content").unwrap();
+            #[cfg(unix)]
+            let old_ino = {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                std::fs::set_permissions(&overwrite_path, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+                std::fs::metadata(&overwrite_path).unwrap().ino()
+            };
+            export_room_keys_to_path(&client, &overwrite_path, passphrase.clone())
+                .await
+                .expect("overwriting existing export path should succeed");
+            let overwritten_text = std::fs::read_to_string(&overwrite_path).unwrap();
+            assert!(overwritten_text.contains("-----BEGIN MEGOLM SESSION DATA-----"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                let meta = std::fs::metadata(&overwrite_path).unwrap();
+                assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+                assert_ne!(
+                    meta.ino(),
+                    old_ino,
+                    "overwrite must atomically replace with a newly sealed temp file"
+                );
+            }
+            #[cfg(any(unix, windows))]
+            {
+                let handle = std::fs::File::open(&overwrite_path).unwrap();
+                hagency_store::private::check_handle(&handle)
+                    .expect("overwritten key export must pass private handle check");
+            }
+            let lingering_temps = std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+                .count();
+            assert_eq!(lingering_temps, 0, "no temporary export files should remain");
+
+            // Symlink targets must be rejected.
+            #[cfg(unix)]
+            {
+                let link_path = dir.path().join("symlink-keys.txt");
+                std::os::unix::fs::symlink(&export_path, &link_path).unwrap();
+                assert!(
+                    export_room_keys_to_path(&client, &link_path, passphrase)
+                        .await
+                        .is_err()
+                );
+            }
+        });
+    }
+}

@@ -120,7 +120,7 @@ impl ServerLogin {
             .as_ref()
             .is_err_and(|code| !Self::preserves_sdk_resume(code) || !self.sdk_resume.owns(&token))
         {
-            let _ = self.sdk_resume.revoke(Some(&token));
+            let _ = self.sdk_resume.revoke(Some(&token), revocation_log::Reason::AdoptionFailed);
             // The SDK owns OAuth even when adoption fails. Only our issued grant
             // is revoked; neither the snapshot nor an SDK refresh token persists.
             let mut pending = self.revocations.lock().await;

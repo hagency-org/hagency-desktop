@@ -9,7 +9,7 @@
 
 use makepad_widgets::*;
 
-use crate::hagency::pending_questions::{self, PendingQuestionsChanged, QuestionRow, QuestionView};
+use crate::hagency::pending_questions::{self, QuestionRow, QuestionView};
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -27,8 +27,8 @@ script_mod! {
             width: Fill, height: Fit
             padding: 0
             draw_text +: {
-                text_style: (mod.widgets.RBX_TEXT_META)
-                color: (mod.widgets.RBX_INFO_FG)
+                text_style: theme.font_regular { font_size: mod.widgets.RINX_FONT_XS, line_spacing: 1.3 }
+                color: mod.widgets.RINX_INFO_FG
             }
             text: ""
         }
@@ -37,8 +37,8 @@ script_mod! {
             flow: Flow.Right{wrap: true}
             padding: 0
             draw_text +: {
-                text_style: (mod.widgets.RBX_TEXT_BODY)
-                color: (mod.widgets.RBX_FG_PRIMARY)
+                text_style: theme.font_regular { font_size: mod.widgets.RINX_FONT_MD, line_spacing: 1.35 }
+                color: mod.widgets.RINX_INK
             }
             text: ""
         }
@@ -68,8 +68,8 @@ script_mod! {
             flow: Flow.Right{wrap: true}
             padding: 0
             draw_text +: {
-                text_style: (mod.widgets.RBX_TEXT_META)
-                color: (mod.widgets.RBX_FG_SECONDARY)
+                text_style: theme.font_regular { font_size: mod.widgets.RINX_FONT_XS, line_spacing: 1.3 }
+                color: mod.widgets.RINX_INK_SECONDARY
             }
             text: ""
         }
@@ -89,8 +89,8 @@ script_mod! {
             flow: Flow.Right{wrap: true}
             padding: 0
             draw_text +: {
-                text_style: (mod.widgets.RBX_TEXT_BODY_STRONG)
-                color: (mod.widgets.RBX_FG_PRIMARY)
+                text_style: theme.font_bold { font_size: mod.widgets.RINX_FONT_MD, line_spacing: 1.35 }
+                color: mod.widgets.RINX_INK
             }
             text: ""
         }
@@ -109,10 +109,10 @@ script_mod! {
             spacing: 10.0
             padding: Inset{left: 16.0, right: 16.0, top: 12.0, bottom: 14.0}
             draw_bg +: {
-                color: (mod.widgets.RBX_INFO_BG)
-                border_radius: (mod.widgets.RBX_RADIUS_SM)
+                color: mod.widgets.RINX_INFO_BG
+                border_radius: mod.widgets.RINX_RADIUS_MD
                 border_size: 1.0
-                border_color: (mod.widgets.RBX_INFO_FG)
+                border_color: mod.widgets.RINX_INFO_FG
             }
 
             header := View {
@@ -126,8 +126,8 @@ script_mod! {
                     flow: Flow.Right{wrap: true}
                     padding: 0
                     draw_text +: {
-                        text_style: (mod.widgets.RBX_TEXT_CARD_TITLE)
-                        color: (mod.widgets.RBX_INFO_FG)
+                        text_style: theme.font_bold { font_size: mod.widgets.RINX_FONT_LG, line_spacing: 1.3 }
+                        color: mod.widgets.RINX_INFO_FG
                     }
                     text: ""
                 }
@@ -192,10 +192,16 @@ const OPTIONS: [LiveId; ::hagency::agent_questions::MAX_CARD_OPTIONS] = [
 
 /// Blocks are instantiated only for a visible card, not under every chat
 /// message. A recycled block keeps its text input and keyboard focus.
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct AgentQuestionBlock {
     #[deref] view: View,
     #[rust] data: Option<(String, QuestionRow, bool)>,
+}
+
+impl ScriptHook for AgentQuestionBlock {
+    fn on_after_reload(&mut self, _vm: &mut ScriptVm) {
+        self.data = None;
+    }
 }
 #[derive(Clone, Debug)]
 struct QuestionDraftChanged(String);
@@ -220,7 +226,7 @@ impl Widget for AgentQuestionBlock {
         if input.returned(actions).is_some() && let Some(request)=pending_questions::submit(key) {
             cx.action(request); changed=true;
         }
-        if changed {cx.action(PendingQuestionsChanged);}
+        if changed {cx.action(pending_questions::changed(key));}
     }
     fn draw_walk(&mut self,cx:&mut Cx2d,scope:&mut Scope,walk:Walk)->DrawStep {
         self.view.draw_walk(cx,scope,walk)
@@ -256,11 +262,18 @@ impl AgentQuestionBlock {
 }
 
 /// A card for one native question request and its final Send action.
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct AgentQuestionCard {
     #[deref] view: View,
     #[rust] card_id: Option<String>,
     #[rust] content: Option<QuestionView>,
+}
+
+impl ScriptHook for AgentQuestionCard {
+    fn on_after_reload(&mut self, _vm: &mut ScriptVm) {
+        self.card_id = None;
+        self.content = None;
+    }
 }
 
 impl Widget for AgentQuestionCard {
@@ -289,7 +302,7 @@ impl Widget for AgentQuestionCard {
             changed = true;
         }
         if changed {
-            cx.action(PendingQuestionsChanged);
+            cx.action(pending_questions::changed(&card_id));
         }
     }
 

@@ -120,7 +120,7 @@ pub fn run(cx: &mut Cx, item: PlusItem, room: Option<&RoomNameId>) {
     match item {
         // The welcome screen's and the old Chats menu's "New chat".
         PlusItem::NewChat => cx.action(NavigationBarAction::NewChat),
-        // One screen, no parent space needed (`new_room_dialog`).
+        // One screen with optional parent Space (defaults to the currently selected Space).
         PlusItem::NewRoom => cx.action(crate::home::new_room_dialog::NewRoomAction::Open),
         // The Explore Rooms page's "Create a space or room…" wizard.
         PlusItem::NewSpace => {

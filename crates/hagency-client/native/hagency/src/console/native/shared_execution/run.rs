@@ -91,6 +91,7 @@ async fn renew(
     control: &SharedTextActivityControl,
     a: &mut Activity,
 ) -> Result<(), NativeError> {
+    let mut trace = io::RenewalTrace::new(&a.lease.authority, a.until);
     let mut random = [0u8; 16];
     getrandom::fill(&mut random).map_err(|_| failure(503, "native_random_unavailable"))?;
     let id = format!(
@@ -114,6 +115,7 @@ async fn renew(
             Ok(b)
         })
         .await?;
+    trace.mark("upload");
     let started = Instant::now();
     let renewal = SharedActivityRenewInput {
         authority: a.lease.authority.clone(),
@@ -127,6 +129,7 @@ async fn renew(
             a.lease.expires_at_ms,
         )
         .await?;
+    trace.mark("validate");
     let next = activity(
         sink,
         reply.value.activity,
@@ -142,6 +145,7 @@ async fn renew(
         .map_err(|_| failure(409, "shared_execution_expired"))?;
     a.held.renewed(next.until, next.lease.expires_at_ms);
     *a = Activity { held: a.held.clone(), ..next };
+    trace.mark("applied");
     Ok(())
 }
 async fn maybe_renew(
@@ -675,6 +679,7 @@ async fn work_loop(
     let call = r.prepare_shared_input_call(p, work.clone(), input.clone())
         .await.map_err(store)?;
     let call_id = call.call_id.clone();
+    let typing_device = super::e2ee::typing_device(io, &b, &work);
     let message_root = super::e2ee::message_root(io, &b, &work.assignment_id)?;
     let mut run_controls = Some(super::run_controls::Controls::new(&work, &call_id, &message_root, a.held.clone())?);
     // A renewal that falls due within the start's asks is made before the
@@ -751,6 +756,7 @@ async fn work_loop(
         }
     };
     turn.started();
+    let _typing = typing_device.and_then(|d| d.typing(&work.room_id));
     if let Some(controls) = &mut run_controls {
         controls.activate(process);
     }

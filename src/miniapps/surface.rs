@@ -28,7 +28,7 @@ script_mod! {
     let ManagementTab = NavigationBarButton {
         width: Fit height: 36 flow: Right spacing: 8 padding: Inset{left: 12 right: 12}
         align: Align{y: 0.5}
-        draw_bg +: {color_hover: mod.widgets.RINX_HOVER color_active: mod.widgets.RINX_SELECTED border_radius: theme.corner_radius}
+        draw_bg +: {color_hover: mod.widgets.RINX_HOVER color_active: mod.widgets.RINX_SELECTED border_radius: 2.0}
         icon := Icon {icon_walk: Walk{width: 18 height: 18} draw_icon.color: mod.widgets.RINX_INK}
         label := RinxLabel {}
     }
@@ -53,8 +53,12 @@ script_mod! {
         }
         owner_host := OwnerDashboardHost {visible: false}
         mini_apps_panel := MiniAppsPanel {
+            padding: 0
             // A window's caption bar sits above the panel.
-            padding: Inset{top: 12 right: 20 bottom: 20 left: 20}
+            panel_chrome +: {
+                padding: Inset{top: 10 right: 16 bottom: 14 left: 16}
+                spacing: 8
+            }
         }
         management_panel := HagencyPanel {visible: false}
         native_content := View {visible: false width: Fill height: Fill}
@@ -463,6 +467,17 @@ impl MiniAppsSurfaceRef {
     }
     pub fn panel(&self, cx: &mut Cx) -> MiniAppsPanelRef {
         self.borrow().map(|inner| inner.panel(cx)).unwrap_or_default()
+    }
+    /// Whether this surface's closed/parked panel or owner dashboard host still
+    /// requires `Event::Timer` / `Event::Signal` delivery.
+    pub fn needs_background_events(&self, cx: &mut Cx) -> bool {
+        self.borrow().is_some_and(|inner| {
+            inner.panel(cx).needs_background_events()
+                || inner
+                    .view
+                    .owner_dashboard_host(cx, ids!(owner_host))
+                    .has_active_connector()
+        })
     }
     /// Tells the assistant what this surface's panel shows.
     pub fn publish_to_assistant(&self, cx: &mut Cx) {

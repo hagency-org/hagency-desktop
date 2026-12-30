@@ -677,9 +677,13 @@ impl<R, W, E> SessionDriver<R, W, E> {
     }
 }
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin, E: AsyncRead + Unpin> SessionDriver<R, W, E> {
-    /// One request and its answer. Notifications that arrive first are kept,
-    /// in order, for `next`.
-    async fn call(&mut self, method: &str, params: Value) -> Result<Value, Error> {
+    /// One request and its raw JSON-RPC outcome. Notifications that arrive
+    /// first are kept, in order, for `next`.
+    async fn call_raw(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<Result<Value, super::RpcError>, Error> {
         self.next_id = self.next_id.checked_add(1).ok_or(Error::Capacity)?;
         let id = format!("hagency-{}", self.next_id);
         let until = self.wire.event_deadline();
@@ -693,7 +697,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin, E: AsyncRead + Unpin> SessionD
                     outcome,
                 } => {
                     if answered == id {
-                        return outcome.map_err(|error| Error::Refused(error.code));
+                        return Ok(outcome);
                     }
                     // Octos's answer to an approval this host sent earlier.
                     if !self.control.answered(&answered) {
@@ -712,6 +716,13 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin, E: AsyncRead + Unpin> SessionD
                 }
             }
         }
+    }
+    /// One request and its answer. Notifications that arrive first are kept,
+    /// in order, for `next`.
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value, Error> {
+        self.call_raw(method, params)
+            .await?
+            .map_err(|error| Error::Refused(error.code))
     }
     /// `client_hello` with Hagency's fixed features; the server must speak
     /// `octos-ui/v1alpha1`.
@@ -794,31 +805,58 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin, E: AsyncRead + Unpin> SessionD
             Permissions::WorkspaceWrite => "workspace_write",
             Permissions::ReadOnly => "read_only",
         };
-        // Before `session/open`, so the session's runtime is built with it.
-        let applied = self
-            .call(
-                "permission/profile/set",
-                json!({"session_id":session_id,
-                    "update":{"mode":mode,"network":"deny","approval_policy":"on-request"}}),
-            )
-            .await?;
-        if applied["current"]["mode"] != mode || applied["current"]["network"] != "deny" {
-            return Err(Error::Identity);
-        }
-        let answer = self
-            .call(
-                "session/open",
-                json!({"session_id":session_id,"profile_id":profile_id,"cwd":cwd}),
-            )
-            .await?;
-        let opened = &answer["opened"];
-        if opened["session_id"] != session_id
-            || opened["workspace_root"] != cwd
-            || opened
-                .get("active_profile_id")
-                .is_some_and(|active| active != profile_id)
+        let permission_params = json!({
+            "session_id": session_id,
+            "update": {"mode": mode, "network": "deny", "approval_policy": "on-request"}
+        });
+        let open_params = json!({
+            "session_id": session_id,
+            "profile_id": profile_id,
+            "cwd": cwd
+        });
+        let check_applied = |applied: &Value| -> Result<(), Error> {
+            if applied["current"]["mode"] != mode || applied["current"]["network"] != "deny" {
+                return Err(Error::Identity);
+            }
+            Ok(())
+        };
+        let check_opened = |answer: &Value| -> Result<(), Error> {
+            let opened = &answer["opened"];
+            if opened["session_id"] != session_id
+                || opened["workspace_root"] != cwd
+                || opened
+                    .get("active_profile_id")
+                    .is_some_and(|active| active != profile_id)
+            {
+                return Err(Error::Identity);
+            }
+            Ok(())
+        };
+
+        // Try `permission/profile/set` before `session/open` first so older
+        // Octos builds construct the session runtime with the restricted
+        // profile from the start. Newer Octos (>= 2.1.0) rejects unopened
+        // sessions with `-32100` (`unknown_session`); in that case open first,
+        // then immediately set and verify the restricted profile (which
+        // invalidates the cached session runtime) before entering `Phase::Open`.
+        match self
+            .call_raw("permission/profile/set", permission_params.clone())
+            .await?
         {
-            return Err(Error::Identity);
+            Ok(applied) => {
+                check_applied(&applied)?;
+                let answer = self.call("session/open", open_params).await?;
+                check_opened(&answer)?;
+            }
+            Err(error) if is_unknown_session(&error) => {
+                let answer = self.call("session/open", open_params).await?;
+                check_opened(&answer)?;
+                let applied = self
+                    .call("permission/profile/set", permission_params)
+                    .await?;
+                check_applied(&applied)?;
+            }
+            Err(error) => return Err(Error::Refused(error.code)),
         }
         self.session_id = Some(session_id.to_owned());
         self.phase = Phase::Open;
@@ -1262,6 +1300,264 @@ mod plan_tests {
         let rows = messages.0.lock().unwrap();
         assert_eq!(rows.iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>(), ["first", "second", "late report"]);
         assert_eq!(session.turns["parent"].reply.as_deref(), Some("last answer"));
+    }
+}
+
+/// OUP Spec §10 `unknown_session` JSON-RPC error (`-32100`).
+fn is_unknown_session(error: &super::RpcError) -> bool {
+    error.code == -32100
+        && error
+            .kind
+            .as_deref()
+            .is_none_or(|kind| kind == "unknown_session")
+}
+
+#[cfg(test)]
+mod open_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    const SESSION: &str = "coding:local:hagency-dispatch-1";
+    const PROFILE: &str = "coding";
+    const CWD: &str = "/tmp/workspace";
+
+    async fn read_request<R: AsyncRead + Unpin>(reader: &mut BufReader<R>) -> Value {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).await.unwrap();
+        assert!(read > 0, "expected request from driver");
+        serde_json::from_str(line.trim_end()).unwrap()
+    }
+
+    async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: Value) {
+        let mut bytes = serde_json::to_vec(&frame).unwrap();
+        bytes.push(b'\n');
+        writer.write_all(&bytes).await.unwrap();
+        writer.flush().await.unwrap();
+    }
+
+    fn ok_response(id: &str, result: Value) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "result": result})
+    }
+
+    fn err_response(id: &str, code: i64, kind: Option<&str>) -> Value {
+        let mut error = json!({"code": code, "message": "refused"});
+        if let Some(kind) = kind {
+            error["data"] = json!({"kind": kind});
+        }
+        json!({"jsonrpc": "2.0", "id": id, "error": error})
+    }
+
+    fn ready_driver() -> (
+        SessionDriver<tokio::io::DuplexStream, tokio::io::DuplexStream, tokio::io::Empty>,
+        BufReader<tokio::io::DuplexStream>,
+        tokio::io::DuplexStream,
+    ) {
+        let (server_write, client_read) = tokio::io::duplex(16 * 1024);
+        let (client_write, server_read) = tokio::io::duplex(16 * 1024);
+        let mut driver =
+            SessionDriver::new(client_read, client_write, tokio::io::empty(), Limits::default())
+                .unwrap();
+        driver.phase = Phase::Ready;
+        (driver, BufReader::new(server_read), server_write)
+    }
+
+    #[tokio::test]
+    async fn open_legacy_pre_open_permission_set_succeeds() {
+        let (mut driver, mut reader, mut writer) = ready_driver();
+        let peer = tokio::spawn(async move {
+            let first = read_request(&mut reader).await;
+            assert_eq!(first["method"], "permission/profile/set");
+            assert_eq!(first["params"]["session_id"], SESSION);
+            assert_eq!(first["params"]["update"]["mode"], "workspace_write");
+            assert_eq!(first["params"]["update"]["network"], "deny");
+            assert_eq!(first["params"]["update"]["approval_policy"], "on-request");
+            write_frame(
+                &mut writer,
+                ok_response(
+                    first["id"].as_str().unwrap(),
+                    json!({"current": {"mode": "workspace_write", "network": "deny"}}),
+                ),
+            )
+            .await;
+
+            let second = read_request(&mut reader).await;
+            assert_eq!(second["method"], "session/open");
+            assert_eq!(
+                second["params"],
+                json!({"session_id": SESSION, "profile_id": PROFILE, "cwd": CWD})
+            );
+            write_frame(
+                &mut writer,
+                ok_response(
+                    second["id"].as_str().unwrap(),
+                    json!({"opened": {
+                        "session_id": SESSION,
+                        "workspace_root": CWD,
+                        "active_profile_id": PROFILE
+                    }}),
+                ),
+            )
+            .await;
+            (reader, writer)
+        });
+
+        driver
+            .open(SESSION, PROFILE, CWD, Permissions::WorkspaceWrite)
+            .await
+            .unwrap();
+        let _peer_streams = peer.await.unwrap();
+        assert_eq!(driver.phase(), Phase::Open);
+        assert_eq!(driver.session_id(), Some(SESSION));
+    }
+
+    #[tokio::test]
+    async fn open_retries_permission_set_after_session_open_on_unknown_session() {
+        for kind in [Some("unknown_session"), None] {
+            let (mut driver, mut reader, mut writer) = ready_driver();
+            let peer = tokio::spawn(async move {
+                let first = read_request(&mut reader).await;
+                assert_eq!(first["method"], "permission/profile/set");
+                write_frame(
+                    &mut writer,
+                    err_response(first["id"].as_str().unwrap(), -32100, kind),
+                )
+                .await;
+
+                let second = read_request(&mut reader).await;
+                assert_eq!(second["method"], "session/open");
+                assert_eq!(
+                    second["params"],
+                    json!({"session_id": SESSION, "profile_id": PROFILE, "cwd": CWD})
+                );
+                write_frame(
+                    &mut writer,
+                    ok_response(
+                        second["id"].as_str().unwrap(),
+                        json!({"opened": {
+                            "session_id": SESSION,
+                            "workspace_root": CWD,
+                            "active_profile_id": PROFILE
+                        }}),
+                    ),
+                )
+                .await;
+
+                let third = read_request(&mut reader).await;
+                assert_eq!(third["method"], "permission/profile/set");
+                assert_eq!(third["params"]["session_id"], SESSION);
+                assert_eq!(third["params"]["update"]["mode"], "read_only");
+                assert_eq!(third["params"]["update"]["network"], "deny");
+                assert_eq!(third["params"]["update"]["approval_policy"], "on-request");
+                write_frame(
+                    &mut writer,
+                    ok_response(
+                        third["id"].as_str().unwrap(),
+                        json!({"current": {"mode": "read_only", "network": "deny"}}),
+                    ),
+                )
+                .await;
+                (reader, writer)
+            });
+
+            driver
+                .open(SESSION, PROFILE, CWD, Permissions::ReadOnly)
+                .await
+                .unwrap();
+            let _peer_streams = peer.await.unwrap();
+            assert_eq!(driver.phase(), Phase::Open);
+            assert_eq!(driver.session_id(), Some(SESSION));
+        }
+    }
+
+    #[tokio::test]
+    async fn open_fails_closed_when_post_open_permission_set_fails_or_mismatches() {
+        let cases = [
+            (
+                err_response("id", -32040, Some("permission_denied")),
+                Error::Refused(-32040),
+            ),
+            (
+                ok_response(
+                    "id",
+                    json!({"current": {"mode": "danger_full_access", "network": "deny"}}),
+                ),
+                Error::Identity,
+            ),
+            (
+                ok_response(
+                    "id",
+                    json!({"current": {"mode": "workspace_write", "network": "allow"}}),
+                ),
+                Error::Identity,
+            ),
+        ];
+
+        for (mut third_reply, expected_error) in cases {
+            let (mut driver, mut reader, mut writer) = ready_driver();
+            let peer = tokio::spawn(async move {
+                let first = read_request(&mut reader).await;
+                assert_eq!(first["method"], "permission/profile/set");
+                write_frame(
+                    &mut writer,
+                    err_response(first["id"].as_str().unwrap(), -32100, Some("unknown_session")),
+                )
+                .await;
+
+                let second = read_request(&mut reader).await;
+                assert_eq!(second["method"], "session/open");
+                write_frame(
+                    &mut writer,
+                    ok_response(
+                        second["id"].as_str().unwrap(),
+                        json!({"opened": {
+                            "session_id": SESSION,
+                            "workspace_root": CWD,
+                            "active_profile_id": PROFILE
+                        }}),
+                    ),
+                )
+                .await;
+
+                let third = read_request(&mut reader).await;
+                assert_eq!(third["method"], "permission/profile/set");
+                third_reply["id"] = third["id"].clone();
+                write_frame(&mut writer, third_reply).await;
+                (reader, writer)
+            });
+
+            let result = driver
+                .open(SESSION, PROFILE, CWD, Permissions::WorkspaceWrite)
+                .await;
+            let _peer_streams = peer.await.unwrap();
+            assert_eq!(result, Err(expected_error));
+            assert_eq!(driver.phase(), Phase::Closed);
+            assert_eq!(driver.session_id(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn open_fails_immediately_on_non_unknown_session_refusal_without_opening() {
+        for (code, kind) in [(-32040, None), (-32100, Some("permission_denied"))] {
+            let (mut driver, mut reader, mut writer) = ready_driver();
+            let peer = tokio::spawn(async move {
+                let first = read_request(&mut reader).await;
+                assert_eq!(first["method"], "permission/profile/set");
+                write_frame(&mut writer, err_response(first["id"].as_str().unwrap(), code, kind))
+                    .await;
+                let mut trailing = String::new();
+                let extra = reader.read_line(&mut trailing).await.unwrap();
+                assert_eq!(extra, 0, "must not send session/open after non-unknown_session refusal");
+            });
+
+            let result = driver
+                .open(SESSION, PROFILE, CWD, Permissions::WorkspaceWrite)
+                .await;
+            assert_eq!(result, Err(Error::Refused(code)));
+            assert_eq!(driver.phase(), Phase::Closed);
+            assert_eq!(driver.session_id(), None);
+            drop(driver);
+            peer.await.unwrap();
+        }
     }
 }
 

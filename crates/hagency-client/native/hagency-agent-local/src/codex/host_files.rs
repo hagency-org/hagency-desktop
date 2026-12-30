@@ -6,7 +6,7 @@ use hagency_runtime::codex::tree::TurnTree;
 
 mod cache;
 
-type Decision = Pin<Box<dyn Future<Output = bool> + Send>>;
+type Decision = Pin<Box<dyn Future<Output = ApprovalOutcome> + Send>>;
 struct Waiting {
     answer: Answer,
     decision: Decision,
@@ -20,7 +20,7 @@ pub(super) struct Answer {
     call: String,
     digest: String,
     prepared: PreparedCall,
-    allowed: bool,
+    decision: ApprovalOutcome,
 }
 impl Calls {
     pub fn contains(&self, call: &str) -> bool {
@@ -42,37 +42,29 @@ impl Calls {
         }
         self.1.insert(answer.call.clone());
         let (decision, receiver) = oneshot::channel();
-        let offered = queue
-            .sender
-            .try_send(PendingApproval {
-                proposal: answer.prepared.proposal().clone(),
-                decision,
-            })
-            .is_ok();
+        let _ = queue.sender.try_send(PendingApproval {
+            proposal: answer.prepared.proposal().clone(),
+            decision,
+        });
         let dispatch = dispatch.to_owned();
         let execution = execution.to_owned();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
         let decision = Box::pin(async move {
-            offered
-                && matches!(
-                    tokio::time::timeout_at(deadline, receiver).await,
-                    Ok(Ok(true))
-                )
-                && matches!(
-                    tokio::time::timeout(
-                        Duration::from_secs(5),
-                        gate.authorize(&dispatch, &execution)
-                    )
-                    .await,
-                    Ok(true)
-                )
+            let answer = owner_answer(deadline, receiver).await;
+            if answer == ApprovalOutcome::Approved && !matches!(
+                tokio::time::timeout(Duration::from_secs(5), gate.authorize(&dispatch, &execution)).await,
+                Ok(true)
+            ) {
+                return ApprovalOutcome::Denied;
+            }
+            answer
         });
         self.0
             .insert(answer.id.to_string(), Waiting { answer, decision });
         Ok(())
     }
     pub async fn next(&mut self) -> Answer {
-        let (key, allowed) = std::future::poll_fn(|cx| {
+        let (key, decision) = std::future::poll_fn(|cx| {
             for (key, wait) in &mut self.0 {
                 if let std::task::Poll::Ready(value) = wait.decision.as_mut().poll(cx) {
                     return std::task::Poll::Ready((key.clone(), value));
@@ -82,7 +74,7 @@ impl Calls {
         })
         .await;
         let mut answer = self.0.remove(&key).expect("original host file wait").answer;
-        answer.allowed = allowed;
+        answer.decision = decision;
         answer
     }
     pub fn withdraw(&mut self, params: &Value) {
@@ -96,6 +88,9 @@ impl Calls {
     }
 }
 impl Answer {
+    pub fn timed_out(&self) -> bool {
+        self.decision == ApprovalOutcome::TimedOut
+    }
     pub fn active(&self, tree: &TurnTree) -> bool {
         tree.is_active(&self.thread, &self.turn)
     }
@@ -398,7 +393,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                     call: call.into(),
                     digest,
                     prepared,
-                    allowed: false,
+                    decision: ApprovalOutcome::Denied,
                 },
                 gate,
                 dispatch, execution,
@@ -426,7 +421,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
             .workspace
             .as_mut()
             .ok_or(Error::Protocol("host workspace withdrawn"))?;
-        let result = if answer.allowed
+        let result = if answer.timed_out() {
+            failure("host_file_unanswered")
+        } else if answer.decision == ApprovalOutcome::Approved
             && ledger
                 .approve_tool(owner, answer.prepared.proposal(), now())
                 .is_ok()
@@ -602,6 +599,25 @@ mod tests {
             "codex-thread","turn",&queue).await.unwrap();
         assert_eq!(response(&mut peer).await["result"]["success"], false);
     }
+    #[tokio::test(start_paused = true)]
+    async fn expired_host_file_approval_is_unanswered_and_never_writes() {
+        let (_temp, mut ledger, scope, mut session, _peer, root, _) = fixture(ToolPolicy::AskOwner);
+        let (queue, mut incoming) = approval_queue(1).unwrap();
+        let mut waiting = Calls::default();
+        session.host_file_offer(
+            &mut ledger, "@alice:test", &scope, "dispatch", "execution",
+            &request(1, "answer.txt"), "codex-thread", "turn", &queue, &mut waiting,
+        ).await.unwrap();
+        let pending = incoming.recv().await.unwrap();
+        tokio::time::advance(Duration::from_secs(300)).await;
+        let answer = waiting.next().await;
+        assert!(answer.timed_out());
+        assert!(pending.is_closed());
+        let reply = session.host_file_response(&mut ledger, "@alice:test", answer).unwrap();
+        assert_eq!(reply["result"]["contentItems"][0]["text"], "host_file_unanswered");
+        assert!(!root.join("answer.txt").exists());
+    }
+
     #[tokio::test]
     async fn waiting_host_file_is_withdrawable_and_duplicate_ready_call_cannot_ask_twice() {
         for withdraw in [false, true] {

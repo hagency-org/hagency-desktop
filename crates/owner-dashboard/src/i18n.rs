@@ -81,8 +81,8 @@ messages! {
     ConnectingTitle => "Connecting to hosting service…", "正在连接托管服务…";
     ConnectingBody => "Your Agents keep running in the background while this window opens.", "窗口打开期间，你的 Agent 会继续在后台运行。";
     DaemonAbsentTitle => "Hosting service isn't running", "托管服务未运行";
-    UnsupportedPlatformTitle => "Background hosting is available on macOS", "后台托管目前支持 macOS";
-    UnsupportedPlatformBody => "On this platform Hagency hosts your resource pool while it is running. You can still chat with Agents hosted on another device.", "在此平台上，Hagency 运行期间会托管你的资源池。你仍可与其他设备托管的 Agent 聊天。";
+    UnsupportedPlatformTitle => "Hosting is macOS-only for now", "托管服务目前仅支持 macOS";
+    UnsupportedPlatformBody => "Background hosting is macOS-only for now and isn't available on Windows or Linux. You can still use Hagency Desktop here and chat with Agents hosted on another device.", "后台托管服务目前仅支持 macOS，暂不支持 Windows 和 Linux。你仍可在此使用 Hagency Desktop，并与托管在其他设备上的 Agent 聊天。";
     DaemonAbsentBody => "The background service that hosts your resource pool isn't running on this Mac. Start it to keep your rented Agents working.", "这台 Mac 上托管资源池的后台服务未运行。启动后，出租的 Agent 才能继续工作。";
     IncompatibleTitle => "Update required", "需要更新";
     AuthExpiredTitle => "Sign-in needed", "需要重新登录";
@@ -110,6 +110,12 @@ messages! {
     StateStoppedBody => "Your resources and settings are saved. Resume hosting when you are ready.", "资源和设置已保留，您可以随时恢复托管。";
     StateOfflineTitle => "Hosting is offline", "托管离线";
     StateOfflineBody => "The Hagency server can't be reached. Work resumes when the connection returns.", "无法连接 Hagency 服务器。连接恢复后会继续工作。";
+    LocalReleaseTitle => "This window is handing off hosting", "此窗口正在交接托管";
+    LocalReleaseBody => "This Hagency window is finishing active tasks and releasing hosting data. Background hosting will start automatically. Your tasks and credentials are kept.", "此 Hagency 窗口正在完成当前任务并释放托管数据。后台托管随后会自动启动，已有任务和凭据都会保留。";
+    OtherWindowTitle => "Another Hagency window is using this account", "另一个 Hagency 窗口正在使用此账号";
+    OtherWindowBody => "Wait for tasks in the other window on this Mac to finish, or close that window to release the hosting data. We’ll check again automatically. Your tasks and credentials are kept.", "本机另一个 Hagency 窗口正在使用此账号的托管数据。请等待任务完成，或关闭那个窗口。系统会自动重试，已有任务和凭据都会保留。";
+    OldDaemonTitle => "An earlier hosting process is still running", "旧的后台托管进程仍在运行";
+    OldDaemonBody => "An earlier background process is using the hosting data. Choose Take over hosting to switch to this app’s service and keep your tasks and credentials.", "旧的后台托管进程仍占用托管数据。点击「接管本机托管」切换到当前应用的服务，已有任务和凭据都会保留。";
     StateOwnerHandoffTitle => "Waiting to take over hosting", "正在等待接管托管";
     StateOwnerHandoffBody => "Another Hagency process still holds this computer’s hosting data. Hosting retries when it is released. Choose Take over hosting to stop the leftover background hosting process and switch to this app’s service. If another Hagency window is open, close it.", "另一个 Hagency 进程仍在使用本机托管数据，释放后托管会自动重试。可直接点击「接管本机托管」，停止残留的后台托管进程并切换为当前应用的服务；若开了另一个 Hagency 窗口，请关闭该窗口。";
     TakeOverHosting => "Take over hosting", "接管本机托管";
@@ -227,7 +233,7 @@ messages! {
     SetupTitle => "Set up background hosting", "设置后台托管";
     SetupBody => "Hagency hosts your resource pool with a background service on this Mac, so your rented Agents keep working while Hagency is closed. Setup opens your browser once to sign this Mac in.", "Hagency 通过这台 Mac 上的后台服务托管你的资源池，关闭 Hagency 后出租的 Agent 仍能继续工作。设置时会打开一次浏览器，为这台 Mac 登录。";
     SetupReplaceTitle => "Set up hosting again", "重新设置托管";
-    SetupReplaceBody => "An earlier hosting sign-in on this Mac uses a different resource folder. Setting up again signs it out and hosts this account's resources.", "这台 Mac 上较早的托管登录使用了另一个资源目录。重新设置会退出该登录，并托管此账号的资源。";
+    SetupReplaceBody => "This Mac has no resource folder registered for this account, or the folder differs from the earlier hosting setup. Setting up again signs out the previous hosting session.", "此账号在这台 Mac 上尚未登记资源目录，或登记的目录与之前的托管设置不一致。重新设置会退出之前的托管登录。";
     SetupOtherOwnerTitle => "Check the enrollment identity", "请核对托管登记身份";
     SetupOtherOwnerBody => "The enrollment for this account has a different identity. Check the homeserver and full Matrix ID before continuing.", "当前账号的托管登记身份不匹配。请核对服务器地址和完整 Matrix ID 后再继续。";
     SetupPreparing => "Preparing hosting setup…", "正在准备托管设置…";
@@ -454,6 +460,8 @@ pub mod phrase {
             ("daemon_other_owner_enrolled" | "matrix_account_mismatch", true) => "托管登记与当前账号身份不匹配。请核对服务器地址和完整 Matrix ID。",
             ("daemon_logout_pending", false) => "The previous sign-out is still finishing. Keep Hagency connected until it completes, then retry.",
             ("daemon_logout_pending", true) => "上次退出尚未完成。请保持 Hagency 连接直到完成，然后重试。",
+            ("daemon_enrollment_draining", false) => "The previous sign-in is still finishing. Wait a moment and retry setup.",
+            ("daemon_enrollment_draining", true) => "上次登录仍在收尾，请稍后重试设置。",
             ("setup_timed_out", false) => "Setup timed out. Check the server connection, then retry.",
             ("setup_timed_out", true) => "设置超时。请检查服务器连接后重试。",
             ("daemon_sign_in_cancelled" | "daemon_enrollment_cancelled" | "daemon_enrollment_detached", false) => "Sign-in was cancelled or expired. Retry when you are ready to finish it in your browser.",

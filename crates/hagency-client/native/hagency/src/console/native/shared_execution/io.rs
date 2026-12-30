@@ -558,8 +558,8 @@ impl Io {
         ask_again(|error: &NativeError| self.transient(error), |_: &P| None, || false, until, first, next, step).await
     }
     /// `asked_again` for a driver that renews the lease beside these
-    /// exchanges: the Claude and Octos drivers poll, bind, acknowledge and
-    /// take the context inside `claude_run::authority::Active::wait`. Each
+    /// exchanges. Claude, Antigravity and Octos use `Active::wait_for_intake`
+    /// for poll, binding, ACK and context. Each
     /// renewal moves the lease's epoch, and the server takes these exchanges
     /// only under the epoch in force (`shared_activity_expired_or_changed`).
     /// So one is refused when a renewal is applied while it is under way.
@@ -709,6 +709,65 @@ impl Io {
 }
 
 pub(super) const RETRY_GAP: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Trace a local renewal even when the enclosing lease timer drops its
+/// future. Never log the authority token, the message or the reply body.
+pub(super) struct RenewalTrace {
+    command_id: String,
+    from_epoch: u64,
+    until: Instant,
+    began: Instant,
+    phase: &'static str,
+}
+
+impl RenewalTrace {
+    pub(super) fn new(authority: &SharedActivityRef, until: Instant) -> Self {
+        Self {
+            command_id: authority.runtime_command_id.clone(),
+            from_epoch: authority.epoch,
+            until,
+            began: Instant::now(),
+            phase: "proof",
+        }
+    }
+
+    pub(super) fn mark(&mut self, phase: &'static str) {
+        self.phase = phase;
+        tracing::debug!(
+            command_id = %self.command_id,
+            from_epoch = self.from_epoch,
+            phase,
+            elapsed_ms = self.began.elapsed().as_millis() as u64,
+            old_lease_left_ms = self.until.saturating_duration_since(Instant::now()).as_millis() as u64,
+            "Shared activity renewal progress"
+        );
+    }
+}
+
+impl Drop for RenewalTrace {
+    fn drop(&mut self) {
+        if self.phase == "applied" {
+            return;
+        }
+        if Instant::now() >= self.until {
+            tracing::warn!(
+                command_id = %self.command_id,
+                from_epoch = self.from_epoch,
+                phase = self.phase,
+                elapsed_ms = self.began.elapsed().as_millis() as u64,
+                "Shared activity renewal reached the local deadline before application"
+            );
+        } else {
+            tracing::debug!(
+                command_id = %self.command_id,
+                from_epoch = self.from_epoch,
+                phase = self.phase,
+                elapsed_ms = self.began.elapsed().as_millis() as u64,
+                "Shared activity renewal ended before local application"
+            );
+        }
+    }
+}
 
 /// Whether the wall clock says that a lease ending at `wall_end_ms` has
 /// ended. It is the clock the store judges the lease by
@@ -1395,6 +1454,17 @@ pub(super) fn lease_end(
         authority_end,
         wall_now_ms,
     )?;
+    let now = Instant::now();
+    tracing::debug!(
+        command_id = %lease.authority.runtime_command_id,
+        epoch = lease.authority.epoch,
+        server_remaining_ms = lease.expires_at_ms.saturating_sub(observed),
+        elapsed_ms = now.saturating_duration_since(started).as_millis() as u64,
+        authority_left_ms = authority_end.saturating_duration_since(now).as_millis() as u64,
+        wall_left_ms = wall_end_ms.saturating_sub(wall_now_ms),
+        effective_left_ms = end.saturating_duration_since(now).as_millis() as u64,
+        "Shared activity lease bounds before application"
+    );
     lease.expires_at_ms = wall_end_ms;
     Ok(end)
 }

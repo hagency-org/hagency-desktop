@@ -28,7 +28,7 @@ fn server(owner_direct: Result<Value, &'static str>) -> Server {
     Server { log: Mutex::new(vec![]), owner_direct }
 }
 fn spec() -> SimpleAgentSpec {
-    SimpleAgentSpec { name: "dan-agent".into(), runtime: Runtime::Codex, model: None, workspace_root: None, reservation: 0, daily_budget: DAILY_TOKEN_BUDGET, high_risk: HIGH_RISK_DENY, reasoning_effort: None }
+    SimpleAgentSpec { name: "dan-agent".into(), runtime: Runtime::Codex, model: None, credential_ref: None, workspace_root: None, reservation: 0, daily_budget: DAILY_TOKEN_BUDGET, high_risk: HIGH_RISK_DENY, reasoning_effort: None }
 }
 fn created(server: &Server) -> bool {
     server.log.lock().unwrap().iter().any(|c| matches!(c, Command::CreateAgent { .. }))
@@ -200,4 +200,28 @@ fn only_an_unassigned_or_own_creating_agent_may_be_finished_by_name() {
     assert!(!may_finish_by_name(&json!({"state":"active","executionDeviceId":"d"}), Some("d")));
     assert!(!may_finish_by_name(&json!({"state":"suspended"}), None));
     assert!(!may_finish_by_name(&json!({"state":"retiring"}), None));
+}
+
+#[tokio::test]
+async fn login_and_reads_overlap_but_failed_login_wins_before_any_write() {
+    struct Failing(tokio::sync::Barrier);
+    impl CommandExecutor for Failing {
+        fn execute(&self, command: Command) -> CommandFuture<'_> {
+            Box::pin(async move {
+                let code = match command {
+                    Command::Provider { action: ProviderAction::UseLocal } => "login_failed",
+                    Command::Projects | Command::Agents => "read_failed",
+                    _ => panic!("unexpected write or follow-up"),
+                };
+                self.0.wait().await;
+                Err(failure(code))
+            })
+        }
+    }
+    let progress = Arc::new(SetupProgress::default());
+    let result = tokio::time::timeout(Duration::from_secs(2), create_simple_agent_tracked(
+        &Failing(tokio::sync::Barrier::new(3)), &spec(), progress.clone(),
+    )).await.unwrap();
+    assert_eq!(result.unwrap_err().code, "login_failed");
+    assert_eq!(progress.last_failed_step(), Some("use-local-login"));
 }

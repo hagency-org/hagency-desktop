@@ -19,7 +19,16 @@
 use crate::persistence::space_graph::{SavedSpace, SavedSpaceGraph};
 use super::room_filter_bubbles::{BubbleSelection, BubbleFilters, RoomFilterBubblesAction};
 use crate::sliding_sync::UserPowerLevels;
-use std::{cell::RefCell, collections::{HashMap, HashSet, VecDeque, hash_map::Entry}, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::{VecDeque, hash_map::Entry},
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use crossbeam_queue::SegQueue;
 use makepad_widgets::*;
 use matrix_sdk_ui::spaces::room_list::SpaceRoomListPaginationState;
@@ -34,7 +43,7 @@ use crate::{
     logout::logout_confirm_modal::LogoutAction,
     room::{
         FetchedRoomAvatar,
-        room_display_filter::{RoomDisplayFilter, RoomDisplayFilterBuilder, RoomFilterCriteria, SortFn},
+        room_display_filter::{RoomDisplayFilter, RoomDisplayFilterBuilder, RoomFilterCriteria, SnapshotJoinedRoom, SortFn},
     },
     sliding_sync::BlockedUsersUpdated,
     shared::{
@@ -64,7 +73,7 @@ thread_local! {
     /// because the backend doesn't need to track any info about them.
     ///
     /// This must only be accessed by the main UI thread.
-    static ALL_INVITED_ROOMS: Rc<RefCell<HashMap<OwnedRoomId, InvitedRoomInfo>>> = Rc::new(RefCell::new(HashMap::new()));
+    static ALL_INVITED_ROOMS: Rc<RefCell<HashMap<OwnedRoomId, InvitedRoomInfo>>> = Rc::new(RefCell::new(HashMap::default()));
 }
 
 /// Returns a reference to the list of all invited rooms.
@@ -82,6 +91,7 @@ pub fn get_invited_rooms(_cx: &mut Cx) -> Rc<RefCell<HashMap<OwnedRoomId, Invite
 /// which isn't used, but acts as a guarantee that this function
 /// must only be called by the main UI thread.
 pub fn clear_all_invited_rooms(_cx: &mut Cx) {
+    ROOM_UPDATES_SIGNALED.swap(false, Ordering::SeqCst);
     while PENDING_ROOM_UPDATES.pop().is_some() {}
     ALL_INVITED_ROOMS.with(|rooms| {
        rooms.borrow_mut().clear();
@@ -113,13 +123,13 @@ script_mod! {
         align: Align{ x: 0.5, y: 0.5 }
         padding: 15.0,
 
-        loading_spinner := LoadingSpinner {
+        loading_spinner := PacedLoadingSpinner {
             visible: false,
             width: 20,
             height: 20,
             draw_bg +: {
                 color: (RBX_ACCENT)
-                border_size: 3.0
+                stroke_width: 3.0
             }
         }
 
@@ -137,6 +147,7 @@ script_mod! {
     }
 
     mod.widgets.RoomsList = #(RoomsList::register_widget(vm)) {
+        new_batch: true
         width: Fill, height: Fill
         flow: Down
         cursor: MouseCursor.Default,
@@ -146,6 +157,7 @@ script_mod! {
         list := PortalList {
             scroll_bar: mod.widgets.ChatListScrollBar {}
             keep_invisible: false,
+            reuse_items: true,
             // Nothing here listens for scroll position changes.
             emit_scroll_actions: false,
             auto_tail: false,
@@ -270,12 +282,26 @@ pub enum RoomsListUpdate {
     /// The background space service is now listening for requests,
     /// and the sender-side channel endpoint is included.
     SpaceRequestSender(UnboundedSender<SpaceRequest>),
+    /// Record or update the display name of a known joined space or subspace.
+    UpsertSpaceName {
+        space_id: OwnedRoomId,
+        name: String,
+    },
+    /// Remove a left/banned space's cached display name.
+    RemoveSpaceName {
+        space_id: OwnedRoomId,
+    },
+    /// Clear cached space display names before repopulating for a session.
+    ClearSpaceNames,
     RestoreSpaceGraph { user_id: OwnedUserId, epoch: u64, graph: SavedSpaceGraph },
     /// Update the ordering of rooms based on the given diff.
     RoomOrderUpdate(VecDiff<OwnedRoomId>),
 }
 
 static PENDING_ROOM_UPDATES: SegQueue<RoomsListUpdate> = SegQueue::new();
+/// Edge-triggered coalescing flag for `PENDING_ROOM_UPDATES`: collapses bursts
+/// of background pushes into a single `SignalToUI::set_ui_signal()` wakeup.
+static ROOM_UPDATES_SIGNALED: AtomicBool = AtomicBool::new(false);
 
 /// Room-list batches in progress hold this for reading; the UI drains the queue only
 /// when it can take it for writing. One SDK batch moves a room as a Remove and then
@@ -291,6 +317,9 @@ impl Drop for RoomsListBatch {
         // Released first: the UI woken here must be able to drain.
         drop(self.0.take());
         if !PENDING_ROOM_UPDATES.is_empty() {
+            // A signal fired while this batch held the lock may have returned early
+            // without clearing `ROOM_UPDATES_SIGNALED`; always raise a fresh signal.
+            ROOM_UPDATES_SIGNALED.store(true, Ordering::SeqCst);
             SignalToUI::set_ui_signal();
         }
     }
@@ -301,10 +330,12 @@ pub async fn hold_rooms_list_updates() -> RoomsListBatch {
 }
 
 /// Enqueue a new room update for the list of all rooms
-/// and signals the UI that a new update is available to be handled.
+/// and signals the UI on the empty -> non-empty edge.
 pub fn enqueue_rooms_list_update(update: RoomsListUpdate) {
     PENDING_ROOM_UPDATES.push(update);
-    SignalToUI::set_ui_signal();
+    if !ROOM_UPDATES_SIGNALED.swap(true, Ordering::SeqCst) {
+        SignalToUI::set_ui_signal();
+    }
 }
 
 /// What an accepted invite turned into, which decides which screen replaces
@@ -401,6 +432,7 @@ pub struct JoinedRoomInfo {
     pub tags: Tags,
     /// A preview of the latest message in this room.
     pub latest: Option<LatestEventPreview>,
+    pub(crate) times: super::rooms_list_entry::RowTimes,
     /// The avatar for this room: either an array of bytes holding the avatar image
     /// or a string holding the first Unicode character of the room name.
     pub room_avatar: FetchedRoomAvatar,
@@ -413,9 +445,9 @@ pub struct JoinedRoomInfo {
     pub is_direct: bool,
     /// Whether this room is tombstoned (shut down and replaced with a successor room).
     pub is_tombstoned: bool,
-
-    // TODO: we could store the parent chain(s) of this room, i.e., which spaces
-    //       they are children of. One room can be in multiple spaces.
+    /// Display names of known joined Spaces directly containing this room,
+    /// ordered by relevance (closest subspace first when viewing a parent Space).
+    pub parent_space_names: Vec<String>,
 }
 
 /// UI-related info about a room that the user has been invited to.
@@ -446,6 +478,8 @@ pub struct InvitedRoomInfo {
     pub is_direct: bool,
     /// Whether this is an invite to a space rather than a regular room.
     pub is_space: bool,
+    /// Display names of known joined Spaces directly containing this invited room.
+    pub parent_space_names: Vec<String>,
 }
 
 /// Info about the user who invited us to a room.
@@ -513,8 +547,73 @@ struct GeneratedDisplayedRooms {
     direct_unread_messages: u64,
 }
 
+// Resolve UI strings when drawn so switching languages also updates an idle list.
+#[derive(Default)]
+enum RoomListStatus {
+    #[default]
+    Loading,
+    Waiting,
+    Message(String),
+    Count { filtered: bool, in_space: bool, count: usize },
+}
+
+impl RoomListStatus {
+    fn text(&self) -> std::borrow::Cow<'_, str> {
+        use crate::i18n::tr;
+        let (in_space, filtered, count) = match self {
+            Self::Loading => return tr("Loading rooms...").into(),
+            Self::Waiting => return tr("Loading rooms (waiting for homeserver)...").into(),
+            Self::Message(message) => return message.as_str().into(),
+            Self::Count { in_space, filtered, count } => (*in_space, *filtered, *count),
+        };
+        let template = match (in_space, filtered, count) {
+            (false, false, 0) => "No joined or invited rooms found.",
+            (false, false, 1) => "Loaded 1 room.",
+            (false, false, _) => "Loaded {n} rooms.",
+            (false, true, 0) => "No matching rooms found.",
+            (false, true, 1) => "Found 1 matching room.",
+            (false, true, _) => "Found {n} matching rooms.",
+            (true, false, 0) => "No joined or invited rooms found in this space.",
+            (true, false, 1) => "Loaded 1 room in this space.",
+            (true, false, _) => "Loaded {n} rooms in this space.",
+            (true, true, 0) => "No matching rooms found in this space.",
+            (true, true, 1) => "Found 1 matching room in this space.",
+            (true, true, _) => "Found {n} matching rooms in this space.",
+        };
+        if count < 2 {
+            tr(template).into()
+        } else {
+            crate::i18n::format(template, &[("n", count.to_string())]).into()
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn room_list_status_follows_language_changes() {
+    use crate::i18n::{Language, set_language};
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    let empty = RoomListStatus::Count { filtered: false, in_space: false, count: 0 };
+    let single = RoomListStatus::Count { filtered: true, in_space: true, count: 1 };
+    let many = RoomListStatus::Count { filtered: true, in_space: false, count: 3 };
+    let message = RoomListStatus::Message("Server {n}".into());
+    let original = crate::i18n::language();
+    set_language(&mut cx, Language::Chinese).unwrap();
+    assert_eq!(empty.text(), "暂无已加入或受邀加入的聊天室。");
+    assert_eq!(single.text(), "当前空间内找到 1 个匹配的聊天室。");
+    assert_eq!(many.text(), "找到 3 个匹配的聊天室。");
+    assert_eq!(message.text(), "Server {n}");
+    set_language(&mut cx, Language::English).unwrap();
+    assert_eq!(empty.text(), "No joined or invited rooms found.");
+    assert_eq!(single.text(), "Found 1 matching room in this space.");
+    assert_eq!(many.text(), "Found 3 matching rooms.");
+    set_language(&mut cx, original).unwrap();
+}
+
 #[derive(Script, Widget)]
 pub struct RoomsList {
+    #[rust] time_refresh: Timer,
+    #[rust] time_language: Option<crate::i18n::Language>,
     #[deref] view: View,
 
     /// The list of all rooms that the user has been invited to.
@@ -547,6 +646,8 @@ pub struct RoomsList {
     #[rust] space_map: HashMap<OwnedRoomId, SpaceMapValue>,
     #[rust] saved_space_graph: SavedSpaceGraph,
     #[rust] space_graph_owner: Option<(OwnedUserId, u64)>,
+    /// Live display names for known joined top-level spaces and subspaces.
+    #[rust] space_names: HashMap<OwnedRoomId, String>,
 
     /// Rooms that are explicitly hidden and should never be shown in the rooms list.
     #[rust] hidden_rooms: HashSet<OwnedRoomId>,
@@ -590,9 +691,10 @@ pub struct RoomsList {
 
     /// A membership cache for applying unread-count deltas without scanning either displayed list.
     #[rust] displayed_joined_room_ids: HashSet<OwnedRoomId>,
+    #[rust] mobile_order: Vec<OwnedRoomId>,
 
     /// The latest status message that should be displayed in the bottom status label.
-    #[rust] status: String,
+    #[rust] status: RoomListStatus,
 
     /// The currently-selected room.
     #[rust] current_active_room: Option<SelectedRoom>,
@@ -612,6 +714,7 @@ impl ScriptHook for RoomsList {
         self.invited_rooms = ALL_INVITED_ROOMS.with(Rc::clone);
         // Updates queued before this list existed missed their signal, so we raise another one.
         if !PENDING_ROOM_UPDATES.is_empty() {
+            ROOM_UPDATES_SIGNALED.store(true, Ordering::SeqCst);
             SignalToUI::set_ui_signal();
         }
     }
@@ -622,24 +725,44 @@ impl ScriptHook for RoomsList {
 ///
 /// ## Arguments
 /// 1. `self: &RoomsList`: an immutable reference to the `RoomsList` widget struct.
-/// 2. `room_id: &OwnedRoomId`: an immutable reference to the room's ID.
-/// 3. `room: &dyn impl FilterableRoom`: an immutable reference to the room info,
+/// 2. `hidden`: the current account’s hidden rooms for this batch.
+/// 3. `room_id: &OwnedRoomId`: an immutable reference to the room's ID.
+/// 4. `room: &dyn impl FilterableRoom`: an immutable reference to the room info,
 ///     which must implement the [`FilterableRoom`] trait.
 macro_rules! should_display_room {
-    ($self:expr, $room_id:expr, $room:expr) => {
-        should_display_room!($self, $room_id, $room, $self.selected_space.as_ref()
+    ($self:expr, $hidden:expr, $room_id:expr, $room:expr) => {
+        should_display_room!($self, $hidden, $room_id, $room, $self.selected_space.as_ref()
             .is_none_or(|space| $self.is_room_indirectly_in_space(space.room_id(), $room_id)))
     };
-    // 4. `in_space: bool`: whether the room is in the selected space, if any.
-    ($self:expr, $room_id:expr, $room:expr, $in_space:expr) => {
+    // 5. `in_space: bool`: whether the room is in the selected space, if any.
+    ($self:expr, $hidden:expr, $room_id:expr, $room:expr, $in_space:expr) => {
         !$self.hidden_rooms.contains($room_id)
-            && (!$self.display_filter.is_none() || !super::chat_actions::is_hidden($room_id))
+            && (!$self.display_filter.is_none() || !$hidden.contains($room_id))
             && ($self.display_filter)($room)
             && $self.bubble_selection.matches($room, $self.show_invites_in_unread_filters)
             && $in_space
     };
 }
 
+
+fn flat_room_order(invited: &[OwnedRoomId], order: &VecDeque<OwnedRoomId>, joined: &HashSet<OwnedRoomId>) -> Vec<OwnedRoomId> {
+    invited.iter().chain(order.iter().filter(|id| joined.contains(*id))).cloned().collect()
+}
+
+#[cfg(test)]
+#[test]
+fn flat_order_keeps_invites_first_and_tracks_filtered_moves() {
+    let invite = ruma::room_id!("!invite:test").to_owned();
+    let a = ruma::room_id!("!a:test").to_owned();
+    let b = ruma::room_id!("!b:test").to_owned();
+    let mut order = VecDeque::from([b.clone(), invite.clone(), a.clone()]);
+    let joined: HashSet<_> = [a.clone(), b.clone()].into_iter().collect();
+    assert_eq!(flat_room_order(std::slice::from_ref(&invite), &order, &joined), [invite, b.clone(), a.clone()]);
+    order.rotate_right(1);
+    assert_eq!(flat_room_order(&[], &order, &joined), [a.clone(), b]);
+    let only_a: HashSet<_> = [a.clone()].into_iter().collect();
+    assert_eq!(flat_room_order(&[], &order, &only_a), [a]);
+}
 
 impl RoomsList {
     /// Returns whether the homeserver has finished syncing all of the rooms
@@ -777,12 +900,26 @@ impl RoomsList {
     fn handle_rooms_list_updates(&mut self, cx: &mut Cx) {
         // A batch in progress signals again when it ends.
         let Ok(drain) = ROOM_LIST_BATCHES.try_write() else { return };
+        if !ROOM_UPDATES_SIGNALED.load(Ordering::Acquire) && PENDING_ROOM_UPDATES.is_empty() {
+            return;
+        }
+        ROOM_UPDATES_SIGNALED.swap(false, Ordering::SeqCst);
         let mut num_updates: usize = 0;
+        if PENDING_ROOM_UPDATES.is_empty() { return; }
+        let mut hidden = super::chat_actions::hidden_rooms();
+        let mut order_changed = false;
         let mut needs_sort = false;
         let mut searchable_metadata_changed = false;
         let mut did_invited_rooms_change = false;
         while let Some(update) = PENDING_ROOM_UPDATES.pop() {
             num_updates += 1;
+            order_changed |= matches!(&update,
+                RoomsListUpdate::AddInvitedRoom(_) | RoomsListUpdate::AddJoinedRoom(_)
+                | RoomsListUpdate::RemoveRoom { .. } | RoomsListUpdate::ClearRooms
+                | RoomsListUpdate::UpdateIsDirect { .. } | RoomsListUpdate::UpdateIsSpace { .. }
+                | RoomsListUpdate::Tags { .. } | RoomsListUpdate::TombstonedRoom { .. }
+                | RoomsListUpdate::HideRoom { .. } | RoomsListUpdate::UpdateAliases { .. }
+                | RoomsListUpdate::UpdateRoomName { .. });
             match update {
                 RoomsListUpdate::UpdatePowerLevels {room_id, power_levels} => {
                     if let Some(room) = self.all_joined_rooms.get_mut(&room_id) {
@@ -797,9 +934,12 @@ impl RoomsList {
                         }
                     }
                 }
-                RoomsListUpdate::AddInvitedRoom(invited_room) => {
+                RoomsListUpdate::AddInvitedRoom(mut invited_room) => {
                     let room_id = invited_room.room_name_id.room_id().clone();
-                    let should_display = should_display_room!(self, &room_id, &invited_room);
+                    if !invited_room.is_space {
+                        invited_room.parent_space_names = self.compute_space_names_for_room(&room_id);
+                    }
+                    let should_display = should_display_room!(self, hidden, &room_id, &invited_room);
                     let _replaced = self.invited_rooms.borrow_mut().insert(room_id.clone(), invited_room);
                     did_invited_rooms_change = true;
                     if should_display && !self.displayed_invited_rooms.contains(&room_id) {
@@ -808,18 +948,23 @@ impl RoomsList {
                     self.update_status();
                     SignalToUI::set_ui_signal(); // signal the InviteScreen to update itself
                 }
-                RoomsListUpdate::AddJoinedRoom(joined_room) => {
+                RoomsListUpdate::AddJoinedRoom(mut joined_room) => {
                     if self.bubble_selection.active().contains(BubbleFilters::ModAdmin) && joined_room.user_power_levels.is_none() {
                         submit_async_request(MatrixRequest::GetRoomPowerLevels {room_id: joined_room.room_name_id.room_id().clone()});
                     }
                     if let Some(latest) = &joined_room.latest {
-                        super::chat_actions::observe(joined_room.room_name_id.room_id(), latest.timestamp.0.into());
+                        joined_room.times = super::rooms_list_entry::RowTimes::new(latest.timestamp);
+                        let id = joined_room.room_name_id.room_id();
+                        if hidden.contains(id) && super::chat_actions::observe(id, latest.timestamp.0.into()) {
+                            hidden.remove(id);
+                        }
                     }
                     let room_id = joined_room.room_name_id.room_id().clone();
+                    joined_room.parent_space_names = self.compute_space_names_for_room(&room_id);
                     let is_direct = joined_room.is_direct;
                     let num_unread_mentions = joined_room.num_unread_mentions;
                     let num_unread_messages = joined_room.num_unread_messages;
-                    let should_display = should_display_room!(self, &room_id, &joined_room);
+                    let should_display = should_display_room!(self, hidden, &room_id, &joined_room);
                     let replaced = self.all_joined_rooms.insert(room_id.clone(), joined_room);
                     if let Some(replaced) = replaced {
                         self.remove_displayed_joined_room(
@@ -872,7 +1017,7 @@ impl RoomsList {
                         let is_direct = room.is_direct;
                         let num_unread_mentions = room.num_unread_mentions;
                         let num_unread_messages = room.num_unread_messages;
-                        if should_display_room!(self, &room_id, room) {
+                        if should_display_room!(self, hidden, &room_id, room) {
                             self.add_displayed_joined_room(
                                 room_id,
                                 is_direct,
@@ -894,7 +1039,7 @@ impl RoomsList {
                             invited_room.canonical_alias = canonical_alias;
                             invited_room.alt_aliases = alt_aliases;
                             did_invited_rooms_change = true;
-                            let should_display = should_display_room!(self, &room_id, invited_room);
+                            let should_display = should_display_room!(self, hidden, &room_id, invited_room);
                             let pos_in_list = self.displayed_invited_rooms.iter()
                                 .position(|r| r == &room_id);
                             if should_display {
@@ -931,13 +1076,17 @@ impl RoomsList {
                     cx.action(InviteScreenAction::InviterInfoUpdated { room_id, inviter_info });
                 }
                 RoomsListUpdate::UpdateLatestEvent { room_id, latest } => {
-                    let restored = super::chat_actions::observe(&room_id, latest.timestamp.0.into());
+                    let restored = hidden.contains(&room_id) && super::chat_actions::observe(&room_id, latest.timestamp.0.into());
+                    if restored { hidden.remove(&room_id); }
                     if let Some(room) = self.all_joined_rooms.get_mut(&room_id) {
+                        if room.latest.as_ref().map(|e| e.timestamp) != Some(latest.timestamp) {
+                            room.times = super::rooms_list_entry::RowTimes::new(latest.timestamp);
+                        }
                         room.latest = Some(latest);
                     } else {
                         error!("Error: couldn't find room {room_id} to update latest event");
                     }
-                    if restored { self.update_displayed_rooms(cx, false); }
+                    if restored { self.update_with_hidden(cx, false, &hidden); }
                 }
                 RoomsListUpdate::UpdateNumUnreadMessages { room_id, is_marked_unread, unread_messages, unread_mentions } => {
                     let is_displayed = self.displayed_joined_room_ids.contains(&room_id);
@@ -981,13 +1130,20 @@ impl RoomsList {
                     cx.action(AppStateAction::RoomNameUpdated(new_room_name.clone()));
 
                     let room_id = new_room_name.room_id().clone();
+                    if self.space_names.contains_key(&room_id) || self.space_map.contains_key(&room_id) {
+                        let name = new_room_name.display().trim().to_owned();
+                        if !name.is_empty() && self.space_names.get(&room_id) != Some(&name) {
+                            self.space_names.insert(room_id.clone(), name);
+                            self.refresh_room_space_names();
+                        }
+                    }
                     // Try to update joined room first
                     if let Some(room) = self.all_joined_rooms.get_mut(&room_id) {
                         room.room_name_id = new_room_name;
                         let is_direct = room.is_direct;
                         let num_unread_mentions = room.num_unread_mentions;
                         let num_unread_messages = room.num_unread_messages;
-                        let should_display = should_display_room!(self, &room_id, room);
+                        let should_display = should_display_room!(self, hidden, &room_id, room);
                         if should_display {
                             self.add_displayed_joined_room(
                                 room_id,
@@ -1010,7 +1166,7 @@ impl RoomsList {
                         if let Some(invited_room) = invited_rooms.get_mut(&room_id) {
                             invited_room.room_name_id = new_room_name;
                             did_invited_rooms_change = true;
-                            let should_display = should_display_room!(self, &room_id, invited_room);
+                            let should_display = should_display_room!(self, hidden, &room_id, invited_room);
                             let pos_in_list = self.displayed_invited_rooms.iter()
                                 .position(|r| r == &room_id);
                             if should_display {
@@ -1037,7 +1193,7 @@ impl RoomsList {
                         room.is_direct = is_direct;
                         let num_unread_mentions = room.num_unread_mentions;
                         let num_unread_messages = room.num_unread_messages;
-                        let should_display = should_display_room!(self, &room_id, room);
+                        let should_display = should_display_room!(self, hidden, &room_id, room);
                         self.remove_displayed_joined_room(
                             &room_id,
                             was_direct,
@@ -1132,13 +1288,14 @@ impl RoomsList {
                     self.displayed_regular_rooms_unread_mentions = 0;
                     self.displayed_regular_rooms_unread_messages = 0;
                     self.displayed_joined_room_ids.clear();
+                    self.mobile_order.clear();
                     self.invited_rooms.borrow_mut().clear();
                     self.displayed_invited_rooms.clear();
                     did_invited_rooms_change = true;
                     self.update_status();
                 }
                 RoomsListUpdate::NotLoaded => {
-                    self.status = "Loading rooms (waiting for homeserver)...".to_string();
+                    self.status = RoomListStatus::Waiting;
                 }
                 RoomsListUpdate::LoadedRooms { max_rooms } => {
                     self.max_known_rooms = max_rooms;
@@ -1149,7 +1306,7 @@ impl RoomsList {
                         let is_direct = room.is_direct;
                         let num_unread_mentions = room.num_unread_mentions;
                         let num_unread_messages = room.num_unread_messages;
-                        let should_display = should_display_room!(self, &room_id, room);
+                        let should_display = should_display_room!(self, hidden, &room_id, room);
                         if should_display {
                             self.add_displayed_joined_room(
                                 room_id,
@@ -1172,7 +1329,7 @@ impl RoomsList {
                     }
                 }
                 RoomsListUpdate::Status { status } => {
-                    self.status = status;
+                    self.status = RoomListStatus::Message(status);
                 }
                 RoomsListUpdate::TombstonedRoom { room_id } => {
                     if let Some(room) = self.all_joined_rooms.get_mut(&room_id) {
@@ -1180,7 +1337,7 @@ impl RoomsList {
                         let is_direct = room.is_direct;
                         let num_unread_mentions = room.num_unread_mentions;
                         let num_unread_messages = room.num_unread_messages;
-                        let should_display = should_display_room!(self, &room_id, room);
+                        let should_display = should_display_room!(self, hidden, &room_id, room);
                         if should_display {
                             self.add_displayed_joined_room(
                                 room_id,
@@ -1254,7 +1411,40 @@ impl RoomsList {
                     }
                     self.saved_space_graph = graph;
                     self.space_graph_owner = Some((user_id, epoch));
-                    self.update_displayed_rooms(cx, false);
+                    self.refresh_room_space_names();
+                    self.update_with_hidden(cx, false, &hidden);
+                }
+                RoomsListUpdate::UpsertSpaceName { space_id, name } => {
+                    let trimmed = name.trim().to_owned();
+                    if !trimmed.is_empty() && self.space_names.get(&space_id) != Some(&trimmed) {
+                        self.space_names.insert(space_id, trimmed);
+                        if self.refresh_room_space_names() {
+                            searchable_metadata_changed = true;
+                        }
+                    } else {
+                        num_updates -= 1;
+                    }
+                }
+                RoomsListUpdate::RemoveSpaceName { space_id } => {
+                    let removed_name = self.space_names.remove(&space_id).is_some();
+                    let removed_map = self.space_map.remove(&space_id).is_some();
+                    if removed_name || removed_map {
+                        if self.refresh_room_space_names() {
+                            searchable_metadata_changed = true;
+                        }
+                    } else {
+                        num_updates -= 1;
+                    }
+                }
+                RoomsListUpdate::ClearSpaceNames => {
+                    if !self.space_names.is_empty() {
+                        self.space_names.clear();
+                        if self.refresh_room_space_names() {
+                            searchable_metadata_changed = true;
+                        }
+                    } else {
+                        num_updates -= 1;
+                    }
                 }
                 RoomsListUpdate::SpaceRequestSender(sender) => {
                     self.space_request_sender = Some(sender);
@@ -1310,16 +1500,25 @@ impl RoomsList {
                             self.all_known_rooms_order.truncate(length);
                             needs_sort = true;
                         }
+                        VecDiff::Reset { values } => {
+                            self.all_known_rooms_order = values.into();
+                            needs_sort = true;
+                        }
                     }
                 }
             }
+        }
+        if !PENDING_ROOM_UPDATES.is_empty() && !ROOM_UPDATES_SIGNALED.swap(true, Ordering::SeqCst) {
+            SignalToUI::set_ui_signal();
         }
         drop(drain);
         if (needs_sort && self.sort_fn.is_none())
             || (searchable_metadata_changed && self.display_filter.is_some())
             || (num_updates > 0 && !self.bubble_selection.is_empty())
         {
-            self.update_displayed_rooms(cx, false);
+            self.update_with_hidden(cx, false, &hidden);
+        } else if needs_sort || order_changed || (num_updates > 0 && self.sort_fn.is_some()) {
+            self.mobile_order = self.mobile_room_order();
         }
         if did_invited_rooms_change {
             enqueue_spaces_list_update(SpacesListUpdate::InvitedSpacesChanged);
@@ -1339,19 +1538,11 @@ impl RoomsList {
             + self.displayed_direct_rooms.len()
             + self.displayed_regular_rooms.len();
 
-        let mut text = match (self.display_filter.is_none() && self.bubble_selection.is_empty(), num_rooms) {
-            (true, 0)  => "No joined or invited rooms found".to_string(),
-            (true, 1)  => "Loaded 1 room".to_string(),
-            (true, n)  => crate::i18n::format("Loaded {n} rooms", &[("n", (n).to_string())]),
-            (false, 0) => "No matching rooms found".to_string(),
-            (false, 1) => "Found 1 matching room".to_string(),
-            (false, n) => crate::i18n::format("Found {n} matching rooms", &[("n", (n).to_string())]),
+        self.status = RoomListStatus::Count {
+            filtered: self.display_filter.is_some() || !self.bubble_selection.is_empty(),
+            in_space: self.selected_space.is_some(),
+            count: num_rooms,
         };
-        match self.selected_space.is_some() {
-            true => text.push_str(" in this space."),
-            false => text.push('.'),
-        };
-        self.status = text;
     }
 
     /// Updates the display filter and sort function based on the
@@ -1377,11 +1568,16 @@ impl RoomsList {
     /// If `false`, the scroll position is preserved, unless it exceeds the new list length,
     /// in which case the logic in `draw_walk()` will limit it to the max valid index.
     fn update_displayed_rooms(&mut self, cx: &mut Cx, reset_scroll: bool) {
-        let generated = self.generate_displayed_rooms();
+        self.update_with_hidden(cx, reset_scroll, &super::chat_actions::hidden_rooms());
+    }
+
+    fn update_with_hidden(&mut self, cx: &mut Cx, reset_scroll: bool, hidden: &std::collections::HashSet<OwnedRoomId>) {
+        let generated = self.generate_displayed_rooms(hidden);
         self.displayed_invited_rooms = generated.invited;
         self.displayed_regular_rooms = generated.regular;
         self.displayed_direct_rooms = generated.direct;
         self.displayed_joined_room_ids = generated.joined_room_ids;
+        self.mobile_order = self.mobile_room_order();
         self.displayed_regular_rooms_unread_mentions = generated.regular_unread_mentions;
         self.displayed_regular_rooms_unread_messages = generated.regular_unread_messages;
         self.displayed_direct_rooms_unread_mentions = generated.direct_unread_mentions;
@@ -1402,11 +1598,11 @@ impl RoomsList {
     ///
     /// If `self.sort_fn` is `Some`, the rooms are ordered based on that function.
     /// Otherwise, the rooms are ordered based on `self.all_known_rooms_order` (the default).
-    fn generate_displayed_rooms(&self) -> GeneratedDisplayedRooms {
+    fn generate_displayed_rooms(&self, hidden: &std::collections::HashSet<OwnedRoomId>) -> GeneratedDisplayedRooms {
         let mut new_displayed_invited_rooms = Vec::new();
         let mut new_displayed_regular_rooms = Vec::new();
         let mut new_displayed_direct_rooms = Vec::new();
-        let mut new_displayed_joined_room_ids = HashSet::new();
+        let mut new_displayed_joined_room_ids = HashSet::default();
         let mut regular_unread_mentions = 0_u64;
         let mut regular_unread_messages = 0_u64;
         let mut direct_unread_mentions = 0_u64;
@@ -1440,16 +1636,21 @@ impl RoomsList {
 
         // If a sort function was provided, use it.
         if let Some(sort_fn) = self.sort_fn.as_deref() {
+            let approval_counts = crate::hagency::pending_approvals::room_counts_snapshot();
             let mut filtered_joined_rooms = self.all_joined_rooms.iter()
-                .filter(|&(room_id, room)| should_display_room!(self, room_id, room, in_space(room_id)))
+                .filter(|&(room_id, room)| should_display_room!(self, hidden, room_id, room, in_space(room_id)))
                 .collect::<Vec<_>>();
-            filtered_joined_rooms.sort_by(|(_, room_a), (_, room_b)| sort_fn(*room_a, *room_b));
+            filtered_joined_rooms.sort_by(|(_, room_a), (_, room_b)| {
+                let a = SnapshotJoinedRoom { room: *room_a, pending_approvals: &approval_counts };
+                let b = SnapshotJoinedRoom { room: *room_b, pending_approvals: &approval_counts };
+                sort_fn(&a, &b)
+            });
             for (room_id, jr) in filtered_joined_rooms.into_iter() {
                 push_joined_room(room_id, jr)
             }
 
             let mut filtered_invited_rooms = invited_rooms_ref.iter()
-                .filter(|&(room_id, room)| should_display_room!(self, room_id, room, in_space(room_id)))
+                .filter(|&(room_id, room)| should_display_room!(self, hidden, room_id, room, in_space(room_id)))
                 .collect::<Vec<_>>();
             filtered_invited_rooms.sort_by(|(_, room_a), (_, room_b)| sort_fn(*room_a, *room_b));
             for (room_id, _ir) in filtered_invited_rooms.into_iter() {
@@ -1460,11 +1661,11 @@ impl RoomsList {
         else {
             for room_id in &self.all_known_rooms_order {
                 if let Some(jr) = self.all_joined_rooms.get(room_id) {
-                    if should_display_room!(self, room_id, jr, in_space(room_id)) {
+                    if should_display_room!(self, hidden, room_id, jr, in_space(room_id)) {
                         push_joined_room(room_id, jr);
                     }
                 } else if let Some(ir) = invited_rooms_ref.get(room_id) {
-                    if should_display_room!(self, room_id, ir, in_space(room_id))
+                    if should_display_room!(self, hidden, room_id, ir, in_space(room_id))
                         && !new_displayed_invited_rooms.contains(room_id)
                     {
                         new_displayed_invited_rooms.push(room_id.clone());
@@ -1489,16 +1690,20 @@ impl RoomsList {
     /// recency/favorite order and the current room filter. Desktop collapse state
     /// must never hide a conversation on mobile.
     fn mobile_room_order(&self) -> Vec<OwnedRoomId> {
-        let mut joined: Vec<_> = self.all_known_rooms_order.iter()
-            .filter(|id| self.displayed_joined_room_ids.contains(*id)).cloned().collect();
+        let mut rooms = flat_room_order(&self.displayed_invited_rooms, &self.all_known_rooms_order, &self.displayed_joined_room_ids);
         if let Some(sort) = self.sort_fn.as_ref() {
-            joined.sort_by(|a, b| sort(&self.all_joined_rooms[a], &self.all_joined_rooms[b]));
+            let approval_counts = crate::hagency::pending_approvals::room_counts_snapshot();
+            rooms[self.displayed_invited_rooms.len()..].sort_by(|a, b| {
+                let ra = SnapshotJoinedRoom { room: &self.all_joined_rooms[a], pending_approvals: &approval_counts };
+                let rb = SnapshotJoinedRoom { room: &self.all_joined_rooms[b], pending_approvals: &approval_counts };
+                sort(&ra, &rb)
+            });
         }
-        self.displayed_invited_rooms.iter().cloned().chain(joined).collect()
+        rooms
     }
 
     fn draw_mobile(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        let rooms = self.mobile_room_order();
+        let rooms = self.mobile_order.as_slice();
         let show_status = rooms.is_empty();
         let total = rooms.len() + usize::from(show_status);
         while let Some(item) = self.view.draw_walk(cx, scope, walk).step() {
@@ -1512,7 +1717,7 @@ impl RoomsList {
                     // Past the last row nothing is drawn, which ends the list there.
                     if show_status && index == rooms.len() {
                         let item = list.item(cx, index, id!(status_label));
-                        item.label(cx, ids!(label)).set_text(cx, &self.status);
+                        item.label(cx, ids!(label)).set_text(cx, &self.status.text());
                         item.draw_all(cx, &mut Scope::empty());
                     }
                     continue;
@@ -1632,8 +1837,11 @@ impl RoomsList {
                 }
                 // A subspace can have multiple parents; its discovery chain is
                 // not enough to decide whether the selected space changed.
-                if self.selected_space.is_some() {
+                let space_tags_changed = self.refresh_room_space_names();
+                if self.selected_space.is_some() || (space_tags_changed && self.display_filter.is_some()) {
                     self.update_displayed_rooms(cx, false);
+                } else if space_tags_changed {
+                    self.redraw(cx);
                 }
             }
             SpaceRoomListAction::PaginationState { space_id, parent_chain, state } => {
@@ -1738,6 +1946,19 @@ impl RoomsList {
 
 impl Widget for RoomsList {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
+        let language = crate::i18n::language();
+        if self.time_language != Some(language) || self.time_refresh.is_event(event).is_some() {
+            self.time_language = Some(language);
+            cx.stop_timer(self.time_refresh);
+            let now = chrono::Local::now().timestamp_millis();
+            self.time_refresh = cx.start_timeout((60_000 - now.rem_euclid(60_000)) as f64 / 1000.0);
+            for room in self.all_joined_rooms.values_mut() {
+                if let Some(latest) = &room.latest {
+                    room.times = super::rooms_list_entry::RowTimes::new(latest.timestamp);
+                }
+            }
+            self.redraw(cx);
+        }
         // Process all pending updates to the list of all rooms, and then redraw it.
         if matches!(event, Event::Signal) {
             self.handle_rooms_list_updates(cx);
@@ -1777,9 +1998,17 @@ impl Widget for RoomsList {
                     error!("BUG: couldn't find right-clicked room details for room {room_id}");
                     continue;
                 };
+                let room_version = crate::sliding_sync::get_client()
+                    .and_then(|c| c.get_room(jr.room_name_id.room_id()))
+                    .and_then(|r| r.create_content())
+                    .map(|c| c.room_version);
                 let details = RoomContextMenuDetails {
                     notification_mode: jr.notification_mode,
                     can_invite: jr.user_power_levels.is_some_and(UserPowerLevels::can_invite),
+                    can_upgrade: jr
+                        .user_power_levels
+                        .is_some_and(UserPowerLevels::can_upgrade_room),
+                    room_version,
                     room_name_id: jr.room_name_id.clone(),
                     is_favorite: jr.tags.contains_key(&TagName::Favorite),
                     is_low_priority: jr.tags.contains_key(&TagName::LowPriority),
@@ -1815,7 +2044,10 @@ impl Widget for RoomsList {
                         self.is_direct_rooms_header_expanded =
                             !self.is_direct_rooms_header_expanded;
                     }
-                    _todo => todo!("Handle other header categories"),
+                    HeaderCategory::Favorites
+                    | HeaderCategory::LowPriority
+                    | HeaderCategory::LeftRooms
+                    | HeaderCategory::None => {}
                 }
                 self.redraw(cx);
             }
@@ -1890,6 +2122,7 @@ impl Widget for RoomsList {
                     self.space_map.clear();
                     self.saved_space_graph.clear();
                     self.space_graph_owner = None;
+                    self.space_names.clear();
                     self.hidden_rooms.clear();
                     self.bubble_selection = BubbleSelection::default();
                     self.displayed_invited_rooms.clear();
@@ -1903,9 +2136,9 @@ impl Widget for RoomsList {
                     self.displayed_regular_rooms_unread_messages = 0;
                     self.regular_rooms_indexes = Default::default();
                     self.displayed_joined_room_ids.clear();
+                    self.mobile_order.clear();
                     self.current_active_room = None;
                     self.max_known_rooms = None;
-                    self.status = String::new();
                     self.update_status();
                     self.redraw(cx);
                     continue;
@@ -1925,28 +2158,70 @@ impl Widget for RoomsList {
                         }
                         RoomFilterBubblesAction::InvitesInUnread(value) => self.show_invites_in_unread_filters = value,
                     }
+                    self.refresh_room_space_names();
                     self.update_displayed_rooms(cx, true);
                     continue;
                 }
                 if action.downcast_ref::<crate::hagency::pending_approvals::PendingApprovalsChanged>().is_some()
-                    && !self.bubble_selection.is_empty() {
-                    self.update_displayed_rooms(cx, false);
+                    || action.downcast_ref::<crate::hagency::pending_approvals::PendingApprovalDecided>().is_some() {
+                    if !self.bubble_selection.is_empty() { self.update_displayed_rooms(cx, false); }
+                    self.redraw(cx);
                     continue;
                 }
                 // Only handle filter changes from the home screen's filter bar,
                 // not from any other RoomFilterInputBar instance (e.g., SpaceLobbyScreen's).
                 if let Some(MainFilterAction::Changed(keywords)) = action.downcast_ref() {
                     self.regenerate_display_filter_and_sort_fn(keywords);
+                    self.refresh_room_space_names();
                     self.update_displayed_rooms(cx, true);
                     continue;
                 }
 
-                // Update the selected space name too, if that's what changed.
-                if let Some(AppStateAction::RoomNameUpdated(new_room_name)) = action.downcast_ref()
-                    && let Some(selected_space) = self.selected_space.as_mut()
-                    && selected_space.room_id() == new_room_name.room_id()
+                // Update the selected space name and cached space display names if renamed.
+                if let Some(AppStateAction::RoomNameUpdated(new_room_name)) = action.downcast_ref() {
+                    let room_id = new_room_name.room_id();
+                    let mut space_updated = false;
+                    if let Some(selected_space) = self.selected_space.as_mut()
+                        && selected_space.room_id() == room_id
+                    {
+                        *selected_space = new_room_name.clone();
+                        space_updated = true;
+                    }
+                    if self.space_names.contains_key(room_id) || self.space_map.contains_key(room_id) {
+                        let name = new_room_name.display().trim().to_owned();
+                        if !name.is_empty() && self.space_names.get(room_id) != Some(&name) {
+                            self.space_names.insert(room_id.clone(), name);
+                            space_updated = true;
+                        }
+                    }
+                    if space_updated {
+                        if self.refresh_room_space_names() && self.display_filter.is_some() {
+                            self.update_displayed_rooms(cx, false);
+                        } else {
+                            self.redraw(cx);
+                        }
+                        continue;
+                    }
+                }
+
+                // Refresh a space's child list promptly when a room is created or linked into it.
+                if let Some(changed) = action.downcast_ref::<super::space_management::SpaceManagementChanged>()
+                    && crate::sliding_sync::current_user_id().as_ref() == Some(&changed.owner)
+                    && let Some(space_id) = &changed.parent
                 {
-                    *selected_space = new_room_name.clone();
+                    let parent_chain = self.space_map
+                        .get(space_id)
+                        .map(|smv| smv.parent_chain.clone())
+                        .unwrap_or_default();
+                    if let Some(smv) = self.space_map.get_mut(space_id) {
+                        smv.is_fully_paginated = false;
+                    }
+                    if let Some(sender) = self.space_request_sender.as_ref() {
+                        let _ = sender.send(SpaceRequest::RefreshChildren {
+                            space_id: space_id.clone(),
+                            parent_chain,
+                        });
+                    }
                     continue;
                 }
 
@@ -1968,28 +2243,27 @@ impl Widget for RoomsList {
                                 .unwrap_or_default();
                             let parent_chain = ParentChain::new();
                             if !is_fully_paginated {
-                                let Some(sender) = self.space_request_sender.as_ref() else {
+                                if let Some(sender) = self.space_request_sender.as_ref() {
+                                    if sender.send(SpaceRequest::SubscribeToSpaceRoomList {
+                                        space_id: space_name_id.room_id().clone(),
+                                        parent_chain: parent_chain.clone(),
+                                    }).is_err() {
+                                        error!("BUG: RoomsList: failed to send SubscribeToSpaceRoomList request for space {space_name_id}.");
+                                    }
+                                    if sender.send(SpaceRequest::PaginateSpaceRoomList {
+                                        space_id: space_name_id.room_id().clone(),
+                                        parent_chain: parent_chain.clone(),
+                                    }).is_err() {
+                                        error!("BUG: RoomsList: failed to send PaginateSpaceRoomList request for space {space_name_id}.");
+                                    }
+                                    if sender.send(SpaceRequest::GetChildren {
+                                        space_id: space_name_id.room_id().clone(),
+                                        parent_chain,
+                                    }).is_err() {
+                                        error!("BUG: RoomsList: failed to send GetRooms request for space {space_name_id}.");
+                                    }
+                                } else {
                                     error!("BUG: RoomsList: no space request sender was available.");
-                                    continue;
-                                };
-
-                                if sender.send(SpaceRequest::SubscribeToSpaceRoomList {
-                                    space_id: space_name_id.room_id().clone(),
-                                    parent_chain: parent_chain.clone(),
-                                }).is_err() {
-                                    error!("BUG: RoomsList: failed to send SubscribeToSpaceRoomList request for space {space_name_id}.");
-                                }
-                                if sender.send(SpaceRequest::PaginateSpaceRoomList {
-                                    space_id: space_name_id.room_id().clone(),
-                                    parent_chain: parent_chain.clone(),
-                                }).is_err() {
-                                    error!("BUG: RoomsList: failed to send PaginateSpaceRoomList request for space {space_name_id}.");
-                                }
-                                if sender.send(SpaceRequest::GetChildren {
-                                    space_id: space_name_id.room_id().clone(),
-                                    parent_chain,
-                                }).is_err() {
-                                    error!("BUG: RoomsList: failed to send GetRooms request for space {space_name_id}.");
                                 }
                             }
                         }
@@ -1999,6 +2273,7 @@ impl Widget for RoomsList {
                         }
                     }
 
+                    self.refresh_room_space_names();
                     self.update_displayed_rooms(cx, true);
                     continue;
                 }
@@ -2056,7 +2331,7 @@ impl Widget for RoomsList {
         let app_state = scope.data.get_mut::<AppState>().unwrap();
         // Update the currently-selected room from the AppState data.
         if self.current_active_room != app_state.selected_room {
-            self.current_active_room = app_state.selected_room.clone();
+            self.set_current_active_room(cx, app_state.selected_room.clone());
         }
 
         if self.selected_space.is_none() || !super::home_screen::effective_is_desktop(cx) {
@@ -2215,7 +2490,7 @@ impl Widget for RoomsList {
                 // Draw the status label as the bottom entry.
                 else if portal_list_index == status_label_id {
                     let item = list.item(cx, portal_list_index, id!(status_label));
-                    item.label(cx, ids!(label)).set_text(cx, &self.status);
+                    item.label(cx, ids!(label)).set_text(cx, &self.status.text());
                     item.draw_all(cx, &mut scope);
                 }
                 // Past the status label there is nothing: drawing nothing ends the
@@ -2262,14 +2537,20 @@ impl RoomsListRef {
         let mut ordered = inner.all_known_rooms_order.iter()
             .filter(|id| inner.all_joined_rooms.contains_key(*id)).collect::<Vec<_>>();
         if let Some(sort_fn) = inner.sort_fn.as_deref() {
-            ordered.sort_by(|a, b| sort_fn(&inner.all_joined_rooms[*a], &inner.all_joined_rooms[*b]));
+            let approval_counts = crate::hagency::pending_approvals::room_counts_snapshot();
+            ordered.sort_by(|a, b| {
+                let ra = SnapshotJoinedRoom { room: &inner.all_joined_rooms[*a], pending_approvals: &approval_counts };
+                let rb = SnapshotJoinedRoom { room: &inner.all_joined_rooms[*b], pending_approvals: &approval_counts };
+                sort_fn(&ra, &rb)
+            });
         }
+        let hidden = super::chat_actions::hidden_rooms();
         let mut rooms:Vec<_> = ordered.into_iter().filter_map(|id| {
             let info = inner.all_joined_rooms.get(id)?;
             let room = client.get_room(id)?;
             if room.state() != matrix_sdk::RoomState::Joined || room.is_space()
                 || info.is_tombstoned || crate::moments::is_moments(&room)
-                || super::chat_actions::is_hidden(id) { return None; }
+                || hidden.contains(id) { return None; }
             Some(super::project_tree::TreeRoom {
                 name: info.room_name_id.clone(),
                 unread: info.num_unread_messages.max(info.num_unread_mentions),
@@ -2281,7 +2562,7 @@ impl RoomsListRef {
         }).collect();
         rooms.extend(inner.invited_rooms.borrow().values().filter_map(|info| {
             let room=client.get_room(info.room_name_id.room_id())?;
-            if room.state()!=matrix_sdk::RoomState::Invited || crate::moments::is_moments(&room) || super::chat_actions::is_hidden(room.room_id()) {return None;}
+            if room.state()!=matrix_sdk::RoomState::Invited || crate::moments::is_moments(&room) || hidden.contains(room.room_id()) {return None;}
             Some(super::project_tree::TreeRoom{name:info.room_name_id.clone(),unread:0,marked:false,invited:true,is_direct:info.is_direct,is_favorite:false})
         }));
         rooms
@@ -2291,9 +2572,17 @@ impl RoomsListRef {
     pub(crate) fn room_context_details(&self, room_id: &OwnedRoomId) -> Option<RoomContextMenuDetails> {
         let inner = self.borrow()?;
         let room = inner.all_joined_rooms.get(room_id)?;
+        let room_version = crate::sliding_sync::get_client()
+            .and_then(|c| c.get_room(room.room_name_id.room_id()))
+            .and_then(|r| r.create_content())
+            .map(|c| c.room_version);
         Some(RoomContextMenuDetails {
             notification_mode: room.notification_mode,
             can_invite: room.user_power_levels.is_some_and(UserPowerLevels::can_invite),
+            can_upgrade: room
+                .user_power_levels
+                .is_some_and(UserPowerLevels::can_upgrade_room),
+            room_version,
             room_name_id: room.room_name_id.clone(),
             is_favorite: room.tags.contains_key(&TagName::Favorite),
             is_low_priority: room.tags.contains_key(&TagName::LowPriority),
@@ -2387,6 +2676,262 @@ impl RoomsListRef {
             .get(space_id)
             .map(|smv| smv.parent_chain.clone())
     }
+
+    /// Returns a snapshot of joined rooms ordered by recent activity for the
+    /// caption bar quick-open ("Open in a new tab...") popover.
+    pub fn joined_rooms_for_quick_open(&self) -> Vec<QuickOpenRoomEntry> {
+        let Some(inner) = self.borrow() else { return Vec::new(); };
+        let client = crate::sliding_sync::get_client();
+        let hidden = super::chat_actions::hidden_rooms();
+        let mut seen = HashSet::default();
+        let mut result = Vec::with_capacity(inner.all_joined_rooms.len());
+        let ordered_ids = inner
+            .all_known_rooms_order
+            .iter()
+            .chain(inner.all_joined_rooms.keys());
+        for room_id in ordered_ids {
+            if !seen.insert(room_id) {
+                continue;
+            }
+            if inner.hidden_rooms.contains(room_id) || hidden.contains(room_id) {
+                continue;
+            }
+            let Some(info) = inner.all_joined_rooms.get(room_id) else {
+                continue;
+            };
+            if info.is_tombstoned {
+                continue;
+            }
+            if let Some(room) = client.as_ref().and_then(|c| c.get_room(room_id)) {
+                if room.state() != RoomState::Joined
+                    || room.is_space()
+                    || crate::moments::is_moments(&room)
+                {
+                    continue;
+                }
+            }
+            result.push(inner.build_quick_open_entry(info, client.as_ref()));
+        }
+        result
+    }
+
+    /// Looks up quick-open metadata for a single joined room.
+    pub fn quick_open_room_entry(&self, room_id: &OwnedRoomId) -> Option<QuickOpenRoomEntry> {
+        let inner = self.borrow()?;
+        let info = inner.all_joined_rooms.get(room_id)?;
+        if info.is_tombstoned || inner.hidden_rooms.contains(room_id) {
+            return None;
+        }
+        let client = crate::sliding_sync::get_client();
+        if let Some(room) = client.as_ref().and_then(|c| c.get_room(room_id)) {
+            if room.state() != RoomState::Joined
+                || room.is_space()
+                || crate::moments::is_moments(&room)
+            {
+                return None;
+            }
+        }
+        Some(inner.build_quick_open_entry(info, client.as_ref()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_joined_room(
+        &self,
+        room_name_id: RoomNameId,
+        is_direct: bool,
+        parent_space: Option<(OwnedRoomId, &str)>,
+        canonical_alias: Option<OwnedRoomAliasId>,
+    ) {
+        let Some(mut inner) = self.borrow_mut() else { return };
+        let room_id = room_name_id.room_id().clone();
+        let initial = room_name_id.to_string();
+        inner.all_joined_rooms.insert(
+            room_id.clone(),
+            JoinedRoomInfo {
+                user_power_levels: None,
+                notification_mode: None,
+                room_name_id,
+                num_unread_messages: 0,
+                num_unread_mentions: 0,
+                is_marked_unread: false,
+                canonical_alias,
+                alt_aliases: Vec::new(),
+                tags: Tags::new(),
+                latest: None,
+                times: Default::default(),
+                room_avatar: FetchedRoomAvatar::Text(initial),
+                has_been_shown: true,
+                is_selected: false,
+                is_direct,
+                is_tombstoned: false,
+                parent_space_names: Vec::new(),
+            },
+        );
+        inner.all_known_rooms_order.retain(|id| id != &room_id);
+        inner.all_known_rooms_order.push_back(room_id.clone());
+        if let Some((space_id, space_name)) = parent_space {
+            inner.space_names.insert(space_id.clone(), space_name.to_string());
+            let entry = inner.space_map.entry(space_id).or_default();
+            let mut rooms = (*entry.direct_child_rooms).clone();
+            rooms.insert(room_id);
+            entry.direct_child_rooms = Arc::new(rooms);
+        }
+        inner.refresh_room_space_names();
+    }
+}
+
+/// Read-only room metadata exposed by [`RoomsListRef`] for the caption bar
+/// tabs and the `"Open in a new tab..."` quick-open popover.
+#[derive(Clone, Debug)]
+pub struct QuickOpenRoomEntry {
+    pub room_name_id: RoomNameId,
+    pub room_avatar: FetchedRoomAvatar,
+    pub is_direct: bool,
+    pub parent_space_name: Option<String>,
+    pub canonical_alias: Option<OwnedRoomAliasId>,
+    pub alt_aliases: Vec<OwnedRoomAliasId>,
+}
+
+impl RoomsList {
+    fn resolve_space_name(
+        &self,
+        space_id: &OwnedRoomId,
+        client: Option<&matrix_sdk::Client>,
+    ) -> Option<String> {
+        if let Some(name) = self.space_names.get(space_id) {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        if let Some(selected) = self.selected_space.as_ref()
+            && selected.room_id() == space_id
+        {
+            let name = selected.to_string();
+            if !name.trim().is_empty() {
+                return Some(name);
+            }
+        }
+        client
+            .and_then(|c| c.get_room(space_id))
+            .and_then(|r| r.name())
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+    }
+
+    fn compute_space_names_for_room(&self, room_id: &OwnedRoomId) -> Vec<String> {
+        let client = crate::sliding_sync::get_client();
+        let selected = self.selected_space.as_ref().map(|s| s.room_id());
+        resolve_room_space_names(room_id, &self.space_map, selected, |space_id| {
+            self.resolve_space_name(space_id, client.as_ref())
+        })
+    }
+
+    fn refresh_room_space_names(&mut self) -> bool {
+        let client = crate::sliding_sync::get_client();
+        let selected = self.selected_space.as_ref().map(|s| s.room_id().clone());
+        let mut changed = false;
+        let room_ids: Vec<OwnedRoomId> = self.all_joined_rooms.keys().cloned().collect();
+        for room_id in room_ids {
+            let names = resolve_room_space_names(&room_id, &self.space_map, selected.as_ref(), |space_id| {
+                self.resolve_space_name(space_id, client.as_ref())
+            });
+            if let Some(room) = self.all_joined_rooms.get_mut(&room_id)
+                && room.parent_space_names != names
+            {
+                room.parent_space_names = names;
+                changed = true;
+            }
+        }
+        let invited_ids: Vec<OwnedRoomId> = {
+            let invited = self.invited_rooms.borrow();
+            invited.iter().filter(|(_, ir)| !ir.is_space).map(|(id, _)| id.clone()).collect()
+        };
+        if !invited_ids.is_empty() {
+            let mut updated_invited = Vec::with_capacity(invited_ids.len());
+            for room_id in invited_ids {
+                let names = resolve_room_space_names(&room_id, &self.space_map, selected.as_ref(), |space_id| {
+                    self.resolve_space_name(space_id, client.as_ref())
+                });
+                updated_invited.push((room_id, names));
+            }
+            let mut invited = self.invited_rooms.borrow_mut();
+            for (room_id, names) in updated_invited {
+                if let Some(ir) = invited.get_mut(&room_id)
+                    && ir.parent_space_names != names
+                {
+                    ir.parent_space_names = names;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    fn parent_space_label_for_room(
+        &self,
+        room_id: &OwnedRoomId,
+        client: Option<&matrix_sdk::Client>,
+    ) -> Option<String> {
+        let mut best: Option<(usize, String)> = None;
+        for (space_id, space) in &self.space_map {
+            let contains = space.direct_child_rooms.contains(room_id)
+                || space
+                    .cached_children
+                    .as_ref()
+                    .is_some_and(|saved| saved.rooms.contains(room_id));
+            if !contains {
+                continue;
+            }
+            let mut parts: Vec<String> = Vec::new();
+            for ancestor_id in space.parent_chain.iter() {
+                if let Some(name) = self.resolve_space_name(ancestor_id, client) {
+                    if !parts.contains(&name) {
+                        parts.push(name);
+                    }
+                }
+            }
+            if let Some(name) = self.resolve_space_name(space_id, client) {
+                if !parts.contains(&name) {
+                    parts.push(name);
+                }
+            }
+            if parts.is_empty() {
+                continue;
+            }
+            let depth = parts.len();
+            let label = parts.join(" · ");
+            if best
+                .as_ref()
+                .is_none_or(|(best_depth, best_label)| {
+                    depth > *best_depth || (depth == *best_depth && label < *best_label)
+                })
+            {
+                best = Some((depth, label));
+            }
+        }
+        best.map(|(_, label)| label)
+    }
+
+    fn build_quick_open_entry(
+        &self,
+        info: &JoinedRoomInfo,
+        client: Option<&matrix_sdk::Client>,
+    ) -> QuickOpenRoomEntry {
+        let parent_space_name = if info.is_direct {
+            None
+        } else {
+            self.parent_space_label_for_room(info.room_name_id.room_id(), client)
+        };
+        QuickOpenRoomEntry {
+            room_name_id: info.room_name_id.clone(),
+            room_avatar: info.room_avatar.clone(),
+            is_direct: info.is_direct,
+            parent_space_name,
+            canonical_alias: info.canonical_alias.clone(),
+            alt_aliases: info.alt_aliases.clone(),
+        }
+    }
 }
 
 
@@ -2426,8 +2971,8 @@ impl SpaceMapValue {
 /// Every room in `parent` and in the spaces within it: a room is in it exactly
 /// when `room_in_space_graph` says so. Walked once for a whole list, not per room.
 fn rooms_in_space_graph<'a>(graph: &'a HashMap<OwnedRoomId, SpaceMapValue>, parent: &'a OwnedRoomId) -> HashSet<&'a OwnedRoomId> {
-    let mut rooms = HashSet::new();
-    let mut visited = HashSet::new();
+    let mut rooms = HashSet::default();
+    let mut visited = HashSet::default();
     let mut pending = vec![parent];
     while let Some(id) = pending.pop() {
         if !visited.insert(id) {continue;}
@@ -2443,7 +2988,7 @@ fn rooms_in_space_graph<'a>(graph: &'a HashMap<OwnedRoomId, SpaceMapValue>, pare
 }
 
 fn room_in_space_graph(graph: &HashMap<OwnedRoomId, SpaceMapValue>, parent: &OwnedRoomId, target: &OwnedRoomId) -> bool {
-    let mut visited = HashSet::new();
+    let mut visited = HashSet::default();
     let mut pending = vec![parent];
     while let Some(id) = pending.pop() {
         if !visited.insert(id) {continue;}
@@ -2455,6 +3000,91 @@ fn room_in_space_graph(graph: &HashMap<OwnedRoomId, SpaceMapValue>, parent: &Own
     false
 }
 
+/// Returns whether `candidate` is a nested subspace reachable under `ancestor`.
+fn is_subspace_in_graph(
+    graph: &HashMap<OwnedRoomId, SpaceMapValue>,
+    ancestor: &OwnedRoomId,
+    candidate: &OwnedRoomId,
+) -> bool {
+    if ancestor == candidate {
+        return false;
+    }
+    let mut visited = HashSet::default();
+    let mut pending = vec![ancestor];
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let Some(space) = graph.get(id) else {
+            continue;
+        };
+        if space.direct_subspaces.contains(candidate)
+            || space
+                .cached_children
+                .as_ref()
+                .is_some_and(|saved| saved.subspaces.contains(candidate))
+        {
+            return true;
+        }
+        pending.extend(space.direct_subspaces.iter());
+        if let Some(saved) = &space.cached_children {
+            pending.extend(saved.subspaces.iter());
+        }
+    }
+    false
+}
+
+/// Resolves the ordered, deduplicated list of parent Space display names to show
+/// as tags for `room_id`.
+///
+/// When `selected_space` is `Some(parent)`, `parent` itself is omitted because the
+/// active Space header already names it; if `room_id` also lives inside one of its
+/// nested subspaces, the closest subspace name is prioritized first, followed by
+/// any other Spaces containing `room_id`.
+fn resolve_room_space_names(
+    room_id: &OwnedRoomId,
+    graph: &HashMap<OwnedRoomId, SpaceMapValue>,
+    selected_space: Option<&OwnedRoomId>,
+    resolve_name: impl Fn(&OwnedRoomId) -> Option<String>,
+) -> Vec<String> {
+    let mut ranked: Vec<(u8, std::cmp::Reverse<usize>, String, String)> = Vec::new();
+    for (space_id, space) in graph {
+        if selected_space == Some(space_id) {
+            continue;
+        }
+        let contains = space.direct_child_rooms.contains(room_id)
+            || space
+                .cached_children
+                .as_ref()
+                .is_some_and(|saved| saved.rooms.contains(room_id));
+        if !contains {
+            continue;
+        }
+        let Some(name) = resolve_name(space_id) else {
+            continue;
+        };
+        let name = name.trim().to_owned();
+        if name.is_empty() {
+            continue;
+        }
+        let priority = match selected_space {
+            Some(sel) if space.parent_chain.contains(sel) || is_subspace_in_graph(graph, sel, space_id) => 0,
+            Some(_) => 1,
+            None => 0,
+        };
+        let lower = name.to_lowercase();
+        ranked.push((priority, std::cmp::Reverse(space.parent_chain.len()), lower, name));
+    }
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)).then_with(|| a.3.cmp(&b.3)));
+    let mut names = Vec::with_capacity(ranked.len());
+    for (_, _, _, name) in ranked {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 #[cfg(test)]
 mod cached_space_tests {
     use super::*;
@@ -2462,12 +3092,12 @@ mod cached_space_tests {
     fn partial_refresh_retains_cached_paths_until_complete_and_cycles_terminate() {
         let a = ruma::room_id!("!a:test").to_owned(); let b = ruma::room_id!("!b:test").to_owned();
         let old = ruma::room_id!("!old:test").to_owned(); let fresh = ruma::room_id!("!fresh:test").to_owned();
-        let mut graph = HashMap::from([
-            (a.clone(), SpaceMapValue {cached_children: Some(SavedSpace {subspaces: HashSet::from([b.clone()]), ..Default::default()}), ..Default::default()}),
-            (b.clone(), SpaceMapValue {cached_children: Some(SavedSpace {rooms: HashSet::from([old.clone()]), subspaces: HashSet::from([a.clone()]), ..Default::default()}), ..Default::default()}),
-        ]);
-        let fresh_rooms = Arc::new(HashSet::from([fresh.clone()]));
-        let no_subspaces = Arc::new(HashSet::new());
+        let mut graph: HashMap<_, _> = [
+            (a.clone(), SpaceMapValue {cached_children: Some(SavedSpace {subspaces: [b.clone()].into_iter().collect(), ..Default::default()}), ..Default::default()}),
+            (b.clone(), SpaceMapValue {cached_children: Some(SavedSpace {rooms: [old.clone()].into_iter().collect(), subspaces: [a.clone()].into_iter().collect(), ..Default::default()}), ..Default::default()}),
+        ].into_iter().collect();
+        let fresh_rooms = Arc::new([fresh.clone()].into_iter().collect::<HashSet<_>>());
+        let no_subspaces = Arc::new(HashSet::default());
         graph.get_mut(&b).unwrap().set_children(&fresh_rooms, &no_subspaces, false);
         assert!(room_in_space_graph(&graph, &a, &old));
         assert!(room_in_space_graph(&graph, &a, &fresh));
@@ -2485,12 +3115,12 @@ mod cached_space_tests {
         let rooms = ["!r1:test", "!r2:test", "!r3:test", "!r4:test", "!outside:test"].map(id);
         let sets = |ids: &[&OwnedRoomId]| Arc::new(ids.iter().map(|id| (*id).clone()).collect::<HashSet<_>>());
         // a holds r1 and b; b holds r2, c and (saved) r3 and a again; c holds r4; nothing holds outside.
-        let graph = HashMap::from([
+        let graph: HashMap<_, _> = [
             (a.clone(), SpaceMapValue {direct_child_rooms: sets(&[&rooms[0]]), direct_subspaces: sets(&[&b]), ..Default::default()}),
             (b.clone(), SpaceMapValue {direct_child_rooms: sets(&[&rooms[1]]), direct_subspaces: sets(&[&c]),
-                cached_children: Some(SavedSpace {rooms: HashSet::from([rooms[2].clone()]), subspaces: HashSet::from([a.clone()]), ..Default::default()}), ..Default::default()}),
+                cached_children: Some(SavedSpace {rooms: [rooms[2].clone()].into_iter().collect(), subspaces: [a.clone()].into_iter().collect(), ..Default::default()}), ..Default::default()}),
             (c.clone(), SpaceMapValue {direct_child_rooms: sets(&[&rooms[3]]), ..Default::default()}),
-        ]);
+        ].into_iter().collect();
         for parent in [&a, &b, &c, &id("!unknown:test")] {
             let flat = rooms_in_space_graph(&graph, parent);
             for room in &rooms {
@@ -2501,13 +3131,305 @@ mod cached_space_tests {
 
     #[test]
     fn the_same_children_sent_again_are_known_by_their_pointers() {
-        let rooms = Arc::new(HashSet::from([OwnedRoomId::try_from("!r:test").unwrap()]));
-        let subspaces = Arc::new(HashSet::new());
+        let rooms = Arc::new([OwnedRoomId::try_from("!r:test").unwrap()].into_iter().collect::<HashSet<_>>());
+        let subspaces = Arc::new(HashSet::default());
         let mut space = SpaceMapValue::default();
         space.set_children(&rooms, &subspaces, false);
         assert!(space.has_children(&rooms, &subspaces, false));
         assert!(!space.has_children(&rooms, &subspaces, true));
         assert!(!space.has_children(&Arc::new((*rooms).clone()), &subspaces, false), "equal sets rebuilt are a new list");
+    }
+
+    #[test]
+    fn space_tags_resolve_startup_cache_multi_space_and_prioritize_active_subspace() {
+        let id = |s: &str| OwnedRoomId::try_from(s).unwrap();
+        let (parent, sub, other) = (id("!parent:test"), id("!sub:test"), id("!other:test"));
+        let room_general = id("!general:test");
+        let room_sub = id("!subroom:test");
+        let room_multi = id("!multi:test");
+
+        let names: HashMap<OwnedRoomId, String> = [
+            (parent.clone(), "Hagency Community".into()),
+            (sub.clone(), "Design Team".into()),
+            (other.clone(), "Alpha Org".into()),
+        ]
+        .into_iter()
+        .collect();
+
+        let mut graph: HashMap<OwnedRoomId, SpaceMapValue> = HashMap::default();
+        // Parent loaded from startup cache (`cached_children`) before live `UpdatedChildren`.
+        graph.insert(
+            parent.clone(),
+            SpaceMapValue {
+                cached_children: Some(SavedSpace {
+                    parent_chain: vec![],
+                    rooms: [room_general.clone(), room_multi.clone()].into_iter().collect(),
+                    subspaces: [sub.clone()].into_iter().collect(),
+                }),
+                ..Default::default()
+            },
+        );
+        // Subspace under parent containing `room_sub` (and also `room_multi`).
+        let mut sub_chain = ParentChain::new();
+        sub_chain.push(parent.clone());
+        graph.insert(
+            sub.clone(),
+            SpaceMapValue {
+                parent_chain: sub_chain,
+                direct_child_rooms: Arc::new([room_sub.clone(), room_multi.clone()].into_iter().collect()),
+                ..Default::default()
+            },
+        );
+        // Unrelated space also containing `room_multi`.
+        graph.insert(
+            other.clone(),
+            SpaceMapValue {
+                direct_child_rooms: Arc::new([room_multi.clone()].into_iter().collect()),
+                ..Default::default()
+            },
+        );
+
+        let resolve = |space_id: &OwnedRoomId| names.get(space_id).cloned();
+
+        // Global view (`selected_space = None`): startup cache resolves immediately.
+        assert_eq!(
+            resolve_room_space_names(&room_general, &graph, None, resolve),
+            vec!["Hagency Community".to_string()]
+        );
+        // Multi-space room in global view: deeper direct subspace first, then alphabetical.
+        assert_eq!(
+            resolve_room_space_names(&room_multi, &graph, None, resolve),
+            vec![
+                "Design Team".to_string(),
+                "Alpha Org".to_string(),
+                "Hagency Community".to_string(),
+            ]
+        );
+        // Viewing `parent`: direct child rooms omit the redundant `parent` tag.
+        assert_eq!(
+            resolve_room_space_names(&room_general, &graph, Some(&parent), resolve),
+            Vec::<String>::new()
+        );
+        // Viewing `parent`: a room inside `sub` (and `parent`, `other`) omits redundant
+        // `parent`, prioritizing nested subspace `sub` first, then unrelated `other`.
+        assert_eq!(
+            resolve_room_space_names(&room_multi, &graph, Some(&parent), resolve),
+            vec![
+                "Design Team".to_string(),
+                "Alpha Org".to_string(),
+            ]
+        );
+        // Viewing `parent`: a room inside subspace `sub` keeps its distinguishing subspace tag.
+        assert_eq!(
+            resolve_room_space_names(&room_sub, &graph, Some(&parent), resolve),
+            vec!["Design Team".to_string()]
+        );
+        // Viewing `sub` directly: `sub` itself is omitted so the room has no redundant tag.
+        assert_eq!(
+            resolve_room_space_names(&room_sub, &graph, Some(&sub), resolve),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn selecting_space_hides_redundant_current_space_tag_and_returning_to_all_chats_restores_it() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut list = cx.with_vm(|vm| {
+            crate::theme::tests::install(vm, crate::theme::Selection::default());
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, { mod.widgets.RoomsList {} });
+            RoomsList::script_from_value(vm, value)
+        });
+
+        let id = |s: &str| OwnedRoomId::try_from(s).unwrap();
+        let parent_id = id("!parent:test");
+        let sub_id = id("!sub:test");
+        let room_general = id("!general:test");
+        let room_sub = id("!design:test");
+
+        let make_joined = |room_id: &OwnedRoomId, name: &str| JoinedRoomInfo {
+            user_power_levels: None,
+            notification_mode: None,
+            room_name_id: RoomNameId::new(
+                matrix_sdk::RoomDisplayName::Named(name.into()),
+                room_id.clone(),
+            ),
+            num_unread_messages: 0,
+            num_unread_mentions: 0,
+            is_marked_unread: false,
+            canonical_alias: None,
+            alt_aliases: Vec::new(),
+            tags: Tags::new(),
+            latest: None,
+            times: Default::default(),
+            room_avatar: FetchedRoomAvatar::Text(name.into()),
+            has_been_shown: true,
+            is_selected: false,
+            is_direct: false,
+            is_tombstoned: false,
+            parent_space_names: Vec::new(),
+        };
+
+        list.all_joined_rooms.insert(room_general.clone(), make_joined(&room_general, "general"));
+        list.all_joined_rooms.insert(room_sub.clone(), make_joined(&room_sub, "design"));
+        list.all_known_rooms_order.push_back(room_general.clone());
+        list.all_known_rooms_order.push_back(room_sub.clone());
+        list.space_names.insert(parent_id.clone(), "Hagency Community".into());
+        list.space_names.insert(sub_id.clone(), "Design Team".into());
+
+        let mut sub_chain = ParentChain::new();
+        sub_chain.push(parent_id.clone());
+        list.space_map.insert(
+            parent_id.clone(),
+            SpaceMapValue {
+                is_fully_paginated: true,
+                has_all_children: true,
+                direct_child_rooms: Arc::new([room_general.clone()].into_iter().collect()),
+                direct_subspaces: Arc::new([sub_id.clone()].into_iter().collect()),
+                ..Default::default()
+            },
+        );
+        list.space_map.insert(
+            sub_id.clone(),
+            SpaceMapValue {
+                is_fully_paginated: true,
+                has_all_children: true,
+                parent_chain: sub_chain,
+                direct_child_rooms: Arc::new([room_sub.clone()].into_iter().collect()),
+                ..Default::default()
+            },
+        );
+        list.refresh_room_space_names();
+
+        // Global All Chats view shows parent Space tags on both rooms.
+        assert_eq!(
+            list.all_joined_rooms[&room_general].parent_space_names,
+            vec!["Hagency Community".to_string()]
+        );
+        assert_eq!(
+            list.all_joined_rooms[&room_sub].parent_space_names,
+            vec!["Design Team".to_string()]
+        );
+
+        // Selecting "Hagency Community" hides the redundant tag on direct child `general`
+        // while keeping the distinguishing subspace tag on `design`.
+        let parent_name_id = RoomNameId::new(
+            matrix_sdk::RoomDisplayName::Named("Hagency Community".into()),
+            parent_id.clone(),
+        );
+        let select_space = cx.capture_actions(|cx| {
+            cx.action(NavigationBarAction::TabSelected(SelectedTab::Space {
+                space_name_id: parent_name_id.clone(),
+            }));
+        });
+        list.handle_event(&mut cx, &Event::Actions(select_space), &mut Scope::empty());
+        assert_eq!(
+            list.selected_space.as_ref().map(|s| s.room_id()),
+            Some(&parent_id)
+        );
+        assert!(
+            list.all_joined_rooms[&room_general].parent_space_names.is_empty(),
+            "direct child room inside selected Space must not show redundant Space tag"
+        );
+        assert_eq!(
+            list.all_joined_rooms[&room_sub].parent_space_names,
+            vec!["Design Team".to_string()]
+        );
+
+        // Returning to All Chats restores the Space tag on `general`.
+        let back_to_home = cx.capture_actions(|cx| {
+            cx.action(NavigationBarAction::TabSelected(SelectedTab::Home));
+        });
+        list.handle_event(&mut cx, &Event::Actions(back_to_home), &mut Scope::empty());
+        assert!(list.selected_space.is_none());
+        assert_eq!(
+            list.all_joined_rooms[&room_general].parent_space_names,
+            vec!["Hagency Community".to_string()]
+        );
+    }
+
+    #[test]
+    fn room_search_matches_parent_space_names() {
+        let (filter, _) = RoomDisplayFilterBuilder::new()
+            .set_keywords("community".into())
+            .set_filter_criteria(RoomFilterCriteria::All)
+            .build();
+        let in_space = JoinedRoomInfo {
+            user_power_levels: None,
+            notification_mode: None,
+            room_name_id: RoomNameId::new(
+                matrix_sdk::RoomDisplayName::Named("general".into()),
+                ruma::room_id!("!gen:test").to_owned(),
+            ),
+            num_unread_messages: 0,
+            num_unread_mentions: 0,
+            is_marked_unread: false,
+            canonical_alias: None,
+            alt_aliases: Vec::new(),
+            tags: Tags::new(),
+            latest: None,
+            times: Default::default(),
+            room_avatar: FetchedRoomAvatar::Text("g".into()),
+            has_been_shown: true,
+            is_selected: false,
+            is_direct: false,
+            is_tombstoned: false,
+            parent_space_names: vec!["Hagency Community".into()],
+        };
+        let standalone = JoinedRoomInfo {
+            room_name_id: RoomNameId::new(
+                matrix_sdk::RoomDisplayName::Named("general".into()),
+                ruma::room_id!("!solo:test").to_owned(),
+            ),
+            parent_space_names: Vec::new(),
+            ..in_space
+        };
+        let in_space_again = JoinedRoomInfo {
+            user_power_levels: None,
+            notification_mode: None,
+            room_name_id: RoomNameId::new(
+                matrix_sdk::RoomDisplayName::Named("general".into()),
+                ruma::room_id!("!gen:test").to_owned(),
+            ),
+            num_unread_messages: 0,
+            num_unread_mentions: 0,
+            is_marked_unread: false,
+            canonical_alias: None,
+            alt_aliases: Vec::new(),
+            tags: Tags::new(),
+            latest: None,
+            times: Default::default(),
+            room_avatar: FetchedRoomAvatar::Text("g".into()),
+            has_been_shown: true,
+            is_selected: false,
+            is_direct: false,
+            is_tombstoned: false,
+            parent_space_names: vec!["Hagency Community".into()],
+        };
+        assert!(filter(&in_space_again), "searching by Space name matches rooms in that Space");
+        assert!(!filter(&standalone), "standalone rooms without matching name or Space do not match");
+    }
+
+    #[test]
+    fn toggling_unimplemented_header_categories_does_not_panic() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut list = cx.with_vm(|vm| {
+            crate::theme::tests::install(vm, crate::theme::Selection::default());
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, { mod.widgets.RoomsList {} });
+            RoomsList::script_from_value(vm, value)
+        });
+        for category in [
+            HeaderCategory::Favorites,
+            HeaderCategory::LowPriority,
+            HeaderCategory::LeftRooms,
+            HeaderCategory::None,
+        ] {
+            let actions = cx.capture_actions(|cx| {
+                cx.widget_action(WidgetUid(99), CollapsibleHeaderAction::Toggled { category });
+            });
+            list.handle_event(&mut cx, &Event::Actions(actions), &mut Scope::empty());
+        }
     }
 }
 

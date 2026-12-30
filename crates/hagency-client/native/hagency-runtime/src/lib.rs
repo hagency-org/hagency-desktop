@@ -16,3 +16,4 @@ pub mod room_skills;
 pub mod room_tools;
 pub mod live_text;
 pub mod progress;
+pub mod room_article;

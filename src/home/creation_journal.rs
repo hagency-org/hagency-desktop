@@ -1,5 +1,5 @@
 //! Persist before createRoom. Unknown POST outcomes are reconciled, never replayed.
-use super::space_management::CreateRoomConfig;
+use super::space_management::{CreateRoomConfig, project_service};
 use anyhow::{Result, anyhow, ensure};
 use matrix_sdk::{
     Client,
@@ -471,8 +471,16 @@ async fn create_in(
     journal: &Journal,
 ) -> Result<Intent> {
     crate::matrix_context::ensure_current(client)?;
+    // Discovery is fallible and has no Matrix side effects. Only reserve
+    // current.json once the exact one-shot createRoom request is ready.
+    let mut request = config.request()?;
+    if project_service::applies(&config, project.as_deref())
+        && let Some(service) = project_service::discover(client).await?
+    {
+        request.invite = vec![service];
+    }
+    crate::matrix_context::ensure_current(client)?;
     let intent = journal.begin_with_folder(config, agent_space, project, project_folder).await?;
-    let mut request = intent.config.request()?;
     request
         .initial_state
         .push(matrix_sdk::ruma::serde::Raw::from_json_string(
@@ -758,6 +766,13 @@ mod tests {
                 let lost=create_in(&client,config.clone(),agent,project.clone(),None,&j).await;
                 assert!(lost.is_err());
                 assert_eq!(server.received_requests().await.unwrap().iter().filter(|r|r.url.path().ends_with("/createRoom")).count(),1,"SDK must not replay createRoom: {lost:?}");
+                let requests = server.received_requests().await.unwrap();
+                let create = requests.iter().find(|r|r.url.path().ends_with("/createRoom")).unwrap();
+                let body:Value = serde_json::from_slice(&create.body).unwrap();
+                // These cases create either a Space or an encrypted room.
+                assert!(body.get("invite").is_none());
+                assert!(body.get("power_level_content_override").is_none());
+                assert!(!requests.iter().any(|r| r.url.path().ends_with("/hagency/api/v1/discovery")));
                 let saved=j.pending().await.unwrap().unwrap();assert!(saved.room.is_none());assert_eq!(saved.project,project);
                 assert!(create_in(&client,config.clone(),agent,None,None,&j).await.is_err());
                 Mock::given(method("GET")).and(path_regex(".*/joined_rooms$")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"joined_rooms":["!original:example.org"]}))).mount(&server).await;
@@ -795,3 +810,6 @@ mod tests {
         });
     }
 }
+
+#[cfg(test)]
+mod project_tests;

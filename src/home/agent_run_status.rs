@@ -57,7 +57,7 @@ mod tests {
             crate::i18n::tr("Done in {s} s · {n} steps").replace("{s}", "41").replace("{n}", "9")
         );
         assert_eq!(
-            status_text(State::Completed, Some(&Progress { step: String::new(), steps: 1, elapsed_secs: Some(0) })),
+            status_text(State::Completed, Some(&Progress { step: String::new(), steps: 1, elapsed_secs: Some(0), activity: Vec::new() })),
             crate::i18n::tr("Done in {s} s · 1 step").replace("{s}", "1")
         );
         assert_eq!(status_text(State::Running, None), status_label(State::Running));

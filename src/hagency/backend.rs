@@ -2,11 +2,35 @@
 //! OAuth login, refresh and logout; the owner engine never starts another login.
 use super::model::{BindingAction, Command, LocalAction, ProviderAction};
 use ::hagency::native_owner::{MatrixAccessToken, MatrixTokenSource, NativeError, NativeOwner};
+use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::{
     path::PathBuf,
     sync::{Arc, LazyLock, Mutex, Weak},
 };
+
+/// Keep the existing per-batch limit without rejecting larger accounts.
+/// Responses stay paired with their original row even across batch boundaries.
+async fn discovery_rows<'a, F, Fut>(
+    rows: &'a [Value], active_only: bool, fetch: F,
+) -> Result<Vec<(&'a Value, &'a str, Value)>, String>
+where
+    F: Fn(&'a str) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, String>>,
+{
+    let mut results = Vec::new();
+    for batch in rows.chunks(128) {
+        let entries = batch.iter()
+            .filter(|row| !active_only || row["state"] == "active")
+            .filter_map(|row| row["id"].as_str().map(|id| (row, id)));
+        let requests = entries.map(|(row, id)| {
+            let response = fetch(id);
+            async move { response.await.map(|value| (row, id, value)) }
+        });
+        results.extend(futures_util::future::try_join_all(requests).await?);
+    }
+    Ok(results)
+}
 
 fn matching_binding_recovery(command: &Command, saved: &Value) -> Option<Command> {
     let Command::BindAgent { agent_id, input } = command else {return None;};
@@ -72,6 +96,18 @@ fn invited_agent_joined(value: &Value, agent: &str, room: &str) -> Result<bool, 
     }
 }
 
+/// A management-only Desktop must not create an execution or authorize
+/// one here. Configuration and administration (including stopping) remain
+/// available. A configuration wrapper cannot smuggle in a runtime start.
+fn needs_local_agent_host(command: &Command) -> bool {
+    match command {
+        Command::Local { action, .. } => matches!(action,
+            LocalAction::StartAgentService | LocalAction::RuntimeStart | LocalAction::Decision { .. }),
+        Command::AgentConfiguration { command, .. } => needs_local_agent_host(command),
+        _ => false,
+    }
+}
+
 /// A UI waiting deadline may detach only these reads. The request itself must
 /// keep running: even a first read bootstraps owner authorization and a device.
 /// Never extend this list to actions that create, resume, save or run anything.
@@ -79,7 +115,7 @@ pub(super) fn management_read(command: &Command) -> bool {
     matches!(command,
         Command::Projects | Command::ProjectRooms {..} | Command::SpaceCandidates {..}
         | Command::RoomRoster {..} | Command::Agents | Command::RoomAgents | Command::Bindings {..}
-        | Command::Devices | Command::LocalApprovals | Command::AgentDetails {..} | Command::AgentConfigurationStatus {..}
+        | Command::Devices | Command::AgentServiceStatuses | Command::LocalApprovals | Command::AgentDetails {..} | Command::AgentConfigurationStatus {..}
         | Command::AgentOwnerDirectStatus {..} | Command::ScopeServiceState {..}
         | Command::LoginStatus | Command::AgentCommands | Command::Creations | Command::Creation {..}
         | Command::Binding {action: BindingAction::Status, ..}
@@ -87,7 +123,8 @@ pub(super) fn management_read(command: &Command) -> bool {
         | Command::RuntimeProvider {action: ProviderAction::Status | ProviderAction::Models, ..}
         | Command::Local {action: LocalAction::AgentModel | LocalAction::AgentPolicy
             | LocalAction::Policy | LocalAction::Runtime
-            | LocalAction::AgentServiceStatus | LocalAction::Approvals | LocalAction::IssueWatch, input: None, ..}
+            | LocalAction::AgentServiceStatus | LocalAction::Approvals | LocalAction::IssueWatch
+            | LocalAction::RoomRoles, input: None, ..}
     )
 }
 
@@ -170,15 +207,37 @@ fn log_runtime_recovery(result: Result<Value, NativeError>) {
     }
 }
 
-type WhoamiOutcome = Result<(String, String), (u16, String)>;
-struct WhoamiInflight {
-    id: u64,
-    client_revision: u64,
-    token_snapshot: Option<String>,
-    rx: tokio::sync::watch::Receiver<Option<WhoamiOutcome>>,
+const MATRIX_PROOF_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+// The account-only matrix_checked timestamp cannot authorize a bearer. Keep
+// the stronger issuer/device proof and the single flight in one slot so a
+// waiter can never see a gap between completing a probe and caching it.
+type WhoamiOutcome = Result<(), (u16, String)>;
+enum TokenWhoami {
+    Inflight {
+        id: u64,
+        client_revision: u64,
+        token_snapshot: String,
+        rx: tokio::sync::watch::Receiver<Option<WhoamiOutcome>>,
+    },
+    Verified {
+        client_revision: u64,
+        access_token: String,
+        client_id: String,
+        expires_at: std::time::Instant,
+    },
 }
 
-struct SdkTokens(Weak<Inner>);
+// Native device approval belongs to one open attempt. Background probes
+// using another token source cannot consume it, even on the same Service.
+struct SdkTokens(Weak<Inner>, Mutex<Option<std::time::Instant>>);
+impl SdkTokens {
+    fn approved(&self, consume: bool) -> bool {
+        let Ok(mut deadline) = self.1.lock() else { return false };
+        let until = if consume { deadline.take() } else { *deadline };
+        until.is_some_and(|t| std::time::Instant::now() < t)
+    }
+}
 fn source_error(code: &str) -> NativeError {
     NativeError {
         status: if code == "matrix_authorization_unavailable" {503} else {401},
@@ -252,16 +311,17 @@ fn matrix_proof_deadline() -> tokio::time::Instant {
 impl MatrixTokenSource for SdkTokens {
     fn permits_explicit_reenrollment(&self) -> bool {
         self.0.upgrade().is_some_and(|inner| {
-            inner.explicit_reenrollment.load(std::sync::atomic::Ordering::Acquire)
+            (self.approved(false) || inner.explicit_reenrollment.load(std::sync::atomic::Ordering::Acquire))
                 && Service(inner).check().is_ok()
         })
     }
     fn consume_explicit_reenrollment(&self) -> bool {
         self.0.upgrade().is_some_and(|inner| {
             let service = Service(inner);
-            service.check().is_ok()
-                && service.0.explicit_reenrollment.swap(false, std::sync::atomic::Ordering::AcqRel)
-                && service.check().is_ok()
+            if service.check().is_err() { return false; }
+            let approved = self.approved(true);
+            let fresh = service.0.explicit_reenrollment.swap(false, std::sync::atomic::Ordering::AcqRel);
+            (approved || fresh) && service.check().is_ok()
         })
     }
     fn access_token(
@@ -279,62 +339,62 @@ impl MatrixTokenSource for SdkTokens {
             let client = crate::sliding_sync::get_client()
                 .ok_or_else(|| source_error("matrix_sign_in_required"))?;
             let oauth = client.oauth();
-            if oauth.client_id().is_none() {
-                return Err(source_error("matrix_oauth_sign_in_required"));
-            }
-            let (leader_tx, leader_id) = loop {
+            let client_id = oauth.client_id()
+                .ok_or_else(|| source_error("matrix_oauth_sign_in_required"))?
+                .as_str();
+            let device_id = client.device_id()
+                .ok_or_else(|| source_error("matrix_account_mismatch"))?;
+            let checked_token = |access_token: String| {
+                service.check().map_err(|e| source_error(&e))?;
+                if client.access_token().as_deref() != Some(access_token.as_str()) {
+                    // A concurrent SDK rotation does not mean the owner was lost.
+                    return Err(source_error("matrix_authorization_unavailable"));
+                }
+                Ok(MatrixAccessToken { access_token, client_id: client_id.to_owned() })
+            };
+            let (leader_tx, leader_id, mut access_token) = loop {
                 service.check().map_err(|e|source_error(&e))?;
-                let token_snapshot = client.access_token();
                 let mut rx = {
-                    let mut slot = service
-                        .0
-                        .token_whoami_inflight
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if let Some(active) = slot.as_ref()
-                        && active.client_revision == service.0.client_revision
-                        && active.token_snapshot == token_snapshot
-                    {
-                        active.rx.clone()
-                    } else {
-                        let id = service
-                            .0
-                            .token_whoami_seq
-                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-                            + 1;
-                        let (tx, rx) = tokio::sync::watch::channel(None);
-                        *slot = Some(WhoamiInflight {
-                            id,
-                            client_revision: service.0.client_revision,
-                            token_snapshot: token_snapshot.clone(),
-                            rx,
-                        });
-                        break (tx, id);
+                    let mut slot = service.0.token_whoami.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(token) = client.access_token() else {
+                        *slot = None;
+                        return Err(source_error("matrix_authorization_required"));
+                    };
+                    match slot.as_ref() {
+                        Some(TokenWhoami::Verified { client_revision, access_token, client_id: proved_id, expires_at })
+                            if *client_revision == service.0.client_revision && *access_token == token
+                                && proved_id == client_id && std::time::Instant::now() < *expires_at =>
+                        {
+                            drop(slot);
+                            return checked_token(token);
+                        }
+                        Some(TokenWhoami::Inflight { client_revision, token_snapshot, rx, .. })
+                            if *client_revision == service.0.client_revision && *token_snapshot == token =>
+                        {
+                            rx.clone()
+                        }
+                        _ => {
+                            let id = service.0.token_whoami_seq
+                                .fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                            let (tx, rx) = tokio::sync::watch::channel(None);
+                            *slot = Some(TokenWhoami::Inflight {
+                                id,
+                                client_revision: service.0.client_revision,
+                                token_snapshot: token.clone(),
+                                rx,
+                            });
+                            break (tx, id, token);
+                        }
                     }
                 };
-                loop {
-                    if let Some(outcome) = rx.borrow().clone() {
-                        service.check().map_err(|e| source_error(&e))?;
-                        return match outcome {
-                            Ok((access_token, client_id)) => {
-                                let live_client = crate::sliding_sync::get_client()
-                                    .ok_or_else(|| source_error("matrix_sign_in_required"))?;
-                                if live_client.access_token().as_deref() != Some(access_token.as_str()) {
-                                    return Err(source_error("matrix_account_changed"));
-                                }
-                                Ok(MatrixAccessToken {
-                                    access_token,
-                                    client_id,
-                                })
-                            }
-                            Err((status, code)) => Err(NativeError { status, code }),
-                        };
-                    }
-                    if rx.changed().await.is_err() {
-                        break;
-                    }
+                // Recheck the live account and token after success or cancellation.
+                // A notification alone never grants access to an old bearer.
+                if rx.changed().await.is_ok()
+                    && let Some(Err((status, code))) = rx.borrow().clone()
+                {
+                    service.check().map_err(|e| source_error(&e))?;
+                    return Err(NativeError { status, code });
                 }
-                // The next waiter joins or leads one new proof after cancellation.
             };
             struct WhoamiGuard<'a> {
                 service: &'a Service,
@@ -347,10 +407,10 @@ impl MatrixTokenSource for SdkTokens {
                         let mut slot = self
                             .service
                             .0
-                            .token_whoami_inflight
+                            .token_whoami
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
-                        if slot.as_ref().is_some_and(|active| active.id == self.id) {
+                        if matches!(slot.as_ref(), Some(TokenWhoami::Inflight { id, .. }) if *id == self.id) {
                             *slot = None;
                         }
                     }
@@ -374,49 +434,52 @@ impl MatrixTokenSource for SdkTokens {
                 if metadata.issuer.as_str() != format!("{}auth/", service.0.origin) {
                     return Err(source_error("unsupported_hagency_issuer"));
                 }
-                let identity = retry_matrix_probe(matrix_proof_deadline(),check,||client.whoami(),matrix_probe_failure).await?;
-                service.check().map_err(|e| source_error(&e))?;
-                if identity.user_id.as_str() != service.0.owner
-                    || identity.device_id.as_deref() != client.device_id()
-                {
-                    return Err(source_error("matrix_account_mismatch"));
+                // The SDK may rotate the token during whoami. Prove the new
+                // bearer explicitly before publishing it, with one bounded retry.
+                let deadline = matrix_proof_deadline();
+                for attempt in 0..2 {
+                    let identity = retry_matrix_probe(deadline,check,||client.whoami(),matrix_probe_failure).await?;
+                    check()?;
+                    if identity.user_id.as_str() != service.0.owner
+                        || identity.device_id.as_deref() != Some(device_id)
+                    {
+                        return Err(source_error("matrix_account_mismatch"));
+                    }
+                    let live = client.access_token()
+                        .ok_or_else(|| source_error("matrix_authorization_required"))?;
+                    if live == access_token {
+                        return Ok(());
+                    }
+                    if attempt == 0 {
+                        access_token = live;
+                    }
                 }
-                let access_token = client
-                    .access_token()
-                    .ok_or_else(|| source_error("matrix_authorization_required"))?;
-                let client_id = oauth
-                    .client_id()
-                    .ok_or_else(|| source_error("matrix_oauth_sign_in_required"))?
-                    .as_str()
-                    .into();
-                Ok((access_token, client_id))
+                Err(source_error("matrix_authorization_unavailable"))
             }
             .await
             .map_err(|e| (e.status, e.code));
-            guard.done = true;
             {
-                let mut slot = service
-                    .0
-                    .token_whoami_inflight
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if slot.as_ref().is_some_and(|active| active.id == leader_id) {
-                    *slot = None;
+                let mut slot = service.0.token_whoami.lock().unwrap_or_else(|e| e.into_inner());
+                if !matches!(slot.as_ref(), Some(TokenWhoami::Inflight { id, .. }) if *id == leader_id) {
+                    drop(slot);
+                    service.check().map_err(|e| source_error(&e))?;
+                    return Err(source_error("matrix_authorization_unavailable"));
                 }
-            }
-            if outcome.is_ok()
-                && let Ok(mut checked) = service.0.matrix_checked.try_lock()
-            {
-                *checked = Some(std::time::Instant::now());
+                *slot = outcome.is_ok().then(|| TokenWhoami::Verified {
+                    client_revision: service.0.client_revision,
+                    access_token: access_token.clone(),
+                    client_id: client_id.to_owned(),
+                    expires_at: std::time::Instant::now() + MATRIX_PROOF_TTL,
+                });
+                guard.done = true;
             }
             let _ = leader_tx.send(Some(outcome.clone()));
-            match outcome {
-                Ok((access_token, client_id)) => Ok(MatrixAccessToken {
-                    access_token,
-                    client_id,
-                }),
-                Err((status, code)) => Err(NativeError { status, code }),
+            outcome.map_err(|(status, code)| NativeError { status, code })?;
+            let token = checked_token(access_token)?;
+            if let Ok(mut checked) = service.0.matrix_checked.try_lock() {
+                *checked = Some(std::time::Instant::now());
             }
+            Ok(token)
         })
     }
     fn refresh_access_token(
@@ -429,17 +492,10 @@ impl MatrixTokenSource for SdkTokens {
             if client.oauth().client_id().is_none() {
                 return Err(source_error("matrix_oauth_sign_in_required"));
             }
-            *service
-                .0
-                .token_whoami_inflight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-            refresh_sdk_oauth(&client, || service.check().map_err(|e| source_error(&e))).await?;
-            *service
-                .0
-                .token_whoami_inflight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
+            service.invalidate_token_proof();
+            let result = refresh_sdk_oauth(&client, || service.check().map_err(|e| source_error(&e))).await;
+            service.invalidate_token_proof();
+            result?;
             // Fresh SDK whoami and issuer/device checks prove the rotated token.
             // A late account transition cannot authorize its old snapshot.
             self.access_token().await
@@ -466,15 +522,32 @@ mod shared_intake;
 #[cfg(feature="shared-budget-execution")]
 mod shared_budget;
 
+/// Weak registrations let a hidden panel keep its UI and lease while
+/// dropping just the in-process clients when custody changes.
+pub(crate) trait LocalCache: Send + Sync {
+    fn release_local(&self);
+}
+
+#[derive(Default)]
+struct LocalCustody {
+    caches: Mutex<Vec<std::sync::Weak<dyn LocalCache>>>,
+    owners: Mutex<Vec<::hagency::native_owner::WeakNativeOwner>>,
+    drains: std::sync::atomic::AtomicUsize,
+    #[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
+    requesting: std::sync::atomic::AtomicBool,
+}
 struct Inner {
+    local: LocalCustody,
     admission_poll: polling::PollSlot<Option<(std::time::Instant, bool)>>,
     approvals_poll: polling::PollSlot<()>,
     encrypted_approvals: Option<::hagency::encrypted_approvals::Inbox>,
     shared_approvals_unconfigured: std::sync::atomic::AtomicBool,
     origin: String,
     owner: String,
+    device_id: Option<matrix_sdk::ruma::OwnedDeviceId>,
     epoch: u64,
     client_revision: u64,
+    identity: Arc<str>,
     // A completed OAuth sign-in permits one native registration. Restoring an
     // active native session also discards it; it cannot authorize a later revoke.
     explicit_reenrollment: std::sync::atomic::AtomicBool,
@@ -497,7 +570,7 @@ struct Inner {
     retired: std::sync::atomic::AtomicBool,
     logout_requested: std::sync::atomic::AtomicBool,
     matrix_checked: tokio::sync::Mutex<Option<std::time::Instant>>,
-    token_whoami_inflight: Mutex<Option<WhoamiInflight>>,
+    token_whoami: Mutex<Option<TokenWhoami>>,
     token_whoami_seq: std::sync::atomic::AtomicU64,
 }
 #[derive(Clone)]
@@ -572,6 +645,9 @@ impl Service {
         if let Err(code) = &state {
             makepad_widgets::warning!("Owner root unavailable: {code}");
         }
+        let identity: Arc<str> = serde_json::to_string(&(epoch, client_revision, &origin, &owner))
+            .unwrap_or_default()
+            .into();
         let service = Self(Arc::new(Inner {
             admission_poll: Default::default(),
             approvals_poll: Default::default(),
@@ -579,8 +655,10 @@ impl Service {
             shared_approvals_unconfigured: Default::default(),
             origin,
             owner,
+            device_id: client.device_id().map(ToOwned::to_owned),
             epoch,
             client_revision,
+            identity,
             explicit_reenrollment: std::sync::atomic::AtomicBool::new(
                 signin::consume(&client, epoch, client_revision),
             ),
@@ -588,6 +666,7 @@ impl Service {
             state,
             native: tokio::sync::Mutex::new(None),
             remote: Mutex::new(None),
+            local: Default::default(),
             native_retirement: Mutex::new(None),
             current_initialization: Mutex::new(None),
             setup_pending: std::sync::atomic::AtomicBool::new(false),
@@ -598,7 +677,7 @@ impl Service {
             retired: std::sync::atomic::AtomicBool::new(false),
             logout_requested: std::sync::atomic::AtomicBool::new(false),
             matrix_checked: tokio::sync::Mutex::new(None),
-            token_whoami_inflight: Mutex::new(None),
+            token_whoami: Mutex::new(None),
             token_whoami_seq: std::sync::atomic::AtomicU64::new(0),
         }));
         *current = Some(service.clone());
@@ -612,9 +691,13 @@ impl Service {
     /// Request pin includes SDK replacement even for the same Matrix account.
     /// The engine independently pins issuer/subject in every ledger/provider path.
     pub fn identity(&self) -> String {
-        serde_json::to_string(&(self.0.epoch, self.0.client_revision, &self.0.origin, &self.0.owner)).unwrap_or_default()
+        self.0.identity.as_ref().to_owned()
     }
-    fn check(&self) -> Result<(), String> {
+    /// Zero-allocation borrow of [`Self::identity`] for hot event comparisons.
+    pub fn identity_str(&self) -> &str {
+        &self.0.identity
+    }
+    pub(crate) fn check(&self) -> Result<(), String> {
         if PROCESS_CLOSING.load(std::sync::atomic::Ordering::Acquire)
             || self.0.retired.load(std::sync::atomic::Ordering::Acquire)
             || self.0.epoch != crate::account_session::epoch()
@@ -626,9 +709,19 @@ impl Service {
         {
             return Err("matrix_account_changed".into());
         }
+        self.check_owner_session()
+    }
+
+    // Logout has already retired this service. Still require its exact SDK
+    // generation, device, owner and origin before any durable withdrawal.
+    fn check_owner_session(&self) -> Result<(), String> {
+        if self.0.epoch != crate::account_session::epoch() {
+            return Err("matrix_account_changed".into());
+        }
         let client = crate::sliding_sync::get_client().ok_or("matrix_sign_in_required")?;
         if self.0.client_revision != crate::sliding_sync::client_revision()
             || client.homeserver().as_str() != self.0.origin
+            || client.device_id() != self.0.device_id.as_deref()
             || client
                 .user_id()
                 .is_none_or(|id| id.as_str() != self.0.owner)
@@ -637,11 +730,42 @@ impl Service {
         }
         Ok(())
     }
-    async fn verify_matrix(&self, fresh: bool) -> Result<(), String> {
+    fn invalidate_token_proof(&self) {
+        *self.0.token_whoami.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    /// A phone always uses the in-process SDK owner. Prove its exact bearer
+    /// once, so authorization and concurrent polls can reuse the same proof.
+    /// A desktop daemon can have a different token source.
+    async fn verify_owner_matrix(&self) -> Result<(), String> {
+        if super::PHONE {
+            self.verify_mobile_owner().await
+        } else {
+            self.verify_matrix(false).await
+        }
+    }
+    async fn verify_mobile_owner(&self) -> Result<(), String> {
+        let result = SdkTokens(Arc::downgrade(&self.0), Mutex::new(None)).access_token().await;
+        self.check()?;
+        match result {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                *self.0.matrix_checked.lock().await = None;
+                if matrix_proof_ends_session(&error) {
+                    self.suspend().await?;
+                } else if error.code == "matrix_account_mismatch" {
+                    // A device mismatch also fails the stronger proof. Only
+                    // suspend access after confirming the account mismatch.
+                    self.verify_matrix(true).await?;
+                }
+                Err(error.code)
+            }
+        }
+    }
+    pub(crate) async fn verify_matrix(&self, fresh: bool) -> Result<(), String> {
         self.check()?;
         let mut checked = self.0.matrix_checked.lock().await;
         self.check()?;
-        if !fresh && checked.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(30)) {
+        if !fresh && checked.is_some_and(|t| t.elapsed() < MATRIX_PROOF_TTL) {
             return Ok(());
         }
         let client = crate::sliding_sync::get_client().ok_or("matrix_sign_in_required")?;
@@ -655,14 +779,15 @@ impl Service {
             }
             Ok(_) => {
                 drop(checked);
-                self.shutdown().await;
+                self.suspend().await?;
                 Err("matrix_account_mismatch".into())
             }
             Err(error) => {
                 *checked = None;
+                self.invalidate_token_proof();
                 if matrix_proof_ends_session(&error) {
                     drop(checked);
-                    self.shutdown().await;
+                    self.suspend().await?;
                 }
                 Err(error.code)
             }
@@ -733,13 +858,15 @@ impl Service {
         let room = client.get_room(matrix_sdk::ruma::RoomId::parse(room_id).map_err(|_| "invalid_room_id")?.as_ref()).ok_or("room_join_required")?;
         if room.state() != matrix_sdk::RoomState::Joined { return Err("room_join_required".into()); }
         let result = tokio::time::timeout(std::time::Duration::from_secs(20), async {
-            let roster = self.execute(Command::RoomAgents).await?;
-            let projects = self.execute(Command::Projects).await?;
+            let (roster, projects) = tokio::try_join!(
+                self.execute(Command::RoomAgents),
+                self.execute(Command::Projects),
+            )?;
             let projects = projects["projects"].as_array().ok_or("room_discovery_unavailable")?;
-            if projects.len() > 128 { return Err("room_discovery_incomplete".into()); }
-            for project in projects {
-                let Some(id) = project["id"].as_str() else {continue;};
-                let rooms = self.execute(Command::ProjectRooms {project_id:id.into()}).await?;
+            let room_lists = discovery_rows(projects, false, |id| {
+                self.execute(Command::ProjectRooms { project_id: id.into() })
+            }).await?;
+            for (_, id, rooms) in room_lists {
                 if rooms["rooms"].as_array().is_some_and(|rooms| rooms.iter().any(|room| room["roomId"] == room_id && room["active"] == true)) {
                     self.check()?;
                     return Ok(serde_json::json!({"roomId":room_id,"projectId":id,"agents":roster["agents"]}));
@@ -758,40 +885,101 @@ impl Service {
         let room = client.get_room(matrix_sdk::ruma::RoomId::parse(room_id).map_err(|_| "invalid_room_id")?.as_ref()).ok_or("room_join_required")?;
         if room.state() != matrix_sdk::RoomState::Joined {return Err("room_join_required".into());}
         let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            let roster = self.execute(Command::Agents).await?;
-            let devices = self.execute(Command::Devices).await?;
+            let (roster, devices, placeable, joined_members) = tokio::try_join!(
+                self.execute(Command::Agents),
+                self.execute(Command::Devices),
+                self.execute(Command::RoomAgents),
+                async {
+                    room.members_no_sync(matrix_sdk::RoomMemberships::JOIN)
+                        .await
+                        .map_err(|_| "room_discovery_unavailable".to_owned())
+                },
+            )?;
             let agents = roster["agents"].as_array().ok_or("room_discovery_unavailable")?;
-            if agents.len() > 128 {return Err("room_discovery_incomplete".into());}
-            let mut services = Vec::new();
-            for agent in agents {
-                if agent["state"] != "active" {continue;}
-                let Some(id) = agent["id"].as_str() else {continue;};
-                let bindings = self.execute(Command::Bindings {agent_id:id.into()}).await?;
-                let Some(binding) = bindings["bindings"].as_array().and_then(|rows| rows.iter().find(|b|b["roomId"] == room_id && matches!(b["state"].as_str(),Some("active"|"pending"|"suspended")))) else {continue;};
-                let Some(binding_id) = binding["id"].as_str() else {continue;};
-                let here = agent["executionDeviceId"].as_str().is_some_and(|device| devices["currentDeviceId"].as_str() == Some(device));
-                let runtime = if here {
-                    self.execute(Command::Local {agent_id:id.into(),action:LocalAction::AgentServiceStatus,input:None,binding_id:None,requester:None}).await
-                } else {Ok(Value::Null)};
-                services.push(serde_json::json!({"agentId":id,"bindingId":binding_id,"bindingState":binding["state"],"ownerServicePaused":binding["ownerServicePaused"],"service":runtime.as_ref().ok().and_then(|v|v.get("service")),"displayName":agent["displayName"],"thisDevice":here,"runtime":runtime.as_ref().ok().and_then(|v|v.get("runtime")),"statusAvailable":runtime.is_ok()}));
+            let all_bindings = discovery_rows(agents, true, |id| {
+                self.execute(Command::Bindings { agent_id: id.into() })
+            }).await?;
+            let current_device = devices["currentDeviceId"].as_str();
+            let mut matched = Vec::new();
+            let mut any_local = false;
+            for (agent, id, bindings) in all_bindings {
+                let Some(binding) = bindings["bindings"].as_array().and_then(|rows| {
+                    rows.iter().find(|b| {
+                        b["roomId"] == room_id
+                            && matches!(b["state"].as_str(), Some("active" | "pending" | "suspended"))
+                    })
+                }) else {
+                    continue;
+                };
+                let Some(binding_id) = binding["id"].as_str() else { continue };
+                let here = agent["executionDeviceId"]
+                    .as_str()
+                    .is_some_and(|device| current_device == Some(device));
+                if here {
+                    any_local = true;
+                }
+                matched.push((agent, id, binding_id.to_owned(), binding["state"].clone(), binding["ownerServicePaused"].clone(), here));
             }
-            let placeable = self.execute(Command::RoomAgents).await?;
-            let joined = room.members_no_sync(matrix_sdk::RoomMemberships::JOIN).await.map_err(|_| "room_discovery_unavailable")?
-                .iter().map(|member| member.user_id().to_string()).collect();
+            let batch_statuses = if !any_local {
+                None
+            } else {
+                self.execute(Command::AgentServiceStatuses)
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_object().cloned())
+            };
+            let mut services = Vec::with_capacity(matched.len());
+            for (agent, id, binding_id, binding_state, owner_service_paused, here) in matched {
+                let runtime = if here {
+                    if let Some(status) = batch_statuses.as_ref().and_then(|m| m.get(id)) {
+                        Ok(status.clone())
+                    } else {
+                        self.execute(Command::Local {
+                            agent_id: id.into(),
+                            action: LocalAction::AgentServiceStatus,
+                            input: None,
+                            binding_id: None,
+                            requester: None,
+                        })
+                        .await
+                    }
+                } else {
+                    Ok(Value::Null)
+                };
+                services.push(serde_json::json!({
+                    "agentId": id,
+                    "bindingId": binding_id,
+                    "bindingState": binding_state,
+                    "ownerServicePaused": owner_service_paused,
+                    "service": runtime.as_ref().ok().and_then(|v| v.get("service")),
+                    "displayName": agent["displayName"],
+                    "thisDevice": here,
+                    "runtime": runtime.as_ref().ok().and_then(|v| v.get("runtime")),
+                    "statusAvailable": runtime.is_ok(),
+                }));
+            }
+            let joined = joined_members.iter().map(|member| member.user_id().to_string()).collect();
             services.extend(pool_agents_in_room(&roster["agents"], &placeable["agents"], &joined));
             Ok(serde_json::json!({"roomId":room_id,"services":services}))
         }).await.map_err(|_|"room_discovery_unavailable")?;
         self.check()?;
         result
     }
-    pub async fn execute(&self, command: Command) -> Result<Value, String> {
+    pub fn execute(&self, command: Command) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(self.execute_inner(command))
+    }
+    async fn execute_inner(&self, command: Command) -> Result<Value, String> {
         self.check()?;
         if matches!(command, Command::BeginLogin) {
             return Err("matrix_oauth_sign_in_required".into());
         }
+        let needs_host = needs_local_agent_host(&command);
+        if needs_host {
+            self.require_local_agent_host()?;
+        }
         // Logout may always stop this pinned owner even when Matrix is offline.
         if !matches!(command, Command::Logout) {
-            self.verify_matrix(false).await?;
+            self.verify_owner_matrix().await?;
         }
         let result = if let Some(remote) = self.remote_client().await? {
             if matches!(command, Command::Logout) { remote.sign_out().await.map(|_| Value::Null) }
@@ -820,6 +1008,10 @@ impl Service {
                 })
             }
         } else {
+            // Assignment may have changed during Matrix verification.
+            if needs_host && self.local_management_only()? {
+                return Err("owner_daemon_hosting_required".into());
+            }
             self.native_owner().await?.execute(command).await
         }.map_err(|e| e.code);
         if let Err(e) = self.check() {
@@ -859,6 +1051,7 @@ impl Service {
         // Only the owner's own Agent: checked before the Room is registered for
         // it, so inviting someone else's `_hagency_agt_*` account changes nothing.
         invited_agent(&self.execute(Command::RoomAgents).await?, user)?;
+        crate::home::agent_service::prepare(self, room).await?;
         let context = crate::home::room_registration::agents_for_room(self, room).await?;
         let command = invited_agent_command(&context, room, user)?;
         let Command::BindAgent {agent_id, ..} = &command else {unreachable!()};
@@ -867,7 +1060,22 @@ impl Service {
         self.check()?;
         invited_agent_joined(&value, &agent, room)
     }
+    /// Only a confirmed native prompt may request a new device generation.
+    /// A hosted executor owns separate credentials and must recover in Hosting.
+    pub(crate) async fn reauthorize_device(&self, until: std::time::Instant) -> Result<(), String> {
+        self.verify_matrix(true).await?;
+        if self.daemon_home()?.is_some() {
+            return Err("owner_daemon_hosting_required".into());
+        }
+        self.native_owner_with_approval(Some(until)).await?;
+        self.check()
+    }
+
     async fn native_owner(&self) -> Result<NativeOwner, String> {
+        self.native_owner_with_approval(None).await
+    }
+
+    async fn native_owner_with_approval(&self, until: Option<std::time::Instant>) -> Result<NativeOwner, String> {
         // On macOS only the owner daemon executes (ADR-192). An account the
         // daemon does not host (another account is hosted, or hosting is not
         // set up) still opens its own root here for management requests such
@@ -885,14 +1093,15 @@ impl Service {
                 self.cleanup_unpublished_native_owner().await?;
                 self.check()?;
                 let selected = self.load_current_initialization().await?;
+                let source = Arc::new(SdkTokens(Arc::downgrade(&self.0), Mutex::new(until)));
                 let opened = if let Some(selection) = &selected {
                     selection.open_with_matrix_guarded(
                         self.root()?, &self.0.origin, &self.0.owner,
-                        Arc::new(SdkTokens(Arc::downgrade(&self.0))),
+                        source,
                         |owner| self.register_native_owner(owner).map_err(|code| source_error(&code)),
                     ).await
                 } else {
-                    self.open_current_owner().await
+                    self.open_current_owner(source).await
                 };
                 let owner = match opened {
                     Ok(owner) => owner,
@@ -944,11 +1153,11 @@ impl Service {
         }
         Ok(native)
     }
-    async fn open_current_owner(&self) -> Result<NativeOwner, NativeError> {
+    async fn open_current_owner(&self, source: Arc<SdkTokens>) -> Result<NativeOwner, NativeError> {
         let root = self.root().map_err(|code| NativeError { status: 409, code })?;
         NativeOwner::open_with_matrix_guarded(
             root, &self.0.origin, &self.0.owner,
-            Arc::new(SdkTokens(Arc::downgrade(&self.0))),
+            source,
             |owner| self.register_native_owner(owner).map_err(|code| source_error(&code)),
         ).await
     }
@@ -1070,7 +1279,13 @@ impl Service {
         .await
     }
 
-    pub(crate) async fn shared_permissions_detailed(&self, command: ::hagency::native_owner::ManagementCommand) -> Result<Value,super::permission_failure::PermissionFailure> {
+    pub(crate) fn shared_permissions_detailed(
+        &self,
+        command: ::hagency::native_owner::ManagementCommand,
+    ) -> BoxFuture<'_, Result<Value, super::permission_failure::PermissionFailure>> {
+        Box::pin(self.shared_permissions_detailed_inner(command))
+    }
+    async fn shared_permissions_detailed_inner(&self, command: ::hagency::native_owner::ManagementCommand) -> Result<Value,super::permission_failure::PermissionFailure> {
         use ::hagency::native_owner::{ManagementCommand,ManagementPackage,ManagementPermission};
         if !matches!(&command,ManagementCommand::SharedApprovals{..}|ManagementCommand::SharedApprovalDecide{..}|ManagementCommand::SharedSentAgain{..}) {return Err("invalid_permission_command".into());}
         let package = || ManagementPackage {
@@ -1142,7 +1357,12 @@ impl Service {
     pub async fn management_until(&self,package: ::hagency::native_owner::ManagementPackage,until:std::time::Instant)->Result<Arc<::hagency::daemon::bridge::ManagementClient>,String>{self.management_scoped(package,Some(until)).await}
     async fn management_scoped(&self,mut package: ::hagency::native_owner::ManagementPackage,until:Option<std::time::Instant>)->Result<Arc<::hagency::daemon::bridge::ManagementClient>,String>{
         self.check()?;
-        self.verify_matrix(false).await?;
+        let started = (super::PHONE && until.is_some()).then(std::time::Instant::now);
+        let verified = self.verify_owner_matrix().await;
+        if let Some(started) = started {
+            makepad_widgets::log!("Hagency connect matrix_ms={} ok={}", started.elapsed().as_millis(), verified.is_ok());
+        }
+        verified?;
         package.account_epoch = self.0.epoch.checked_add(1).ok_or("matrix_account_changed")?;
         let management = if let Some(remote) = self.remote_client().await? {
             match until {Some(until)=>remote.management_until(package,until).await,None=>remote.management(package).await}.map_err(|e|e.code)?
@@ -1182,10 +1402,32 @@ impl Service {
             }
             return Err("matrix_account_changed".into());
         }
+        let mut owners = self.0.local.owners.lock().unwrap_or_else(|p| p.into_inner());
+        owners.retain(|weak| weak.alive());
+        owners.push(owner.downgrade());
         *handle = Some(owner.clone());
         Ok(())
     }
+    pub(crate) fn on_local_release(&self, cache: &Arc<impl LocalCache + 'static>) {
+        let weak = Arc::downgrade(&(cache.clone() as Arc<dyn LocalCache>));
+        let mut caches = self.0.local.caches.lock().unwrap_or_else(|p| p.into_inner());
+        caches.retain(|w| w.strong_count() > 0);
+        if !caches.iter().any(|w| w.ptr_eq(&weak)) {
+            caches.push(weak);
+        }
+    }
+
     fn retire_poll_clients(&self) {
+        let caches = self
+            .0
+            .local
+            .caches
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        for cache in caches.iter().filter_map(std::sync::Weak::upgrade) {
+            cache.release_local();
+        }
         self.0.admission_poll.retire();
         self.0.approvals_poll.retire();
     }
@@ -1194,6 +1436,7 @@ impl Service {
         self.0
             .retired
             .store(true, std::sync::atomic::Ordering::Release);
+        self.invalidate_token_proof();
         self.retire_poll_clients();
         self.0.allocations.retire();
         #[cfg(feature = "shared-execution")]
@@ -1221,6 +1464,57 @@ pub(crate) mod retirement_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_host_gate_blocks_execution_but_keeps_management_and_logout() {
+        use crate::hagency::hosting::{Execution, SetupReason};
+        let local = |action| Command::Local {
+            agent_id: "a".into(), action, input: None, binding_id: None, requester: None,
+        };
+        for action in [LocalAction::RuntimeStart, LocalAction::StartAgentService,
+            LocalAction::Decision { approval_id: "a".into() }] {
+            assert!(needs_local_agent_host(&local(action)));
+        }
+        assert!(needs_local_agent_host(&Command::AgentConfiguration {
+            agent_id: "a".into(), expected_generation: 1, idempotency_key: "k".into(),
+            command: Box::new(local(LocalAction::StartAgentService)),
+        }));
+        for command in [Command::Logout, Command::Projects, Command::Agents, Command::RoomAgents,
+            local(LocalAction::AgentModel), local(LocalAction::SaveAgentPolicy),
+            local(LocalAction::RuntimeStop), local(LocalAction::StopAgentService),
+            local(LocalAction::AgentServiceStatus)] {
+            assert!(!needs_local_agent_host(&command));
+        }
+        for (execution, expected) in [
+            (Execution::Setup(SetupReason::NotEnrolled), LocalAgentHost::HostingNotSetUp),
+            (Execution::Setup(SetupReason::StaleRoot), LocalAgentHost::HostingNotSetUp),
+            (Execution::Setup(SetupReason::OtherOwner), LocalAgentHost::OtherAccount),
+            (Execution::Daemon { home: "fixture".into() }, LocalAgentHost::Here),
+            (Execution::InProcess, LocalAgentHost::Here),
+        ] {
+            let host = LocalAgentHost::of(&execution);
+            assert_eq!(host, expected);
+            assert_eq!(host.require().is_ok(), expected == LocalAgentHost::Here);
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_keeps_projects_and_active_agents_beyond_the_first_batch() {
+        let mut rows: Vec<_> = (0..129).map(|i|
+            serde_json::json!({"id":i.to_string(),"state":"suspended"})
+        ).collect();
+        rows[128]["state"] = Value::from("active");
+        let fetch = |id: &str| std::future::ready(Ok(Value::from(id)));
+        let projects = discovery_rows(&rows, false, fetch).await.unwrap();
+        assert_eq!(projects.len(), 129);
+        assert_eq!(projects[128], (&rows[128], "128", Value::from("128")));
+        let agents = discovery_rows(&rows, true, fetch).await.unwrap();
+        assert_eq!(agents, vec![projects[128].clone()]);
+        let result = discovery_rows(&rows, false, |id| std::future::ready(
+            if id == "128" { Err("unavailable".to_owned()) } else { Ok(Value::Null) }
+        )).await;
+        assert_eq!(result.unwrap_err(), "unavailable");
+    }
+
     fn matrix_probe_api_error(
         status: u16,
         kind: matrix_sdk::ruma::api::error::ErrorKind,
@@ -1418,7 +1712,8 @@ mod tests {
             Command::Provider {action: ProviderAction::Models},
             Command::Binding {agent_id:"a".into(),binding_id:"b".into(),action:BindingAction::Status},
             Command::Local {agent_id:"a".into(),action:LocalAction::Runtime,input:None,binding_id:None,requester:None},
-            Command::Local {agent_id:"a".into(),action:LocalAction::IssueWatch,input:None,binding_id:None,requester:None}] {
+            Command::Local {agent_id:"a".into(),action:LocalAction::IssueWatch,input:None,binding_id:None,requester:None},
+            Command::Local {agent_id:"a".into(),action:LocalAction::RoomRoles,input:None,binding_id:None,requester:None}] {
             assert!(management_read(&command), "{command:?}");
         }
         for command in [Command::AssignAgentToCurrentDevice {agent_id:"a".into(),expected_generation:4}, Command::CreateAgent {input:serde_json::json!({})},
@@ -1434,7 +1729,8 @@ mod tests {
             Command::Local {agent_id:"a".into(),action:LocalAction::SaveAgentPolicy,input:None,binding_id:None,requester:None},
             Command::Local {agent_id:"a".into(),action:LocalAction::Decision {approval_id:"p".into()},input:None,binding_id:None,requester:None},
             Command::Local {agent_id:"a".into(),action:LocalAction::Runtime,input:Some(serde_json::json!({})),binding_id:None,requester:None},
-            Command::Local {agent_id:"a".into(),action:LocalAction::SaveIssueWatch,input:Some(serde_json::json!({})),binding_id:None,requester:None}] {
+            Command::Local {agent_id:"a".into(),action:LocalAction::SaveIssueWatch,input:Some(serde_json::json!({})),binding_id:None,requester:None},
+            Command::Local {agent_id:"a".into(),action:LocalAction::SaveRoomRole,input:Some(serde_json::json!({})),binding_id:None,requester:None}] {
             assert!(!management_read(&command), "{command:?}");
         }
     }

@@ -1,7 +1,8 @@
 //! Background tasks that subscribe to the Matrix SpaceService in order to
 //! track changes to the user's joined spaces and send updates the UI.
 
-use std::{collections::{HashMap, HashSet}, iter::Peekable, sync::Arc};
+use std::{iter::Peekable, sync::Arc};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use eyeball_im::VectorDiff;
 use futures_util::{FutureExt, StreamExt};
 use imbl::Vector;
@@ -59,6 +60,12 @@ pub enum SpaceRequest {
         space_id: OwnedRoomId,
         parent_chain: ParentChain,
     },
+    /// Reset and re-paginate a space's room list from the homeserver after a space membership change
+    /// (such as creating and linking a new room into that space).
+    RefreshChildren {
+        space_id: OwnedRoomId,
+        parent_chain: ParentChain,
+    },
     /// Get fully-detailed info about all children (rooms and subspaces) in this space.
     ///
     /// This is intended for cases when you need all info about subspaces and child rooms.
@@ -91,6 +98,8 @@ enum SpaceRoomListRequest {
     GetDetailedChildren,
     /// Paginate this space to get info about more of its children.
     Paginate,
+    /// Reset the pagination cursor and fetch the first page again.
+    Refresh,
     /// Re-subscribe to this space's subspaces, restarting any backend space sync tasks
     /// that may have stopped due to another space being left.
     ResubscribeSubspaces,
@@ -162,7 +171,7 @@ pub async fn space_service_loop(client: Client) -> anyhow::Result<()> {
 
     // The set of async tasks that are handling room list requests for each top-level joined space,
     // along with a sender to send `SpaceRoomListRequest`s to those tasks.
-    let mut space_room_list_tasks: HashMap<OwnedRoomId, SpaceRoomListTask> = HashMap::new();
+    let mut space_room_list_tasks: HashMap<OwnedRoomId, SpaceRoomListTask> = HashMap::default();
     // A closure to make it easier to use/spawn a `space_room_list_loop` task.
     let get_or_spawn_space_room_list = async |
         space_room_list_tasks: &mut HashMap<OwnedRoomId, SpaceRoomListTask>,
@@ -203,8 +212,17 @@ pub async fn space_service_loop(client: Client) -> anyhow::Result<()> {
     // Start every loop from an empty spaces bar, so a session with no spaces
     // never shows the spaces of an earlier one.
     enqueue_spaces_list_update(SpacesListUpdate::ClearSpaces);
+    enqueue_rooms_list_update(RoomsListUpdate::ClearSpaceNames);
     for space in &initial_spaces {
         add_new_space(space, &client);
+        if is_still_in_space(space) {
+            let sender = get_or_spawn_space_room_list(
+                &mut space_room_list_tasks,
+                &space.room_id,
+                &ParentChain::new(),
+            ).await;
+            let _ = sender.send(SpaceRoomListRequest::GetChildren);
+        }
     }
     let mut all_joined_spaces: Vector<SpaceRoom> = initial_spaces;
     if LOG_SPACE_SERVICE_DIFFS { log!("space_service: initial set: {all_joined_spaces:?}"); }
@@ -226,6 +244,12 @@ pub async fn space_service_loop(client: Client) -> anyhow::Result<()> {
                     let sender = get_or_spawn_space_room_list(&mut space_room_list_tasks, &space_id, &parent_chain).await;
                     if sender.send(SpaceRoomListRequest::GetChildren).is_err() {
                         error!("BUG: failed to send GetRooms request to space room list loop for space {space_id}");
+                    }
+                }
+                SpaceRequest::RefreshChildren { space_id, parent_chain } => {
+                    let sender = get_or_spawn_space_room_list(&mut space_room_list_tasks, &space_id, &parent_chain).await;
+                    if sender.send(SpaceRoomListRequest::Refresh).is_err() {
+                        error!("BUG: failed to send Refresh request to space room list loop for space {space_id}");
                     }
                 }
                 SpaceRequest::SubscribeToSpaceRoomList { space_id, parent_chain } => {
@@ -311,7 +335,7 @@ pub async fn space_service_loop(client: Client) -> anyhow::Result<()> {
                         let top_level_spaces = space_service.top_level_joined_spaces().await;
                         let mut dock_space = None;
                         let mut current_id = space_name_id.room_id().clone();
-                        let mut visited = HashSet::new();
+                        let mut visited = HashSet::default();
                         while visited.insert(current_id.clone()) {
                             if let Some(ancestor) = top_level_spaces.iter().find(|s| s.room_id == current_id) {
                                 dock_space = Some(RoomNameId::new(
@@ -470,6 +494,18 @@ pub async fn space_service_loop(client: Client) -> anyhow::Result<()> {
                         let _ = task.sender.send(SpaceRoomListRequest::ResubscribeSubspaces);
                     }
                 }
+                let added: Vec<OwnedRoomId> = all_joined_spaces.iter()
+                    .filter(|s| is_still_in_space(s) && !known_space_ids.contains(&s.room_id))
+                    .map(|s| s.room_id.clone())
+                    .collect();
+                for space_id in &added {
+                    let sender = get_or_spawn_space_room_list(
+                        &mut space_room_list_tasks,
+                        space_id,
+                        &ParentChain::new(),
+                    ).await;
+                    let _ = sender.send(SpaceRoomListRequest::GetChildren);
+                }
                 known_space_ids = all_joined_spaces.iter()
                     .filter(|s| is_still_in_space(s))
                     .map(|s| s.room_id.clone())
@@ -506,6 +542,10 @@ fn add_new_space(space: &SpaceRoom, client: &Client) {
     // If this space was renamed since the last time we received it,
     // Rinx might be showing an out-of-date name, so broadcast the new name.
     Cx::post_action(AppStateAction::RoomNameUpdated(jsi.space_name_id.clone()));
+    enqueue_rooms_list_update(RoomsListUpdate::UpsertSpaceName {
+        space_id: space.room_id.clone(),
+        name: space.display_name.clone(),
+    });
     enqueue_spaces_list_update(SpacesListUpdate::AddJoinedSpace(jsi));
 
     // now that we've enqueued the `AddJoinedSpace` update, we can fetch its avatar.
@@ -645,6 +685,10 @@ async fn update_space(
 
         if old_space.display_name != new_space.display_name {
             log!("Updating space {} name: {:?} --> {:?}", new_space_id, old_space.display_name, new_space.display_name);
+            enqueue_rooms_list_update(RoomsListUpdate::UpsertSpaceName {
+                space_id: new_space_id.clone(),
+                name: new_space.display_name.clone(),
+            });
             enqueue_spaces_list_update(SpacesListUpdate::UpdateSpaceName {
                 space_id: new_space_id.clone(),
                 new_space_name: new_space.display_name.clone(),
@@ -733,6 +777,9 @@ async fn update_space(
 
 /// Invoked when the space service has received an update to remove an existing space.
 fn remove_space(space: &SpaceRoom) {
+    enqueue_rooms_list_update(RoomsListUpdate::RemoveSpaceName {
+        space_id: space.room_id.clone(),
+    });
     enqueue_spaces_list_update(SpacesListUpdate::RemoveSpace {
         space_id: space.room_id.clone(),
         new_state: space.state,
@@ -810,7 +857,7 @@ async fn space_room_list_loop(
     paginate_once().await;
 
     // The set of subspaces within this `space_id` that are already known to us.
-    let mut known_subspaces = HashSet::new();
+    let mut known_subspaces = HashSet::default();
 
     let (mut all_rooms_in_space, mut space_room_stream) = space_room_list.subscribe_to_room_updates().await;
     handle_subspaces(&space_id, &parent_chain, &mut known_subspaces, all_rooms_in_space.iter(), &request_sender);
@@ -880,6 +927,10 @@ async fn space_room_list_loop(
                 SpaceRoomListRequest::Paginate => {
                     paginate_once().await;
                 }
+                SpaceRoomListRequest::Refresh => {
+                    space_room_list.reset().await;
+                    paginate_once().await;
+                }
                 SpaceRoomListRequest::ResubscribeSubspaces => {
                     known_subspaces.clear();
                     handle_subspaces(
@@ -908,6 +959,12 @@ async fn space_room_list_loop(
                 && latest_space_details.as_ref() != Some(&new_details)
             {
                 latest_space_details = Some(new_details.clone());
+                if !new_details.display_name.trim().is_empty() {
+                    enqueue_rooms_list_update(RoomsListUpdate::UpsertSpaceName {
+                        space_id: new_details.room_id.clone(),
+                        name: new_details.display_name.clone(),
+                    });
+                }
                 Cx::post_action(SpaceRoomListAction::SpaceDetails(new_details));
             }
         }
@@ -1002,6 +1059,12 @@ fn handle_subspaces<'a>(
     request_sender: &UnboundedSender<SpaceRequest>,
 ) {
     for sr in changed_space_rooms.filter(|&sr| sr.is_space()) {        
+        if !sr.display_name.trim().is_empty() {
+            enqueue_rooms_list_update(RoomsListUpdate::UpsertSpaceName {
+                space_id: sr.room_id.clone(),
+                name: sr.display_name.clone(),
+            });
+        }
         if known_subspaces.contains(&sr.room_id) {
             continue;
         }
@@ -1028,8 +1091,8 @@ fn handle_subspaces<'a>(
 fn space_children_to_hash_sets(
     all_rooms_in_space: &Vector<SpaceRoom>
 ) -> (Arc<HashSet<OwnedRoomId>>, Arc<HashSet<OwnedRoomId>>) {
-    let mut direct_child_rooms = HashSet::new();
-    let mut direct_subspaces = HashSet::new();
+    let mut direct_child_rooms = HashSet::default();
+    let mut direct_subspaces = HashSet::default();
     for sr in all_rooms_in_space.iter() {
         if sr.is_space() {
             direct_subspaces.insert(sr.room_id.clone());

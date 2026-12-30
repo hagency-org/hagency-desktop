@@ -171,10 +171,16 @@ impl OwnerGrantIntents {
         let facts = self.succession_facts(&io, registry, &head, kind).await?;
         let form = Box::pin(self.publication_form(registry, contribution.clone())).await?;
         io.check().await?;
-        if form.resource_id != head.receipt.resource_id
-            || form.context.resource_revision != head.receipt.resource_revision
-        {
+        if form.resource_id != head.receipt.resource_id {
             return Err(failure(409, "management_enrollment_changed"));
+        }
+        if form.context.resource_revision != head.receipt.resource_revision {
+            tracing::warn!(
+                stage = "succession_form",
+                code = "owner_resource_revision_changed",
+                "Local resource revision changed after the pool admission was created"
+            );
+            return Err(failure(409, "owner_resource_revision_changed"));
         }
         let mut context = form.context;
         context.remaining_tokens = facts.max_tokens;

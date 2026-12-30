@@ -3,7 +3,7 @@ use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-#[cfg(all(unix, feature = "resource-adoption"))]
+#[cfg(all(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))), feature = "resource-adoption"))]
 #[path = "daemon_handoff_tests.rs"]
 mod daemon_handoff_tests;
 
@@ -42,7 +42,7 @@ fn current_profile_process(name: &str) -> Option<Directory> {
     const CASE: &str = "HAGENCY_RETIREMENT_CURRENT_PROFILE_CASE";
     if std::env::var(CASE).as_deref() != Ok(name) {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([name, "--exact", "--nocapture"])
+            .args([name, "--exact", "--nocapture", "--test-threads=1"])
             .env(CASE, name).output().unwrap();
         assert!(output.status.success(), "{} {}",
             String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
@@ -77,21 +77,28 @@ impl Fixture {
         let directory = Directory::new();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}/", listener.local_addr().unwrap());
+        let owner = "@owner:test".to_string();
+        let identity: Arc<str> = serde_json::to_string(&(1u64, 0u64, &origin, &owner))
+            .unwrap_or_default()
+            .into();
         let service = Service(Arc::new(Inner {
             admission_poll: Default::default(),
             approvals_poll: Default::default(),
             encrypted_approvals: None,
             shared_approvals_unconfigured: Default::default(),
             origin: origin.clone(),
-            owner: "@owner:test".into(),
+            owner,
+            device_id: None,
             epoch: 1,
             client_revision: 0,
+            identity,
             explicit_reenrollment: std::sync::atomic::AtomicBool::new(false),
             // A private registry and daemon home: never the user's own.
             locations: crate::hagency::hosting::Locations::at(&directory.0),
             state: Ok(directory.0.join("owner")),
             native: tokio::sync::Mutex::new(None),
             remote: Mutex::new(None),
+            local: Default::default(),
             native_retirement: Mutex::new(None),
             current_initialization: Mutex::new(None),
             setup_pending: std::sync::atomic::AtomicBool::new(false),
@@ -102,7 +109,7 @@ impl Fixture {
             retired: std::sync::atomic::AtomicBool::new(false),
             logout_requested: std::sync::atomic::AtomicBool::new(false),
             matrix_checked: tokio::sync::Mutex::new(None),
-            token_whoami_inflight: Mutex::new(None),
+            token_whoami: Mutex::new(None),
             token_whoami_seq: std::sync::atomic::AtomicU64::new(0),
         }));
         let requests = Arc::new(AtomicUsize::new(0));
@@ -317,7 +324,7 @@ async fn retired_desktop_cannot_reuse_explicit_signin_permission() {
         .0
         .explicit_reenrollment
         .store(true, Ordering::Release);
-    let source = SdkTokens(Arc::downgrade(&f.service.0));
+    let source = SdkTokens(Arc::downgrade(&f.service.0), Mutex::new(None));
     f.service.retire();
     assert!(!source.permits_explicit_reenrollment());
     assert!(!source.consume_explicit_reenrollment());
@@ -327,7 +334,7 @@ async fn retired_desktop_cannot_reuse_explicit_signin_permission() {
 
 #[test]
 fn dropped_desktop_cannot_authorize_native_reenrollment() {
-    let source = SdkTokens(Weak::new());
+    let source = SdkTokens(Weak::new(), Mutex::new(None));
     assert!(!source.permits_explicit_reenrollment());
     assert!(!source.consume_explicit_reenrollment());
 }
@@ -939,4 +946,272 @@ async fn owner_confirmed_device_reauthorization_rebinds_descriptor_and_restores_
     f.service.0.native_retirement.lock().unwrap().take();
     drop(owner);
     f.stop().await;
+}
+
+mod management_whoami {
+    use super::*;
+    use crate::persistence::credential_state::tests::isolated_case;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{method, path, path_regex}};
+
+    const WHOAMI: &str = "/_matrix/client/v3/account/whoami";
+
+    async fn setup() -> (Fixture, MockServer, matrix_sdk::Client, SdkTokens) {
+        let server = MockServer::start().await;
+        let origin = server.uri();
+        Mock::given(path("/_matrix/client/versions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"versions":["v1.15"]})))
+            .mount(&server).await;
+        Mock::given(path_regex("/auth_metadata$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issuer":format!("{origin}/auth/"),
+                "authorization_endpoint":format!("{origin}/auth/authorize"),
+                "token_endpoint":format!("{origin}/auth/token"),
+                "revocation_endpoint":format!("{origin}/auth/revoke"),
+                "response_types_supported":["code"],
+                "grant_types_supported":["authorization_code","refresh_token"],
+                "code_challenge_methods_supported":["S256"],
+                "token_endpoint_auth_methods_supported":["none"]
+            }))).mount(&server).await;
+        // Returning the same token on a second refresh tests forced revalidation.
+        Mock::given(method("POST")).and(path("/auth/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token":"rotated","refresh_token":"replacement","token_type":"Bearer","expires_in":3600
+            }))).mount(&server).await;
+        Mock::given(path_regex("/account_data/"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({"errcode":"M_NOT_FOUND","error":"missing"})))
+            .mount(&server).await;
+        Mock::given(method("GET")).and(path(WHOAMI))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "user_id":"@owner:test","device_id":"SYNTHETIC"
+            }))).with_priority(5).mount(&server).await;
+
+        let client = matrix_sdk::Client::builder().homeserver_url(&origin)
+            .handle_refresh_tokens().build().await.unwrap();
+        let saved: crate::persistence::PersistedUserSession = serde_json::from_value(json!({
+            "user_id":"@owner:test","device_id":"SYNTHETIC","access_token":"original",
+            "refresh_token":"refresh","oauth_client_id":"synthetic-client"
+        })).unwrap();
+        client.restore_session(saved.into_sdk()).await.unwrap();
+        crate::sliding_sync::test_set_current_client(Some(client.clone()));
+        let mut fixture = Fixture::new().await;
+        let inner = Arc::get_mut(&mut fixture.service.0).unwrap();
+        inner.origin = client.homeserver().to_string();
+        inner.epoch = crate::account_session::epoch();
+        inner.client_revision = crate::sliding_sync::client_revision();
+        inner.device_id = client.device_id().map(ToOwned::to_owned);
+        let tokens = SdkTokens(Arc::downgrade(&fixture.service.0), Mutex::new(None));
+        (fixture, server, client, tokens)
+    }
+
+    async fn bearers(server: &MockServer) -> Vec<String> {
+        server.received_requests().await.unwrap().into_iter()
+            .filter(|r| r.url.path() == WHOAMI)
+            .map(|r| r.headers["authorization"].to_str().unwrap().to_owned()).collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn quick_create_agent_and_approvals_only_use_the_current_enrollment() {
+        use std::os::unix::fs::DirBuilderExt;
+        use ::hagency::daemon::{accounts, enrollment::Enrollment};
+        use crate::hagency::quick_setup;
+        const NAME: &str = "hagency::backend::retirement_tests::management_whoami::quick_create_agent_and_approvals_only_use_the_current_enrollment";
+        if isolated_case(NAME, "HAGENCY_QUICK_CREATE_CHILD") { return; }
+        let (f, server, _client, _tokens) = setup().await;
+        let service = &f.service;
+        let base = service.0.locations.daemon_home();
+        let origin = &service.0.origin;
+        let owner = &service.0.owner;
+        let private = |dir: &std::path::Path| {
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).unwrap();
+        };
+        private(base);
+        // Both the legacy location and scoped homes may belong to somebody
+        // else, including the same Matrix ID on another server.
+        for case in 0..3 {
+            if case == 1 {
+                Enrollment::enroll(base, origin, "@other:test", None, &f._directory.0.join("b")).unwrap();
+            } else if case == 2 {
+                Enrollment::withdraw(base).unwrap();
+                let foreign = accounts::home(base, "https://other.test/", owner).unwrap();
+                private(&foreign);
+                Enrollment::enroll(&foreign, "https://other.test/", owner, None, &f._directory.0.join("c")).unwrap();
+            }
+            let host = if case == 0 { LocalAgentHost::HostingNotSetUp } else { LocalAgentHost::OtherAccount };
+            assert_eq!(service.local_agent_host().unwrap(), host);
+            assert!(service.local_management_only().unwrap());
+            assert_eq!(service.local_approvals().await.unwrap(), None);
+            for action in [LocalAction::RuntimeStart, LocalAction::StartAgentService] {
+                let cmd = Command::Local { agent_id: "a".into(), action, input: Some(json!({})),
+                    binding_id: None, requester: None };
+                assert_eq!(service.execute(cmd).await.unwrap_err(), "owner_daemon_hosting_required");
+            }
+            let spec = quick_setup::default_spec("agent".into(), ::hagency::simple_agent::Runtime::Codex);
+            assert_eq!(quick_setup::create_spec(service.clone(), spec, Default::default()).await.unwrap_err(),
+                "owner_daemon_hosting_required");
+            assert!(bearers(&server).await.is_empty());
+            assert!(service.0.native.lock().await.is_none());
+            assert!(service.0.remote.lock().unwrap().is_none());
+        }
+        let registered = ::hagency::owner_host::initialize(service.root().unwrap()).unwrap();
+        ::hagency::owner_roots::OwnerRoots::at(f._directory.0.join("resources")).unwrap()
+            .resolve(origin, owner, Some(&registered)).unwrap();
+        let here = accounts::home(base, origin, owner).unwrap();
+        private(&here);
+        Enrollment::enroll(&here, origin, owner, None, &registered).unwrap();
+        assert_eq!(service.local_agent_host().unwrap(), LocalAgentHost::Here);
+        assert_eq!(service.daemon_home().unwrap(), Some(here));
+        service.require_local_agent_host().unwrap();
+        // A disconnected daemon must not fall back to an in-process owner.
+        assert!(service.local_approvals().await.is_err());
+        assert!(service.0.native.lock().await.is_none());
+        crate::sliding_sync::test_set_current_client(None);
+        assert!(service.require_local_agent_host().is_err());
+        f.task.abort();
+    }
+
+    #[tokio::test]
+    async fn device_consent_is_one_shot_and_bound_to_the_current_sdk() {
+        const NAME: &str = "hagency::backend::retirement_tests::management_whoami::device_consent_is_one_shot_and_bound_to_the_current_sdk";
+        if isolated_case(NAME, "HAGENCY_DEVICE_CONSENT_CHILD") { return; }
+        let (fixture, _server, client, background) = setup().await;
+        let attempt = |seconds| SdkTokens(Arc::downgrade(&fixture.service.0), Mutex::new(Some(
+            std::time::Instant::now() + std::time::Duration::from_secs(seconds),
+        )));
+        let confirmed = attempt(60);
+        assert!(!background.permits_explicit_reenrollment());
+        assert!(!background.consume_explicit_reenrollment());
+        assert!(!attempt(0).consume_explicit_reenrollment());
+        assert!(confirmed.permits_explicit_reenrollment());
+        assert!(confirmed.consume_explicit_reenrollment());
+        assert!(!confirmed.consume_explicit_reenrollment());
+        let stale = attempt(60);
+        crate::sliding_sync::test_set_current_client(Some(client));
+        assert!(!stale.permits_explicit_reenrollment());
+        assert!(!stale.consume_explicit_reenrollment());
+        fixture.task.abort();
+        crate::sliding_sync::test_set_current_client(None);
+    }
+
+    #[tokio::test]
+    async fn failed_matrix_proof_retires_access_without_device_logout() {
+        const NAME: &str = "hagency::backend::retirement_tests::management_whoami::failed_matrix_proof_retires_access_without_device_logout";
+        if isolated_case(NAME, "HAGENCY_WHOAMI_RETIRE_CHILD") { return; }
+        for (status, body, code) in [
+            (200, json!({"user_id":"@other:test"}), "matrix_account_mismatch"),
+            (401, json!({"errcode":"M_UNKNOWN_TOKEN","error":"expired"}), "matrix_authorization_required"),
+        ] {
+            let (fixture, server, _client, _tokens) = setup().await;
+            Mock::given(method("GET")).and(path(WHOAMI))
+                .respond_with(ResponseTemplate::new(status).set_body_json(body))
+                .with_priority(1).mount(&server).await;
+            assert_eq!(fixture.service.verify_matrix(true).await.unwrap_err(), code);
+            assert!(fixture.service.0.retired.load(Ordering::Acquire));
+            assert!(!fixture.service.0.logout_requested.load(Ordering::Acquire));
+            assert_eq!(fixture.revocations.load(Ordering::Acquire), 0);
+            fixture.task.abort();
+        }
+        crate::sliding_sync::test_set_current_client(None);
+    }
+
+    #[tokio::test]
+    async fn phone_management_and_sdk_authorization_share_one_bearer_proof() {
+        const NAME: &str = "hagency::backend::retirement_tests::management_whoami::phone_management_and_sdk_authorization_share_one_bearer_proof";
+        if isolated_case(NAME, "HAGENCY_PHONE_WHOAMI_CHILD") { return; }
+        let (fixture, server, _client, tokens) = setup().await;
+        let service = &fixture.service;
+        let (connect, poll) = tokio::join!(service.verify_mobile_owner(), service.verify_mobile_owner());
+        connect.unwrap();
+        poll.unwrap();
+        assert_eq!(tokens.access_token().await.unwrap().access_token, "original");
+        service.verify_matrix(false).await.unwrap();
+        assert_eq!(bearers(&server).await, ["Bearer original"]);
+
+        // A fresh account-only timestamp must never authorize a new bearer.
+        service.invalidate_token_proof();
+        Mock::given(path(WHOAMI))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "user_id":"@owner:test","device_id":"WRONG"
+            }))).with_priority(1).up_to_n_times(1).mount(&server).await;
+        assert_eq!(service.verify_mobile_owner().await.unwrap_err(), "matrix_account_mismatch");
+        assert!(service.0.token_whoami.lock().unwrap().is_none());
+        assert!(!service.0.logout_requested.load(Ordering::Acquire));
+        service.verify_mobile_owner().await.unwrap();
+        assert_eq!(bearers(&server).await.len(), 4);
+        fixture.stop().await;
+    }
+
+    #[tokio::test]
+    async fn sequential_concurrent_expiry_and_retirement() {
+        const NAME: &str = "hagency::backend::retirement_tests::management_whoami::sequential_concurrent_expiry_and_retirement";
+        if isolated_case(NAME, "HAGENCY_WHOAMI_CACHE_CHILD") { return; }
+        let (fixture, server, _client, tokens) = setup().await;
+        // A recent account-only check cannot stand in for the first bearer proof.
+        *fixture.service.0.matrix_checked.lock().await = Some(std::time::Instant::now());
+        for _ in 0..3 {
+            let proved = tokens.access_token().await.unwrap();
+            assert_eq!(proved.access_token, "original");
+            assert_eq!(proved.client_id, "synthetic-client");
+        }
+        assert_eq!(bearers(&server).await, ["Bearer original"]);
+        {
+            let mut slot = fixture.service.0.token_whoami.lock().unwrap();
+            let Some(TokenWhoami::Verified { expires_at, .. }) = slot.as_mut() else { panic!() };
+            assert!(*expires_at <= std::time::Instant::now() + std::time::Duration::from_secs(30));
+            *expires_at = std::time::Instant::now();
+        }
+        let (a, b, c) = tokio::join!(tokens.access_token(), tokens.access_token(), tokens.access_token());
+        for result in [a, b, c] {
+            assert_eq!(result.unwrap().access_token, "original");
+        }
+        assert_eq!(bearers(&server).await, ["Bearer original"; 2]);
+
+        // An automatic SDK retry changes the token during the proof. Require
+        // a stable request with the replacement before allowing cache hits.
+        fixture.service.invalidate_token_proof();
+        Mock::given(path(WHOAMI))
+            .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+                "errcode":"M_UNKNOWN_TOKEN","error":"expired"
+            }))).with_priority(1).up_to_n_times(1).mount(&server).await;
+        assert_eq!(tokens.access_token().await.unwrap().access_token, "rotated");
+        tokens.access_token().await.unwrap();
+        assert_eq!(bearers(&server).await, ["Bearer original", "Bearer original", "Bearer original",
+            "Bearer rotated", "Bearer rotated"]);
+        fixture.service.retire();
+        assert!(fixture.service.0.token_whoami.lock().unwrap().is_none());
+        assert_eq!(tokens.access_token().await.unwrap_err().code, "matrix_account_changed");
+        assert_eq!(bearers(&server).await.len(), 5);
+        fixture.stop().await;
+    }
+
+    #[tokio::test]
+    async fn rotation_forced_refresh_failure_and_client_replacement() {
+        const NAME: &str = "hagency::backend::retirement_tests::management_whoami::rotation_forced_refresh_failure_and_client_replacement";
+        if isolated_case(NAME, "HAGENCY_WHOAMI_ROTATION_CHILD") { return; }
+        let (fixture, server, client, tokens) = setup().await;
+        tokens.access_token().await.unwrap();
+        client.oauth().refresh_access_token().await.unwrap();
+        assert_eq!(tokens.access_token().await.unwrap().access_token, "rotated");
+        tokens.access_token().await.unwrap();
+        assert_eq!(bearers(&server).await, ["Bearer original", "Bearer rotated"]);
+
+        Mock::given(path(WHOAMI))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "user_id":"@owner:test","device_id":"WRONG"
+            }))).with_priority(1).up_to_n_times(1).mount(&server).await;
+        assert_eq!(tokens.refresh_access_token().await.unwrap_err().code, "matrix_account_mismatch");
+        assert_eq!(bearers(&server).await.len(), 3);
+        assert!(fixture.service.0.token_whoami.lock().unwrap().is_none());
+        tokens.access_token().await.unwrap();
+        assert_eq!(tokens.refresh_access_token().await.unwrap().access_token, "rotated");
+        tokens.access_token().await.unwrap();
+        assert_eq!(bearers(&server).await, ["Bearer original", "Bearer rotated", "Bearer rotated",
+            "Bearer rotated", "Bearer rotated"]);
+
+        // Even reinstalling the identical SDK client advances the revision.
+        crate::sliding_sync::test_set_current_client(Some(client));
+        assert_eq!(tokens.access_token().await.unwrap_err().code, "matrix_account_changed");
+        assert_eq!(bearers(&server).await.len(), 5);
+        fixture.stop().await;
+    }
 }

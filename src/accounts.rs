@@ -70,15 +70,16 @@ pub(crate) fn scan(root: &Path) -> anyhow::Result<Vec<SavedAccount>> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&canonical, std::fs::Permissions::from_mode(0o700))?;
-            std::fs::set_permissions(
-                canonical.join("persistent_state"),
-                std::fs::Permissions::from_mode(0o700),
-            )?;
-            std::fs::set_permissions(
-                canonical.join("persistent_state/session"),
-                std::fs::Permissions::from_mode(0o600),
-            )?;
+            let ensure_mode = |target: &Path, expected: u32| -> std::io::Result<()> {
+                let current = std::fs::metadata(target)?.permissions().mode() & 0o777;
+                if current != expected {
+                    std::fs::set_permissions(target, std::fs::Permissions::from_mode(expected))?;
+                }
+                Ok(())
+            };
+            ensure_mode(&canonical, 0o700)?;
+            ensure_mode(&canonical.join("persistent_state"), 0o700)?;
+            ensure_mode(&canonical.join("persistent_state/session"), 0o600)?;
         }
         if !accounts
             .iter()
@@ -100,7 +101,14 @@ pub(crate) fn refresh() -> anyhow::Result<()> {
 
 pub(crate) async fn remove_session(root: &Path, user: &UserId) -> anyhow::Result<()> {
     let path = account_dir(root, user).join("persistent_state/session");
-    crate::persistence::credential_state::remove_account(path, user.to_owned()).await
+    crate::persistence::credential_state::remove_account(path, user.to_owned()).await?;
+    let root = root.to_path_buf();
+    let user = user.to_owned();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::persistence::startup_hydration::remove_snapshot_from_dir(&root, &user);
+    })
+    .await;
+    Ok(())
 }
 
 /// Preserve encrypted stores across logout or SSO reauthentication without

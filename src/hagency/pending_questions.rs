@@ -29,12 +29,31 @@ use matrix_sdk::{
 };
 use futures_util::{stream, StreamExt};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::sync::{
-    LazyLock, Mutex,
-    atomic::{AtomicU64, Ordering},
+    Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
+
+static RETRY_WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+static EXPIRY_WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+
+fn has_parked(generation: u64) -> bool {
+    if PARKED_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    with_snapshot(|snap| snap.generation == generation && snap.has_parked)
+}
+
+fn next_pending_expiry_ms(generation: u64) -> Option<u64> {
+    if CARD_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    with_snapshot(|snap| (snap.generation == generation).then_some(snap.next_pending_expiry_ms)?)
+}
 
 /// Cards kept for presentation, oldest dropped first.
 const MAX_CARDS: usize = 256;
@@ -140,9 +159,17 @@ pub struct QuestionAnswerSent {
     pub key: String,
     pub result: Result<(), String>,
 }
+pub fn changed(key: &str) -> PendingQuestionsChanged {
+    if let Some(entry) = get(key) {
+        PendingQuestionsChanged(crate::hagency::CardChange::message(&entry.room_id, &entry.card.trigger_event_id, &entry.card.thread_root))
+    } else {
+        super::run_controls::changed(key)
+    }
+}
+
 /// Posted whenever cards arrive or change, so open timelines repopulate.
-#[derive(Debug, Clone, Copy)]
-pub struct PendingQuestionsChanged;
+#[derive(Debug, Clone)]
+pub struct PendingQuestionsChanged(pub crate::hagency::CardChange);
 
 /// An event to try again: undecryptable so far, or from a sender device this
 /// client did not know yet.
@@ -166,7 +193,129 @@ struct State {
     announced: HashSet<String>,
     parked: Vec<Parked>,
 }
-static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
+/// Active counts synced on every `STATE` unlock for 1ns lock-free empty fast paths.
+static CARD_COUNT: AtomicUsize = AtomicUsize::new(0);
+static PARKED_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Immutable lock-free read projection published on every `STATE` mutation.
+#[derive(Default)]
+struct ReadSnapshot {
+    generation: u64,
+    cards: Vec<QuestionCard>,
+    /// `card_event` -> index in `cards` (O(1), zero-alloc lookup).
+    by_key: HashMap<String, usize>,
+    /// `room_id` -> `trigger_event_id` -> indices in `cards` (O(1), zero-alloc lookup).
+    by_trigger: HashMap<String, HashMap<String, Vec<usize>>>,
+    /// `room_id` -> `thread_root` (when `thread_root != trigger_event_id`) -> indices in `cards`.
+    by_thread_root: HashMap<String, HashMap<String, Vec<usize>>>,
+    has_parked: bool,
+    next_pending_expiry_ms: Option<u64>,
+}
+
+impl ReadSnapshot {
+    fn from_state(state: &State) -> Self {
+        let mut by_key = HashMap::with_capacity(state.cards.len());
+        let mut by_trigger: HashMap<String, HashMap<String, Vec<usize>>> = HashMap::new();
+        let mut by_thread_root: HashMap<String, HashMap<String, Vec<usize>>> = HashMap::new();
+        let mut next_pending_expiry_ms: Option<u64> = None;
+        for (idx, c) in state.cards.iter().enumerate() {
+            by_key.insert(c.card_event.clone(), idx);
+            by_trigger
+                .entry(c.room_id.clone())
+                .or_default()
+                .entry(c.card.trigger_event_id.clone())
+                .or_default()
+                .push(idx);
+            if !c.card.thread_root.is_empty() && c.card.thread_root != c.card.trigger_event_id {
+                by_thread_root
+                    .entry(c.room_id.clone())
+                    .or_default()
+                    .entry(c.card.thread_root.clone())
+                    .or_default()
+                    .push(idx);
+            }
+            if c.card.state == CardState::Pending && !c.expiry_notified {
+                next_pending_expiry_ms = Some(
+                    next_pending_expiry_ms
+                        .map_or(c.card.expires_at_ms, |m| m.min(c.card.expires_at_ms)),
+                );
+            }
+        }
+        Self {
+            generation: state.generation,
+            cards: state.cards.clone(),
+            by_key,
+            by_trigger,
+            by_thread_root,
+            has_parked: !state.parked.is_empty(),
+            next_pending_expiry_ms,
+        }
+    }
+}
+
+static SNAPSHOT_VERSION: AtomicU64 = AtomicU64::new(0);
+static SNAPSHOT_LATEST: LazyLock<RwLock<Arc<ReadSnapshot>>> =
+    LazyLock::new(|| RwLock::new(Arc::new(ReadSnapshot::default())));
+
+thread_local! {
+    static LOCAL_SNAPSHOT: RefCell<(u64, Arc<ReadSnapshot>)> =
+        RefCell::new((0, Arc::new(ReadSnapshot::default())));
+}
+
+fn publish_snapshot(state: &State) {
+    let snapshot = Arc::new(ReadSnapshot::from_state(state));
+    *SNAPSHOT_LATEST.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
+    SNAPSHOT_VERSION.fetch_add(1, Ordering::Release);
+}
+
+#[inline]
+fn with_snapshot<R>(f: impl FnOnce(&ReadSnapshot) -> R) -> R {
+    let version = SNAPSHOT_VERSION.load(Ordering::Acquire);
+    LOCAL_SNAPSHOT.with_borrow_mut(|(cached_ver, cached)| {
+        if *cached_ver != version {
+            *cached = Arc::clone(&*SNAPSHOT_LATEST.read().unwrap_or_else(|e| e.into_inner()));
+            *cached_ver = version;
+        }
+        f(cached)
+    })
+}
+
+struct TrackedState(Mutex<State>);
+struct StateGuard<'a> {
+    guard: MutexGuard<'a, State>,
+    mutated: bool,
+}
+impl Deref for StateGuard<'_> {
+    type Target = State;
+    fn deref(&self) -> &State { &self.guard }
+}
+impl DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        self.mutated = true;
+        &mut self.guard
+    }
+}
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        if self.mutated {
+            CARD_COUNT.store(self.guard.cards.len(), Ordering::Release);
+            PARKED_COUNT.store(self.guard.parked.len(), Ordering::Release);
+            publish_snapshot(&self.guard);
+        }
+    }
+}
+impl TrackedState {
+    fn lock(&self) -> Result<StateGuard<'_>, PoisonError<StateGuard<'_>>> {
+        match self.0.lock() {
+            Ok(guard) => Ok(StateGuard { guard, mutated: false }),
+            Err(poisoned) => Err(PoisonError::new(StateGuard {
+                guard: poisoned.into_inner(),
+                mutated: false,
+            })),
+        }
+    }
+}
+static STATE: LazyLock<TrackedState> = LazyLock::new(|| TrackedState(Mutex::new(State::default())));
 /// Bumped for every new client: an older client's retry loop ends.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -185,21 +334,45 @@ pub fn attach(client: &Client) {
               room: Room,
               info: Option<EncryptionInfo>,
               client: Client| async move {
-            if event.json().get().len() > MAX_EVENT_BYTES || !current(generation) {
+            let raw = event.json().get();
+            if raw.len() > MAX_EVENT_BYTES || !current(generation) {
+                return;
+            }
+            if !raw.contains("m.room.encrypted")
+                && !raw.contains(protocol::MSGTYPE)
+                && !raw.contains(::hagency::agent_run_controls::MSGTYPE)
+            {
                 return;
             }
             let Ok(value) = event.deserialize_as::<Value>() else {
                 return;
             };
             if consider(generation, &client, &room, &value, info.as_ref()).await {
-                Cx::post_action(PendingQuestionsChanged);
+                let target = value["content"]["m.relates_to"]["event_id"].as_str()
+                    .filter(|_| value["content"]["m.relates_to"]["rel_type"] == "m.replace")
+                    .or_else(|| value["event_id"].as_str()).unwrap_or_default();
+                let mut change = changed(target);
+                if change.0.room.as_deref() != Some(room.room_id()) {
+                    change.0 = crate::hagency::CardChange::room(room.room_id().as_str());
+                }
+                Cx::post_action(change);
             }
         },
     );
     let client = client.clone();
     crate::sliding_sync::spawn_async_task(async move {
         while current(generation) {
-            tokio::time::sleep(RETRY_EVERY).await;
+            if !has_parked(generation) {
+                RETRY_WAKE.notified().await;
+                continue;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(RETRY_EVERY) => {}
+                _ = RETRY_WAKE.notified() => {
+                    if !current(generation) { break; }
+                    continue;
+                }
+            }
             retry(&client, generation).await;
         }
     });
@@ -208,9 +381,19 @@ pub fn attach(client: &Client) {
     // authenticated edit can still tell us which answer it accepted.
     crate::sliding_sync::spawn_async_task(async move {
         while current(generation) {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            if expiry_changed(generation, now_ms()) {
-                Cx::post_action(PendingQuestionsChanged);
+            let Some(earliest_ms) = next_pending_expiry_ms(generation) else {
+                EXPIRY_WAKE.notified().await;
+                continue;
+            };
+            let wait_ms = earliest_ms.saturating_sub(now_ms()).min(60_000);
+            if wait_ms > 0 {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                    _ = EXPIRY_WAKE.notified() => continue,
+                }
+            }
+            for change in expired_changes(generation, now_ms()).into_values() {
+                Cx::post_action(PendingQuestionsChanged(change));
             }
         }
     });
@@ -225,21 +408,31 @@ fn with_state<T>(generation: u64, f: impl FnOnce(&mut State) -> T) -> Option<T> 
     (state.generation == generation).then(|| f(&mut state))
 }
 
+#[cfg(test)]
 fn expiry_changed(generation: u64, now: u64) -> bool {
+    !expired_changes(generation, now).is_empty()
+}
+
+fn expired_changes(generation: u64, now: u64) -> BTreeMap<String, crate::hagency::CardChange> {
+    if CARD_COUNT.load(Ordering::Acquire) == 0 {
+        return BTreeMap::new();
+    }
     with_state(generation, |state| {
-        let mut changed = false;
+        let mut changed = BTreeMap::new();
         for card in &mut state.cards {
             if card.card.state == CardState::Pending
                 && now >= card.card.expires_at_ms
                 && !card.expiry_notified
             {
                 card.expiry_notified = true;
-                changed = true;
+                let change = changed.entry(card.room_id.clone()).or_insert_with(|| crate::hagency::CardChange::room(&card.room_id));
+                change.events.push(card.card.trigger_event_id.clone());
+                if !card.card.thread_root.is_empty() { change.events.push(card.card.thread_root.clone()); }
             }
         }
         changed
     })
-    .unwrap_or(false)
+    .unwrap_or_default()
 }
 
 /// The homeserver the room's own Agents are on: the room's, else this user's.
@@ -426,6 +619,7 @@ fn park(generation: u64, room_id: &str, event_id: &str, decrypted: Option<(Value
         let excess = state.parked.len().saturating_sub(MAX_PARKED);
         state.parked.drain(..excess);
     });
+    RETRY_WAKE.notify_waiters();
 }
 fn unpark(generation: u64, room_id: &str, event_id: &str) {
     with_state(generation, |state| {
@@ -441,7 +635,7 @@ async fn retry_with<F, Fut, N>(generation: u64, timeout: Duration, mut notify: N
 where
     F: Fn(Parked) -> Fut,
     Fut: std::future::Future<Output = bool>,
-    N: FnMut(),
+    N: FnMut(&str),
 {
     let due = with_state(generation, |state| {
         state.parked.retain(|p| p.since.elapsed() < PARKED_FOR);
@@ -450,12 +644,13 @@ where
     .unwrap_or_default();
     let mut attempts = stream::iter(due)
         .map(|parked| {
+            let room = parked.room_id.clone();
             let future = fetch(parked);
             async move {
                 if !current(generation) {
-                    return false;
+                    return None;
                 }
-                tokio::time::timeout(timeout, future).await.unwrap_or(false)
+                tokio::time::timeout(timeout, future).await.unwrap_or(false).then_some(room)
             }
         })
         .buffer_unordered(RETRY_CONCURRENCY);
@@ -464,13 +659,13 @@ where
         if !current(generation) {
             return false;
         }
-        if result {
+        if let Some(room) = result {
             // Make a recovered card visible immediately. Other attempts may
             // still be blocked for many batches of network timeouts, longer
             // than the recovered card has left for an answer. Reset holds
             // this same lock, so an old login cannot enqueue a notification
             // after a new login has replaced its state.
-            if with_state(generation, |_| notify()).is_none() {
+            if with_state(generation, |_| notify(&room)).is_none() {
                 return false;
             }
             changed = true;
@@ -483,7 +678,7 @@ async fn retry(client: &Client, generation: u64) -> bool {
     retry_with(
         generation,
         RETRY_TIMEOUT,
-        || Cx::post_action(PendingQuestionsChanged),
+        |room| Cx::post_action(PendingQuestionsChanged(crate::hagency::CardChange::room(room))),
         |parked| retry_event(client, generation, parked),
     )
     .await
@@ -563,6 +758,9 @@ fn reset(owner: String) -> u64 {
         generation,
         ..Default::default()
     };
+    drop(state);
+    RETRY_WAKE.notify_waiters();
+    EXPIRY_WAKE.notify_waiters();
     generation
 }
 pub fn forget_identity() {
@@ -658,6 +856,7 @@ fn posted_in(
     for key in dropped {
         state.announced.remove(&key);
     }
+    EXPIRY_WAKE.notify_waiters();
     true
 }
 
@@ -721,39 +920,51 @@ fn apply_edit(entry: &mut QuestionCard, card: Card) -> bool {
 /// thread's root also carries its thread's cards, since the triggering reply
 /// is not shown there.
 pub fn for_event(room: &RoomId, event_id: &str, include_thread_root: bool) -> Vec<QuestionCard> {
-    let Ok(state) = STATE.lock() else {
+    if CARD_COUNT.load(Ordering::Acquire) == 0 {
         return Vec::new();
-    };
-    let now = now_ms();
-    let mut matching: Vec<&QuestionCard> = state
-        .cards
-        .iter()
-        .filter(|c| c.room_id == room.as_str())
-        .filter(|c| {
-            c.card.trigger_event_id == event_id
-                || (include_thread_root
-                    && c.card.thread_root == event_id
-                    && c.card.thread_root != c.card.trigger_event_id)
-        })
-        .collect();
-    matching.sort_by_key(|c| (!c.card.is_open(now), c.posted_ms, c.order));
-    matching
-        .into_iter()
-        .take(MAX_CARDS_PER_MESSAGE)
-        .cloned()
-        .collect()
+    }
+    with_snapshot(|snap| {
+        let room_str = room.as_str();
+        let direct = snap
+            .by_trigger
+            .get(room_str)
+            .and_then(|events| events.get(event_id));
+        let threaded = if include_thread_root {
+            snap.by_thread_root
+                .get(room_str)
+                .and_then(|roots| roots.get(event_id))
+        } else {
+            None
+        };
+        if direct.is_none() && threaded.is_none() {
+            return Vec::new();
+        }
+        let now = now_ms();
+        let mut matching: Vec<&QuestionCard> = direct
+            .into_iter()
+            .flatten()
+            .chain(threaded.into_iter().flatten())
+            .map(|&idx| &snap.cards[idx])
+            .collect();
+        matching.sort_by_key(|c| (!c.card.is_open(now), c.posted_ms, c.order));
+        matching
+            .into_iter()
+            .take(MAX_CARDS_PER_MESSAGE)
+            .cloned()
+            .collect()
+    })
 }
 pub fn get(key: &str) -> Option<QuestionCard> {
-    STATE
-        .lock()
-        .ok()?
-        .cards
-        .iter()
-        .find(|c| c.card_event == key)
-        .cloned()
+    if CARD_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    with_snapshot(|snap| snap.by_key.get(key).map(|&idx| snap.cards[idx].clone()))
 }
 
 fn with_card<T>(key: &str, f: impl FnOnce(&mut QuestionCard) -> T) -> Option<T> {
+    if CARD_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
     let mut state = STATE.lock().ok()?;
     state.cards.iter_mut().find(|c| c.card_event == key).map(f)
 }
@@ -897,6 +1108,9 @@ pub fn send(request: QuestionAnswerRequested) {
 
 /// New open cards to announce once each, with the Agent's name.
 pub fn take_announcements() -> Vec<(String, String)> {
+    if CARD_COUNT.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
     let Ok(mut state) = STATE.lock() else {
         return Vec::new();
     };
@@ -1520,7 +1734,7 @@ mod tests {
             !retry_with(
                 generation,
                 RETRY_TIMEOUT,
-                || {},
+                |_| {},
                 |_| async { accept(generation, &value, Some(&unknown), false) }
             )
             .await
@@ -1541,7 +1755,7 @@ mod tests {
             retry_with(
                 generation,
                 RETRY_TIMEOUT,
-                || {},
+                |_| {},
                 |_| async { accept(generation, &value, Some(&known), false) }
             )
             .await
@@ -1573,7 +1787,7 @@ mod tests {
             retry_with(
                 generation,
                 RETRY_TIMEOUT,
-                || {},
+                |_| {},
                 |_| async { accept(generation, &original, Some(&known), false) }
             )
             .await
@@ -1599,7 +1813,7 @@ mod tests {
         let running = retry_with(
             old,
             RETRY_TIMEOUT,
-            || {},
+            |_| {},
             |_| async {
                 started.notify_one();
                 resume.notified().await;
@@ -1782,7 +1996,7 @@ mod tests {
             !retry_with(
                 generation,
                 RETRY_TIMEOUT,
-                || {},
+                |_| {},
                 |_| async { panic!("expired entries are not fetched") }
             )
             .await
@@ -1795,7 +2009,7 @@ mod tests {
             retry_with(
                 generation,
                 Duration::from_millis(20),
-                || {},
+                |_| {},
                 |p| {
                     let value = &value;
                     let known = &known;
@@ -1834,7 +2048,7 @@ mod tests {
         let running = retry_with(
             generation,
             Duration::from_secs(30),
-            || {
+            |_| {
                 notify.send(()).unwrap();
             },
             |p| {
@@ -1883,7 +2097,7 @@ mod tests {
             !retry_with(
                 old,
                 RETRY_TIMEOUT,
-                || {
+                |_| {
                     notifications.fetch_add(1, Ordering::SeqCst);
                 },
                 |_| async {
@@ -1896,6 +2110,69 @@ mod tests {
             .await
         );
         assert_eq!(notifications.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn lock_free_snapshot_reads_do_not_block_on_state_mutex_and_bench_100k() {
+        let _guard = serial();
+        test_reset();
+        let room = RoomId::parse("!bench-q:example.test").unwrap();
+        for i in 0..32 {
+            let mut c = card(1);
+            c.id = format!("aq_{i:064}");
+            c.trigger_event_id = format!("$trig_{i}");
+            c.thread_root = format!("$root_{i}");
+            assert!(posted(
+                room.as_str(),
+                &format!("$card_{i}"),
+                AGENT,
+                "Agent",
+                now_ms(),
+                c,
+            ));
+        }
+        // Hold `STATE` write lock while reading on the UI hot path: would deadlock if any read locked `STATE`.
+        let _held = STATE.lock().unwrap();
+        assert_eq!(for_event(&room, "$trig_4", false).len(), 1);
+        assert_eq!(for_event(&room, "$root_4", true).len(), 1);
+        assert!(for_event(&room, "$miss", true).is_empty());
+        assert!(get("$card_4").is_some());
+        assert!(get("$miss").is_none());
+
+        let start = Instant::now();
+        let mut hits = 0usize;
+        for i in 0..100_000usize {
+            if !for_event(&room, if i % 10 == 0 { "$trig_4" } else { "$miss" }, true).is_empty() {
+                hits += 1;
+            }
+        }
+        let lock_free_elapsed = start.elapsed();
+        assert_eq!(hits, 10_000);
+        drop(_held);
+
+        let baseline_start = Instant::now();
+        let mut baseline_hits = 0usize;
+        for i in 0..100_000usize {
+            let ev = if i % 10 == 0 { "$trig_4" } else { "$miss" };
+            let state = STATE.lock().unwrap();
+            let found = state
+                .cards
+                .iter()
+                .filter(|c| c.room_id == room.as_str())
+                .any(|c| {
+                    c.card.trigger_event_id == ev
+                        || (c.card.thread_root == ev && c.card.thread_root != c.card.trigger_event_id)
+                });
+            if found {
+                baseline_hits += 1;
+            }
+        }
+        let baseline_elapsed = baseline_start.elapsed();
+        assert_eq!(baseline_hits, 10_000);
+        eprintln!(
+            "pending_questions 100k lookups (32 active cards): before(Mutex+linear)={baseline_elapsed:?} after(lock-free+O(1))={lock_free_elapsed:?}"
+        );
+        test_reset();
     }
 
     static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

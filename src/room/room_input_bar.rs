@@ -26,9 +26,12 @@ use super::draft_attachment::{
     DraftAttachmentAction, MAX_STAGED_ATTACHMENTS, StagedAttachment, classify_paste_keystroke,
     extract_clipboard_image_sources, spawn_stage_clipboard_source,
 };
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 use super::draft_attachment::spawn_stage_linux_clipboard_fallback;
 use super::speech_input::{SpeechInput, SpeechPhase};
+use super::voice_message::{
+    VoiceMessageSendResult, VoiceRecorderState, format_duration, spawn_send_voice_message,
+};
 use matrix_sdk::room::RoomMember;
 use matrix_sdk::room::reply::{EnforceThread, Reply};
 use ruma::events::room::message::AddMentions;
@@ -38,6 +41,8 @@ use crate::{block_user_modal::{BlockUserModalAction, BlockUserRequest}, home::{e
 use crate::room::reply_preview::CollapsiblePreviewWidgetRefExt;
 use crate::home::editing_pane::EditingPaneRef;
 use crate::shared::mentionable_text_input::MentionableTextInputRef;
+
+const MOBILE_INPUT_BOTTOM_GAP: f64 = 8.0;
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -130,7 +135,7 @@ script_mod! {
         show_bg: true,
         draw_bg +: {
             color: (RBX_BG_HOVER)
-            border_radius: 6.0
+            border_radius: mod.widgets.RINX_RADIUS_MD
             border_size: 1.0
             border_color: (RBX_STROKE_SOFT)
         }
@@ -138,13 +143,12 @@ script_mod! {
         thumb_button := View {
             width: Fill, height: Fill
             padding: 2
-            cursor: MouseCursor.Hand
             align: Align{x: 0.5, y: 0.5}
 
             thumb := Image {
                 width: Fill, height: Fill
                 fit: ImageFit.Smallest
-                draw_bg +: { border_radius: 4.0 }
+                draw_bg +: { border_radius: mod.widgets.RINX_RADIUS_XS }
             }
         }
 
@@ -220,14 +224,14 @@ script_mod! {
         // * the EditingPane, which slides up as an overlay in front of the other views below.
         overlay_wrapper := View {
             width: Fill,
-            height: Fit{max: FitBound.Rel{base: Base.Full, factor: 0.75}}
+            height: Fit
             flow: Overlay,
 
             // The white composer card: a toolbar row on top, then the quick
             // emoji row (hidden until toggled), then the text input + send button.
             input_bar := RoundedView {
                 width: Fill,
-                height: Fit{max: FitBound.Rel{base: Base.Full, factor: 0.75}}
+                height: Fit
                 flow: Down
                 padding: 6,
                 spacing: 4
@@ -273,16 +277,30 @@ script_mod! {
 
                     // Opens the popup menu with the other things to send (photos, files, location).
                     open_popup_menu_button := mod.widgets.ComposerMoreButton {}
+
+                    // Starts or stops recording a native Matrix MSC3245 voice message.
+                    voice_message_button := mod.widgets.ComposerToolButton {
+                        draw_icon.svg: crate_resource("self://resources/icons/microphone.svg")
+                        a11y_name: #(crate::i18n::tr("Record voice message")) i18n_a11y_name: "Record voice message"
+                    }
                 }
 
-                emoji_picker_popup := View {
+                emoji_picker_popup := ScrollXView {
                     visible: false
-                    width: Fit
+                    width: Fill
                     height: Fit
-                    flow: Right{wrap: true}
+                    flow: Right
                     align: Align{x: 0.0, y: 0.5}
-                    margin: Inset{left: 5, top: 1, bottom: 1}
+                    padding: Inset{left: 4, right: 4, top: 1, bottom: 1}
+                    margin: Inset{left: 2, right: 2, top: 1, bottom: 1}
                     spacing: 6
+                    scroll_bars +: {
+                        scroll_bar_x: mod.widgets.ChatScrollBar {
+                            show_handle: false
+                            drag_scrolling: true
+                            use_vertical_finger_scroll: true
+                        }
+                    }
 
                     emoji_smile_button := mod.widgets.ComposerEmojiButton { text: "😀" }
                     emoji_joy_button := mod.widgets.ComposerEmojiButton { text: "😂" }
@@ -292,6 +310,12 @@ script_mod! {
                     emoji_party_button := mod.widgets.ComposerEmojiButton { text: "🎉" }
                     emoji_think_button := mod.widgets.ComposerEmojiButton { text: "🤔" }
                     emoji_clap_button := mod.widgets.ComposerEmojiButton { text: "👏" }
+                    emoji_blush_button := mod.widgets.ComposerEmojiButton { text: "😊" }
+                    emoji_pray_button := mod.widgets.ComposerEmojiButton { text: "🙏" }
+                    emoji_sunglasses_button := mod.widgets.ComposerEmojiButton { text: "😎" }
+                    emoji_rocket_button := mod.widgets.ComposerEmojiButton { text: "🚀" }
+                    emoji_hundred_button := mod.widgets.ComposerEmojiButton { text: "💯" }
+                    emoji_eyes_button := mod.widgets.ComposerEmojiButton { text: "👀", margin: Inset{right: 4} }
                 }
 
                 draft_attachment_strip := View {
@@ -315,7 +339,7 @@ script_mod! {
                         visible: false
                         width: Fit, height: 60
                         flow: Right, align: Align{y: 0.5}, spacing: 6, padding: Inset{left: 4, right: 4}
-                        LoadingSpinner { width: 16, height: 16, draw_bg.color: (RBX_FG_SECONDARY) }
+                        PacedLoadingSpinner { width: 16, height: 16, draw_bg.color: (RBX_FG_SECONDARY) }
                         Label {
                             width: Fit, height: Fit
                             draw_text +: {
@@ -324,6 +348,70 @@ script_mod! {
                             }
                             text: #(crate::i18n::tr("Reading image…")) i18n_text: "Reading image…"
                         }
+                    }
+                }
+
+                // Inline MSC3245 voice message recorder bar (hidden while idle).
+                voice_recorder_bar := RoundedView {
+                    visible: false
+                    width: Fill, height: Fit
+                    flow: Flow.Right{wrap: true, row_align: RowAlign.Center}
+                    align: Align{x: 0.0, y: 0.5}
+                    margin: Inset{left: 6, right: 6, top: 4, bottom: 2}
+                    padding: Inset{left: 10, right: 10, top: 6, bottom: 6}
+                    spacing: 8
+                    wrap_spacing: 6
+                    show_bg: true
+                    draw_bg +: {
+                        color: mod.widgets.RINX_FIELD
+                        border_color: mod.widgets.RINX_BORDER
+                        border_size: 1.0
+                        border_radius: 6.0
+                    }
+
+                    voice_status_label := RinxLabel {
+                        width: Fit, height: Fit
+                        draw_text +: {
+                            color: mod.widgets.RINX_INK
+                            text_style: theme.font_bold { font_size: (11 * mod.widgets.RINX_TEXT_SCALE) }
+                        }
+                        text: "● Recording 0:00"
+                    }
+
+                    voice_waveform_label := RinxLabel {
+                        width: Fill, height: Fit
+                        draw_text +: {
+                            color: mod.widgets.RINX_ACCENT
+                            text_style: REGULAR_TEXT { font_size: (12 * mod.widgets.RINX_TEXT_SCALE) }
+                        }
+                        text: ""
+                    }
+
+                    voice_stop_button := RinxButton {
+                        visible: false
+                        width: Fit, height: (30.0 * mod.widgets.RINX_TEXT_SCALE)
+                        padding: Inset{left: 10, right: 10, top: 0, bottom: 0}
+                        text: #(crate::i18n::tr("Stop")) i18n_text: "Stop"
+                    }
+
+                    voice_to_text_button := RinxButton {
+                        visible: false
+                        width: Fit, height: (30.0 * mod.widgets.RINX_TEXT_SCALE)
+                        padding: Inset{left: 10, right: 10, top: 0, bottom: 0}
+                        text: #(crate::i18n::tr("Use text")) i18n_text: "Use text"
+                    }
+
+                    voice_send_button := RinxPrimaryButton {
+                        visible: false
+                        width: Fit, height: (30.0 * mod.widgets.RINX_TEXT_SCALE)
+                        padding: Inset{left: 12, right: 12, top: 0, bottom: 0}
+                        text: #(crate::i18n::tr("Send voice")) i18n_text: "Send voice"
+                    }
+
+                    voice_discard_button := RinxButton {
+                        width: Fit, height: (30.0 * mod.widgets.RINX_TEXT_SCALE)
+                        padding: Inset{left: 10, right: 10, top: 0, bottom: 0}
+                        text: #(crate::i18n::tr("Discard")) i18n_text: "Discard"
                     }
                 }
 
@@ -476,13 +564,17 @@ script_mod! {
     mod.widgets.MobileRoomInputBar = mod.widgets.RoomInputBar {
         mobile: true
         replying_preview := mod.widgets.MobileReplyingPreview {}
-        padding: Inset{left: 8 right: 8 top: 6 bottom: 8}
-        draw_bg.color: mod.widgets.RINX_PAGE
+        padding: Inset{left: 8 right: 8 top: 6 bottom: #(MOBILE_INPUT_BOTTOM_GAP)}
+        draw_bg +: {color: mod.widgets.RINX_PAGE border_radius: 0}
         overlay_wrapper +: {
             input_bar +: {
                 padding: 0 spacing: 0
                 draw_bg +: {color: mod.widgets.RINX_PAGE border_size: 0 border_radius: 0}
                 button_row.visible: false
+                emoji_picker_popup +: {
+                    margin: Inset{left: 0, right: 0, top: 0, bottom: 6}
+                    padding: Inset{left: 2, right: 2, top: 2, bottom: 2}
+                }
                 message_row +: {
                     align: Align{y: 0.5} spacing: 5
                     mentionable_text_input +: {
@@ -493,7 +585,7 @@ script_mod! {
                             draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular {font_size: (12.5 * mod.widgets.RINX_TEXT_SCALE)}}
                             draw_bg +: {
                                 color: mod.widgets.RINX_SURFACE color_hover: mod.widgets.RINX_SURFACE color_focus: mod.widgets.RINX_SURFACE
-                                color_empty: mod.widgets.RINX_SURFACE border_radius: 5
+                                color_empty: mod.widgets.RINX_SURFACE border_radius: mod.widgets.RINX_RADIUS_SM
                             }
                         }
                     }
@@ -554,6 +646,7 @@ pub struct RoomInputBar {
     #[rust] unsent_drafts: VecDeque<ComposerDraft>,
     /// The room or thread that this RoomInputBar is currently within.
     #[rust] timeline_kind: Option<TimelineKind>,
+    #[rust] outgoing: crate::hagency::addressing::Outgoing,
     /// The widget UID of the RoomScreen containing this RoomInputBar.
     #[rust] room_screen_widget_uid: Option<WidgetUid>,
     /// The currently-running speech-to-text dictation session.
@@ -578,6 +671,13 @@ pub struct RoomInputBar {
     /// When an image paste arrived before the HAL's accompanying `Event::TextInput { was_paste: true }`,
     /// swallow that single trailing text paste so file-path garbage does not pollute the draft.
     #[rust] suppress_next_hal_text_paste: bool,
+    /// Inline MSC3245 voice message recording/ready/sending state machine.
+    #[rust] voice_recorder: VoiceRecorderState,
+    /// Optional native speech capture feeding live microphone levels and transcript during voice recording.
+    #[rust] voice_speech_capture: Option<SpeechInput>,
+    /// Correlation IDs of in-flight async voice message uploads started by this composer,
+    /// retained across room switches so upload failures are still surfaced to the user.
+    #[rust] in_flight_voice_requests: std::collections::HashSet<u64>,
 }
 
 struct PendingPaste {
@@ -604,7 +704,9 @@ struct ComposerDraft {
 #[derive(Clone)]
 struct InputBarChildRefs {
     reply_preview_content: WidgetRef,
+    overlay_wrapper: ViewRef,
     input_bar: ViewRef,
+    message_row: ViewRef,
     mentionable_text_input: MentionableTextInputRef,
     open_popup_menu_button: ButtonRef,
     send_message_button: ButtonRef,
@@ -670,16 +772,20 @@ impl Widget for RoomInputBar {
             // the room's lock badge after the VM has finished that apply walk.
             self.update_encryption_state(cx, self.is_encrypted);
         }
-        // Pressing `Escape` will stop speech recording/recognition regardless of key focus.
-        let should_end_speech = matches!(event, Event::KeyDown(KeyEvent { key_code: KeyCode::Escape, .. }))
-            && matches!(self.speech_phase(), Some(SpeechPhase::Listening) | Some(SpeechPhase::Starting));
-        if should_end_speech {
-            match self.speech.as_mut() {
-                Some(speech) if speech.phase == SpeechPhase::Listening => speech.stop(),
-                _ => self.cancel_dictation(cx),
+        // Pressing `Escape` cancels active voice recording or stops speech recognition regardless of key focus.
+        if matches!(event, Event::KeyDown(KeyEvent { key_code: KeyCode::Escape, .. })) {
+            if self.voice_recorder.is_recording() {
+                self.cancel_voice_recording(cx);
+                return;
             }
-            self.update_speech_controls(cx);
-            return;
+            if matches!(self.speech_phase(), Some(SpeechPhase::Listening) | Some(SpeechPhase::Starting)) {
+                match self.speech.as_mut() {
+                    Some(speech) if speech.phase == SpeechPhase::Listening => speech.stop(),
+                    _ => self.cancel_dictation(cx),
+                }
+                self.update_speech_controls(cx);
+                return;
+            }
         }
 
         if matches!(event, Event::Signal) { self.poll_pending_sends(cx); }
@@ -708,38 +814,6 @@ impl Widget for RoomInputBar {
                 }
             }
             _ => {}
-        }
-
-        // Handle clicks on staged draft attachment chip thumbnails to open ImageViewer preview.
-        for idx in 0..self.staged_attachments.len().min(MAX_STAGED_ATTACHMENTS) {
-            let thumb_area = self.view.view(cx, draft_chip_thumb_button_ids(idx)).area();
-            let remove_rect = self.view.button(cx, draft_chip_remove_button_ids(idx)).area().rect(cx);
-            match event.hits(cx, thumb_area) {
-                Hit::FingerUp(fe)
-                    if fe.is_over
-                        && fe.is_primary_hit()
-                        && fe.was_tap()
-                        && !remove_rect.contains(fe.abs) =>
-                {
-                    if let Some(att) = self.staged_attachments.get(idx) {
-                        cx.action(ImageViewerAction::Show(LoadState::Loading(
-                            None,
-                            Some(ImageViewerMetaData {
-                                avatar_parameter: None,
-                                timestamp: None,
-                                image_name: att.filename.clone(),
-                                image_file_size: att.size,
-                                downloadable: None,
-                            }),
-                        )));
-                        cx.action(ImageViewerAction::Show(LoadState::Loaded(Arc::clone(
-                            &att.preview_bytes,
-                        ))));
-                    }
-                    break;
-                }
-                _ => {}
-            }
         }
 
         if let Event::Actions(actions) = event {
@@ -816,6 +890,38 @@ impl Widget for RoomInputBar {
 
         self.view.handle_event(cx, event, scope);
 
+        // Let the remove button handle input first. Keep the thumbnail view passive
+        // and apply its cursor here so the same hit test owns hover and preview.
+        for idx in 0..self.staged_attachments.len().min(MAX_STAGED_ATTACHMENTS) {
+            let thumb_area = self.view.view(cx, draft_chip_thumb_button_ids(idx)).area();
+            let remove_rect = self.view.button(cx, draft_chip_remove_button_ids(idx)).area().rect(cx);
+            match event.hits_with_test(cx, thumb_area, |abs, rect, margin| {
+                Inset::rect_contains_with_inset(abs, rect, margin) && !remove_rect.contains(abs)
+            }) {
+                Hit::FingerHoverIn(_) => cx.set_cursor(MouseCursor::Hand),
+                Hit::FingerUp(fe) if fe.is_over && fe.is_primary_hit() && fe.was_tap() =>
+                {
+                    if let Some(att) = self.staged_attachments.get(idx) {
+                        cx.action(ImageViewerAction::Show(LoadState::Loading(
+                            None,
+                            Some(ImageViewerMetaData {
+                                avatar_parameter: None,
+                                timestamp: None,
+                                image_name: att.filename.clone(),
+                                image_file_size: att.size,
+                                downloadable: None,
+                            }),
+                        )));
+                        cx.action(ImageViewerAction::Show(LoadState::Loaded(Arc::clone(
+                            &att.preview_bytes,
+                        ))));
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+
         // Now that the text in the input bar is up to date (after handling this event),
         // we can add any dictated words to it.
         // But we still wait if an IME is composing, or the user is dragging a selection
@@ -842,6 +948,16 @@ impl Widget for RoomInputBar {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        if self.mobile {
+            // The composer ends at the bottom of timeline_and_input_bar. In resize mode
+            // KeyboardView animates that edge and keeps cx.keyboard_shift at zero.
+            // Pad only the part of the physical safe area still inside the chat.
+            let chat = cx.turtle().rect();
+            let gap = (cx.owning_window_or_root_pass_size().y - (chat.pos.y + chat.size.y)).max(0.0);
+            let inset = (cx.display_context.safe_area_insets.bottom - gap).max(0.0);
+            self.view.layout.padding.bottom = MOBILE_INPUT_BOTTOM_GAP + inset;
+        }
+
         // Shrink the input_bar's height as the editing pane slides in,
         // and grow it back as the editing pane slides out.
         // slide=1.0 → editing pane hidden → input_bar at full Fit height.
@@ -870,6 +986,30 @@ impl Widget for RoomInputBar {
                 inner.walk.height = Size::Fixed((target * remapped).max(0.0));
             }
         }
+
+        let max_bottom_y = if remapped >= 1.0 {
+            cx.walk_max_height(walk).map(|max_h| {
+                let bar_top = cx.peek_walk_turtle(walk).pos.y;
+                let overlay_pad_bottom = refs
+                    .overlay_wrapper
+                    .borrow()
+                    .map_or(0.0, |v| v.layout.padding.bottom);
+                let input_bar_pad_bottom =
+                    input_bar.borrow().map_or(0.0, |v| v.layout.padding.bottom);
+                let msg_row_pad_bottom = refs
+                    .message_row
+                    .borrow()
+                    .map_or(0.0, |v| v.layout.padding.bottom);
+                bar_top + max_h
+                    - self.view.layout.padding.bottom
+                    - overlay_pad_bottom
+                    - input_bar_pad_bottom
+                    - msg_row_pad_bottom
+            })
+        } else {
+            None
+        };
+        refs.mentionable_text_input.set_max_bottom_y(max_bottom_y);
 
         refs.reply_preview_content.set_visible(cx, true);
 
@@ -906,7 +1046,9 @@ impl RoomInputBar {
     fn child_refs(&mut self, cx: &mut Cx) -> &InputBarChildRefs {
         self.child_refs.get_or_insert_with(|| InputBarChildRefs {
             reply_preview_content: self.view.widget(cx, ids!(replying_preview.reply_preview_content)),
+            overlay_wrapper: self.view.view(cx, ids!(overlay_wrapper)),
             input_bar: self.view.view(cx, ids!(input_bar)),
+            message_row: self.view.view(cx, ids!(message_row)),
             mentionable_text_input: self.view.mentionable_text_input(cx, ids!(mentionable_text_input)),
             open_popup_menu_button: self.view.button(cx, ids!(open_popup_menu_button)),
             send_message_button: self.view.button(cx, ids!(send_message_button)),
@@ -1027,7 +1169,15 @@ impl RoomInputBar {
         let switched_tab = if let Event::Actions(actions) = event {
             actions.iter().any(|action| matches!(action.as_widget_action().cast(), DockAction::TabWasPressed(_)))
         } else { false };
-        if switched_tab || matches!(event, Event::Background | Event::Shutdown) { self.stop_typing(); }
+        if switched_tab || matches!(event, Event::Background | Event::Shutdown) {
+            self.stop_typing();
+            if self.voice_recorder.is_recording() {
+                self.cancel_voice_recording(cx);
+            }
+        }
+        if self.voice_recorder.is_recording() {
+            self.poll_voice_capture(cx);
+        }
         if self.speech.is_some() {
             if switched_tab || matches!(event, Event::Background | Event::Shutdown) {
                 self.cancel_dictation(cx);
@@ -1125,6 +1275,37 @@ impl RoomInputBar {
             // Handle changes to the `send_on_enter` preference.
             if let Some(AppPreferencesAction::SendOnEnterChanged(v)) = action.downcast_ref() {
                 text_input.set_submit_on_enter(*v);
+                continue;
+            }
+            if let Some(voice_res) = action.downcast_ref::<VoiceMessageSendResult>() {
+                let owned = self.in_flight_voice_requests.remove(&voice_res.request_id);
+                let same_room =
+                    self.timeline_kind.as_ref().map(|k| k.room_id()) == Some(&voice_res.room_id);
+                let succeeded = voice_res.result.is_ok();
+                let matched_active = same_room
+                    && self
+                        .voice_recorder
+                        .finish_send(voice_res.request_id, succeeded);
+                if matched_active || owned {
+                    match &voice_res.result {
+                        Ok(_) => {
+                            if matched_active {
+                                self.clear_replying_to(cx);
+                            }
+                            enqueue_popup_notification(
+                                crate::i18n::tr("Voice message sent."),
+                                PopupKind::Info,
+                                Some(3.0),
+                            );
+                        }
+                        Err(err) => {
+                            enqueue_popup_notification(err.clone(), PopupKind::Error, Some(6.0));
+                        }
+                    }
+                    if matched_active {
+                        self.sync_voice_recorder_bar(cx);
+                    }
+                }
                 continue;
             }
             // Handle off-thread clipboard image staging results for this composer & room.
@@ -1233,6 +1414,54 @@ impl RoomInputBar {
 
         // The composer toolbar shortcuts. Each one goes through the text input
         // as an ordinary edit, so `@` and `/` open the same popups typing does.
+        if self.button(cx, ids!(voice_message_button)).clicked(actions)
+            && refs.input_bar.visible()
+            && !refs.editing_pane.is_currently_shown(cx)
+        {
+            if self.voice_recorder.is_recording() {
+                self.stop_voice_recording(cx);
+            } else if !self.voice_recorder.is_sending() {
+                self.start_voice_recording();
+            }
+        }
+        if self.button(cx, ids!(voice_stop_button)).clicked(actions)
+            && self.voice_recorder.is_recording()
+        {
+            self.stop_voice_recording(cx);
+        }
+        if self.button(cx, ids!(voice_discard_button)).clicked(actions)
+            && !self.voice_recorder.is_idle()
+            && !self.voice_recorder.is_sending()
+        {
+            self.cancel_voice_recording(cx);
+        }
+        if self.button(cx, ids!(voice_to_text_button)).clicked(actions) {
+            if let Some(transcript) = self.voice_recorder.transcript().map(ToOwned::to_owned) {
+                let existing = mentionable_text_input.text();
+                let combined = if existing.trim().is_empty() {
+                    transcript
+                } else {
+                    format!("{} {}", existing.trim_end(), transcript)
+                };
+                mentionable_text_input.set_text(cx, &combined);
+                self.cancel_voice_recording(cx);
+                self.refresh_send_button_enabled(cx);
+                text_input.set_key_focus(cx);
+            }
+        }
+        if self.button(cx, ids!(voice_send_button)).clicked(actions)
+            && self.voice_recorder.is_ready()
+        {
+            static NEXT_VOICE_REQUEST_ID: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            let req_id = NEXT_VOICE_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(draft) = self.voice_recorder.begin_send(req_id) {
+                self.in_flight_voice_requests.insert(req_id);
+                let reply = self.build_reply_metadata(&timeline_kind);
+                self.sync_voice_recorder_bar(cx);
+                spawn_send_voice_message(timeline_kind.room_id().clone(), req_id, draft, reply);
+            }
+        }
         if self.button(cx, ids!(send_attachment_button)).clicked(actions) {
             self.open_file_picker(cx, timeline_kind.clone());
         }
@@ -1266,9 +1495,16 @@ impl RoomInputBar {
                 (ids!(emoji_party_button), "🎉"),
                 (ids!(emoji_think_button), "🤔"),
                 (ids!(emoji_clap_button), "👏"),
+                (ids!(emoji_blush_button), "😊"),
+                (ids!(emoji_pray_button), "🙏"),
+                (ids!(emoji_sunglasses_button), "😎"),
+                (ids!(emoji_rocket_button), "🚀"),
+                (ids!(emoji_hundred_button), "💯"),
+                (ids!(emoji_eyes_button), "👀"),
             ] {
                 if self.button(cx, button_id).clicked(actions) {
                     mentionable_text_input.insert_at_cursor(cx, emoji);
+                    self.refresh_send_button_enabled(cx);
                 }
             }
         }
@@ -1305,6 +1541,7 @@ impl RoomInputBar {
                         }
                     )
                 );
+                crate::hagency::pending_approvals::activity(cx);
                 submit_async_request(MatrixRequest::SendMessage {
                     completion: None,
                     routing: None,
@@ -1348,6 +1585,41 @@ impl RoomInputBar {
             let has_staged = !self.staged_attachments.is_empty();
 
             if !entered_text.is_empty() && !has_staged {
+                let room_cmd_input = if matches!(
+                    crate::shared::slash_commands::split_command(&entered_text),
+                    Some((name, _))
+                        if name.eq_ignore_ascii_case("kick")
+                            || name.eq_ignore_ascii_case("ban")
+                            || name.eq_ignore_ascii_case("unban")
+                ) {
+                    mentionable_text_input.markdown_text().trim().to_owned()
+                } else {
+                    entered_text.clone()
+                };
+                if let Some(parsed_room_cmd) =
+                    crate::shared::slash_commands::parse_room_command(&room_cmd_input)
+                {
+                    match parsed_room_cmd {
+                        Ok(cmd) => {
+                            if !matches!(cmd, crate::shared::slash_commands::RoomSlashCommand::Help) {
+                                enqueue_popup_notification(
+                                    format!("Running /{}…", cmd.command_name()),
+                                    PopupKind::Info,
+                                    Some(2.5),
+                                );
+                            }
+                            crate::shared::slash_commands::execute_room_slash_command(
+                                timeline_kind.room_id().clone(),
+                                cmd,
+                            );
+                            mentionable_text_input.set_text(cx, "");
+                            self.enable_send_message_button(cx, false);
+                        }
+                        Err(error) => {
+                            enqueue_popup_notification(error, PopupKind::Error, Some(8.0));
+                        }
+                    }
+                } else {
                 match mentionable_text_input.parse_input(&entered_text) {
                     SlashCommandOutcome::Message(message) => {
                         let settings = crate::agent_access::current();
@@ -1356,7 +1628,21 @@ impl RoomInputBar {
                             Err(error) => {enqueue_popup_notification(error, PopupKind::Error, Some(5.0)); return;}
                         };
                         let replied_to = self.build_reply_metadata(&timeline_kind);
-                        let completion = self.track_composer_send(cx, &mentionable_text_input);
+                        let agents = crate::sliding_sync::current_user_id().map(|viewer| self.outgoing.targets(
+                            &viewer, &message,
+                            self.replying_to.as_ref().and_then(|(event, _)| event.event_id().map(|_| event.sender())),
+                            routing.as_ref().and_then(|m| m.get("org.octos.target_user_id")?.as_str()),
+                        )).unwrap_or_default();
+                        let mut completion = self.track_composer_send(cx, &mentionable_text_input);
+                        if !agents.is_empty() {
+                            let id = uuid::Uuid::new_v4();
+                            completion.typing_id = Some(id);
+                            cx.action(crate::home::agent_typing::Sent {
+                                id, agents, epoch: crate::account_session::epoch(),
+                                screen: room_screen_widget_uid, kind: timeline_kind.clone(),
+                            });
+                        }
+                        crate::hagency::pending_approvals::activity(cx);
                         submit_async_request(MatrixRequest::SendMessage {
                             completion: Some(completion),
                             routing,
@@ -1380,6 +1666,7 @@ impl RoomInputBar {
                     SlashCommandOutcome::Error(error) => {
                         enqueue_popup_notification(error, PopupKind::Error, Some(8.0));
                     }
+                }
                 }
             } else if entered_text.is_empty() && has_staged {
                 if !self.check_if_upload_in_progress() {
@@ -1406,6 +1693,7 @@ impl RoomInputBar {
                             let upload = AttachmentUpload {
                                 timeline_kind: timeline_kind.clone(),
                                 file_data: FileUploadMetadata {
+                                    epoch: crate::account_session::epoch(),
                                     source: att.source,
                                     caption: None,
                                     mime_type: att.mime_type,
@@ -1424,6 +1712,7 @@ impl RoomInputBar {
                     self.sync_draft_attachment_strip(cx);
                     self.enable_send_message_button(cx, false);
                     text_input.set_key_focus(cx);
+                    crate::hagency::pending_approvals::activity(cx);
                     submit_async_request(MatrixRequest::SendComposerBatch {
                         completion,
                         timeline_kind: timeline_kind.clone(),
@@ -1432,6 +1721,18 @@ impl RoomInputBar {
                     });
                 }
             } else if !entered_text.is_empty() && has_staged {
+                if let Some(parsed_room_cmd) =
+                    crate::shared::slash_commands::parse_room_command(&entered_text)
+                {
+                    match parsed_room_cmd {
+                        Ok(_) => enqueue_popup_notification(
+                            crate::i18n::tr("Send or remove your staged images before running a slash command."),
+                            PopupKind::Warning,
+                            Some(5.0),
+                        ),
+                        Err(error) => enqueue_popup_notification(error, PopupKind::Error, Some(8.0)),
+                    }
+                } else {
                 match mentionable_text_input.parse_input(&entered_text) {
                     SlashCommandOutcome::Message(message) => {
                         if self.check_if_upload_in_progress() {
@@ -1475,6 +1776,7 @@ impl RoomInputBar {
                                 let upload = AttachmentUpload {
                                     timeline_kind: timeline_kind.clone(),
                                     file_data: FileUploadMetadata {
+                                        epoch: crate::account_session::epoch(),
                                         source: att.source,
                                         caption: None,
                                         mime_type: att.mime_type,
@@ -1494,6 +1796,7 @@ impl RoomInputBar {
                         self.sync_draft_attachment_strip(cx);
                         self.enable_send_message_button(cx, false);
                         text_input.set_key_focus(cx);
+                        crate::hagency::pending_approvals::activity(cx);
                         submit_async_request(MatrixRequest::SendComposerBatch {
                             completion,
                             timeline_kind: timeline_kind.clone(),
@@ -1517,6 +1820,7 @@ impl RoomInputBar {
                     SlashCommandOutcome::Error(error) => {
                         enqueue_popup_notification(error, PopupKind::Error, Some(8.0));
                     }
+                }
                 }
             }
         }
@@ -1629,6 +1933,142 @@ impl RoomInputBar {
                 })
             }
         }
+    }
+
+    fn start_voice_recording(&mut self) {
+        // Raw microphone PCM capture is not yet wired in this build. Refuse to enter a fake
+        // Recording state that cannot capture real audio, and point users to working alternatives.
+        enqueue_popup_notification(
+            crate::i18n::tr(
+                "Voice message recording requires native microphone audio capture, which is not yet available in this build. Use dictation or attach an audio file instead.",
+            ),
+            PopupKind::Info,
+            Some(5.0),
+        );
+    }
+
+    fn poll_voice_capture(&mut self, cx: &mut Cx) {
+        let mut changed = false;
+        let mut abort_error: Option<String> = None;
+        if let Some(capture) = self.voice_speech_capture.as_mut() {
+            let events = capture.poll();
+            let level = capture.latest_level();
+            if level > 0.0 || !events.is_empty() {
+                self.voice_recorder.push_level(level);
+                changed = true;
+            }
+            for event in events {
+                match event {
+                    NativeSpeechEvent::Transcript { text, .. } if !text.trim().is_empty() => {
+                        self.voice_recorder.set_transcript(text);
+                        changed = true;
+                    }
+                    NativeSpeechEvent::Error(error) => {
+                        capture.ended = true;
+                        abort_error = Some(format!("Voice recording failed: {error}"));
+                        break;
+                    }
+                    NativeSpeechEvent::Stopped => {
+                        capture.ended = true;
+                        abort_error = Some(
+                            crate::i18n::tr("Voice recording stopped unexpectedly.").to_owned(),
+                        );
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if capture.ended {
+                self.voice_speech_capture = None;
+            }
+        }
+        if let Some(error) = abort_error {
+            self.cancel_voice_recording(cx);
+            enqueue_popup_notification(error, PopupKind::Error, Some(6.0));
+            return;
+        }
+        if changed {
+            self.sync_voice_recorder_bar(cx);
+        }
+    }
+
+    fn stop_voice_recording(&mut self, cx: &mut Cx) {
+        if let Some(capture) = self.voice_speech_capture.take() {
+            for sample in capture.level_samples() {
+                self.voice_recorder.push_level(sample);
+            }
+            let elapsed = capture.elapsed();
+            capture.cancel();
+            match self.voice_recorder.stop_with_duration(elapsed) {
+                Ok(_) => {}
+                Err(err) => {
+                    enqueue_popup_notification(err.to_string(), PopupKind::Warning, Some(4.0));
+                    self.voice_recorder.cancel();
+                }
+            }
+        } else {
+            match self.voice_recorder.stop() {
+                Ok(_) => {}
+                Err(err) => {
+                    enqueue_popup_notification(err.to_string(), PopupKind::Warning, Some(4.0));
+                    self.voice_recorder.cancel();
+                }
+            }
+        }
+        self.sync_voice_recorder_bar(cx);
+    }
+
+    fn cancel_voice_recording(&mut self, cx: &mut Cx) {
+        if let Some(capture) = self.voice_speech_capture.take() {
+            capture.cancel();
+        }
+        self.voice_recorder.cancel();
+        self.sync_voice_recorder_bar(cx);
+    }
+
+    fn sync_voice_recorder_bar(&mut self, cx: &mut Cx) {
+        let bar = self.view.view(cx, ids!(voice_recorder_bar));
+        let visible = !self.voice_recorder.is_idle();
+        bar.set_visible(cx, visible);
+        if !visible {
+            self.redraw(cx);
+            return;
+        }
+        let duration_str = format_duration(self.voice_recorder.duration());
+        let status = if self.voice_recorder.is_recording() {
+            format!("● Recording {duration_str}")
+        } else if self.voice_recorder.is_ready() {
+            format!("Voice message · {duration_str}")
+        } else {
+            format!("Sending voice ({duration_str})…")
+        };
+        self.view.label(cx, ids!(voice_status_label)).set_text(cx, &status);
+        let preview = self.voice_recorder.preview_bars(24);
+        self.view
+            .label(cx, ids!(voice_waveform_label))
+            .set_text(cx, &preview);
+
+        let is_recording = self.voice_recorder.is_recording();
+        let is_ready = self.voice_recorder.is_ready();
+        let is_sending = self.voice_recorder.is_sending();
+        let has_transcript = self.voice_recorder.transcript().is_some();
+
+        self.view
+            .button(cx, ids!(voice_stop_button))
+            .set_visible(cx, is_recording);
+        self.view
+            .button(cx, ids!(voice_send_button))
+            .set_visible(cx, is_ready);
+        self.view
+            .button(cx, ids!(voice_send_button))
+            .set_enabled(cx, is_ready && !is_sending);
+        self.view
+            .button(cx, ids!(voice_to_text_button))
+            .set_visible(cx, is_ready && has_transcript);
+        self.view
+            .button(cx, ids!(voice_discard_button))
+            .set_enabled(cx, !is_sending);
+        self.redraw(cx);
     }
 
     fn show_current_location_preview(&mut self, cx: &mut Cx) {
@@ -2123,8 +2563,7 @@ impl RoomInputBar {
 
     /// Processes a completed `Event::Clipboard` read for a pending composer paste.
     ///
-    /// Prioritizes images (`content.image`, image paths in `content.files`, `file://` image URIs
-    /// in `content.text`, and Linux non-PNG fallback) and rolls back/suppresses accompanying
+    /// Uses the clipboard image source priority and Linux fallback, suppressing accompanying
     /// file-path text without breaking ordinary pure-text paste.
     fn handle_clipboard_reply(
         &mut self,
@@ -2191,7 +2630,7 @@ impl RoomInputBar {
         // Linux non-PNG fallback (Wayland `wl-paste` / X11 `arboard`) when Makepad's PNG-only
         // clipboard read returned no image and no text. Kept speculative so an empty clipboard
         // never flashes the 60px strip spinner or disables text sending.
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         if content.text.is_none()
             && refs.input_bar.visible()
             && !refs.editing_pane.is_currently_shown(cx)
@@ -2243,6 +2682,14 @@ impl RoomInputBar {
 }
 
 impl RoomInputBarRef {
+    pub(crate) fn has_pending_work(&self) -> bool {
+        self.borrow().is_none_or(|bar| !bar.pending_sends.is_empty() || !bar.unsent_drafts.is_empty()
+            || bar.speech.is_some() || bar.pending_paste.is_some() || bar.staging_in_flight != 0
+            || !bar.staged_attachments.is_empty()
+            || bar.view.child_by_path(ids!(upload_progress_view)).as_upload_progress_view().has_active_upload())
+    }
+
+
     #[cfg(test)]
     pub(crate) fn matrix_link_context(&self) -> Option<TimelineKind> {
         self.borrow().and_then(|inner|inner.timeline_kind.clone())
@@ -2357,9 +2804,18 @@ impl RoomInputBarRef {
         if inner.timeline_kind.as_ref() != Some(&timeline_kind) {
             inner.stop_typing();
             inner.cancel_dictation(cx);
+            inner.cancel_voice_recording(cx);
         }
         inner.room_screen_widget_uid = Some(room_screen_widget_uid);
         inner.timeline_kind = Some(timeline_kind);
+        inner.outgoing = room_members.as_ref().map(|members|
+            crate::hagency::addressing::Outgoing::from_room(&room_id, members)
+        ).unwrap_or_default();
+        let room_members = room_members.map(|members| {
+            use ruma::events::room::member::MembershipState;
+            if members.iter().all(|m| *m.membership()==MembershipState::Join) { members }
+            else { Arc::new(members.iter().filter(|m| *m.membership()==MembershipState::Join).cloned().collect()) }
+        });
         inner.mentionable_text_input(cx, ids!(mentionable_text_input))
             .set_room_context(cx, room_id.clone(), room_members.clone());
         inner.mentionable_text_input(cx, ids!(editing_pane.editing_content.edit_text_input))
@@ -2389,6 +2845,10 @@ impl RoomInputBarRef {
         if let Some(speech) = &inner.speech {
             speech.cancel();
         }
+        if let Some(capture) = inner.voice_speech_capture.take() {
+            capture.cancel();
+        }
+        inner.voice_recorder.cancel();
         // Clear the location preview. We don't save this state because the
         // current location might change by the next time the user opens this same room.
         inner.child_by_path(ids!(location_preview)).as_location_preview().clear();
@@ -2407,6 +2867,7 @@ impl RoomInputBarRef {
     ) {
         let Some(mut inner) = self.borrow_mut() else { return };
         inner.cancel_dictation(cx);
+        inner.cancel_voice_recording(cx);
         let RoomInputBarState {
             pending_sends,
             unsent_drafts,
@@ -2665,6 +3126,66 @@ mod typing_broadcast_tests {
 mod composer_send_tests {
     use super::*;
 
+    #[test]
+    fn mobile_composer_pads_only_the_safe_area_above_the_keyboard() {
+        use makepad_widgets::makepad_draw::{cx_draw::CxDraw, event::Ease};
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.display_context.safe_area_insets.bottom = 34.0;
+        let body = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, {use mod.prelude.widgets.*
+                mod.widgets.KeyboardView {
+                    keyboard_resize: true
+                    flow: Down
+                    header := mod.widgets.View {width: Fill height: 45}
+                    timeline := mod.widgets.View {width: Fill height: Fill}
+                    composer := mod.widgets.MobileRoomInputBar {}
+                }
+            });
+            let body = WidgetRef::script_from_value(vm, value);
+            body.register_as_ui_root(vm);
+            body
+        });
+        let size = dvec2(390.0, 844.0);
+        let pass = DrawPass::new(&mut cx);
+        pass.set_size(&mut cx, size);
+        let mut list = DrawList2d::new(&mut cx);
+        for (height, padding) in [(0.0, 42.0), (14.0, 28.0), (320.0, 8.0), (0.0, 42.0)] {
+            let keyboard = if height > 0.0 {
+                VirtualKeyboardEvent::WillShow {time: 0.0, height, duration: 0.0, ease: Ease::Linear}
+            } else {
+                VirtualKeyboardEvent::WillHide {time: 0.0, height, duration: 0.0, ease: Ease::Linear}
+            };
+            body.handle_event(&mut cx, &Event::VirtualKeyboard(keyboard), &mut Scope::empty());
+            cx.redraw_all();
+            {
+                let event = std::mem::take(&mut cx.new_draw_event);
+                let mut draw = CxDraw::new(&mut cx, &event);
+                let mut cx = Cx2d::new(&mut draw);
+                cx.begin_pass(&pass, None);
+                list.begin_always(&mut cx);
+                cx.begin_root_turtle(size, Layout::flow_overlay());
+                body.draw_all(&mut cx, &mut Scope::empty());
+                cx.end_pass_sized_turtle();
+                list.end(&mut cx);
+                cx.end_pass(&pass);
+            }
+            let header = body.widget(&cx, ids!(header)).area().rect(&cx);
+            let timeline = body.widget(&cx, ids!(timeline)).area().rect(&cx);
+            let bar = body.widget(&cx, ids!(composer)).area().rect(&cx);
+            let input = body.widget(&cx, ids!(composer.input_bar)).area().rect(&cx);
+            assert_eq!(header.pos.y, 0.0);
+            assert_eq!(timeline.pos.y, 45.0);
+            assert!((timeline.pos.y + timeline.size.y - bar.pos.y).abs() < 0.5);
+            assert!((bar.pos.y + bar.size.y - (size.y - height)).abs() < 0.5);
+            assert!((input.pos.y + input.size.y - (size.y - height - padding)).abs() < 0.5);
+        }
+        cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+    }
+
     /// Each composer layout names its own icon-only buttons, in the UI language. The
     /// desktop `RoomInputBar` and the `MobileRoomInputBar` have different buttons.
     fn assert_icon_button_names(mobile: bool, buttons: &[(&[LiveId], &str, &str)]) {
@@ -2814,6 +3335,113 @@ mod composer_send_tests {
         bar.set_room_context(cx, WidgetUid(999), room.clone(), None);
         bar.update_room_state(cx, room.room_id(), None, UserPowerLevels::all());
         (bar, room)
+    }
+
+    #[test]
+    fn draft_attachment_pointer_removes_only_the_clicked_chip_or_previews_its_image() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        use std::cell::Cell;
+
+        for (count, index, remove) in [(3, 0, true), (3, 1, true), (1, 0, true), (3, 1, false)] {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            let (bar, _) = new_test_input_bar(&mut cx);
+            let mut composer = bar.borrow_mut().unwrap();
+            for i in 0..count {
+                composer.staged_attachments.push(crate::room::draft_attachment::stage_encoded_image_bytes(
+                    format!("shot-{i}.png"), "image/png".into(), sample_png_bytes(),
+                ).unwrap());
+            }
+            composer.sync_draft_attachment_strip(&mut cx);
+            composer.refresh_send_button_enabled(&mut cx);
+            assert!(composer.is_send_enabled);
+            let mut expected: Vec<_> = composer.staged_attachments.iter().map(|a| a.id).collect();
+            let preview = Arc::clone(&composer.staged_attachments[index].preview_bytes);
+            if remove {
+                expected.remove(index);
+            }
+
+            let pass = DrawPass::new(&mut cx);
+            let size = dvec2(800.0, 600.0);
+            pass.set_size(&mut cx, size);
+            let mut list = DrawList2d::new(&mut cx);
+            cx.redraw_all();
+            {
+                let event = std::mem::take(&mut cx.new_draw_event);
+                let mut draw = CxDraw::new(&mut cx, &event);
+                let mut cx = Cx2d::new(&mut draw);
+                cx.begin_pass(&pass, None);
+                list.begin_always(&mut cx);
+                cx.begin_root_turtle(size, Layout::flow_overlay());
+                composer.draw_walk_all(&mut cx, &mut Scope::empty(), Walk {
+                    width: Size::Fixed(size.x), height: Size::fit(), ..Walk::default()
+                });
+                cx.end_pass_sized_turtle();
+                list.end(&mut cx);
+                cx.end_pass(&pass);
+            }
+            let thumb = composer.view.view(&mut cx, draft_chip_thumb_button_ids(index)).area();
+            let button = composer.view.button(&mut cx, draft_chip_remove_button_ids(index)).area();
+            let rect = thumb.clipped_rect(&cx);
+            let close = button.clipped_rect(&cx);
+            assert!(rect.size.x > 40.0 && close.size.x > 10.0 && close.size.y > 10.0);
+            let abs = if remove { close.pos + close.size * 0.5 } else { rect.pos + rect.size * 0.5 };
+            assert!(rect.contains(abs));
+            assert_eq!(close.contains(abs), remove);
+
+            // Simulate a decoded texture without waiting for the image worker.
+            let last = composer.view.image(&mut cx, draft_chip_thumb_ids(count - 1));
+            let texture = Texture::new_with_format(&mut cx, TextureFormat::VecBGRAu8_32 {
+                width: 1, height: 1, data: Some(vec![0xff112233]), updated: TextureUpdated::Full,
+            });
+            last.set_texture(&mut cx, Some(texture));
+            assert!(last.has_texture());
+
+            let window_id = WindowId(0, 0);
+            let modifiers = KeyModifiers::default();
+            let mut shown = Vec::new();
+            for event in [
+                Event::MouseMove(MouseMoveEvent {
+                    abs, window_id, modifiers, lock_delta: DVec2::default(),
+                    handled: Cell::new(Area::Empty), time: 0.9,
+                }),
+                Event::MouseDown(MouseDownEvent {
+                    abs, window_id, modifiers, button: MouseButton::PRIMARY,
+                    handled: Cell::new(Area::Empty), time: 1.0,
+                }),
+                Event::MouseUp(MouseUpEvent {
+                    abs, window_id, modifiers, button: MouseButton::PRIMARY, time: 1.1,
+                }),
+            ] {
+                if matches!(event, Event::MouseDown(_)) {
+                    cx.fingers.first_mouse_button = Some((MouseButton::PRIMARY, window_id));
+                }
+                let actions = cx.capture_actions(|cx| composer.handle_event(cx, &event, &mut Scope::empty()));
+                if let Event::MouseMove(m) = &event {
+                    assert_eq!(m.handled.get(), if remove { button } else { thumb });
+                }
+                for action in &actions {
+                    if let Some(ImageViewerAction::Show(state)) = action.downcast_ref() {
+                        shown.push(state.clone());
+                    }
+                }
+                composer.handle_event(&mut cx, &Event::Actions(actions), &mut Scope::empty());
+            }
+            assert_eq!(composer.staged_attachments.iter().map(|a| a.id).collect::<Vec<_>>(), expected);
+            for i in 0..count {
+                assert_eq!(composer.view.view(&mut cx, draft_chip_ids(i)).visible(), i < expected.len());
+            }
+            assert_eq!(composer.view.view(&mut cx, ids!(draft_attachment_strip)).visible(), !expected.is_empty());
+            assert_eq!(composer.is_send_enabled, !expected.is_empty());
+            let send = composer.view.button(&mut cx, ids!(send_message_button));
+            assert_eq!(send.borrow().unwrap().enabled(), !expected.is_empty());
+            assert_eq!(last.has_texture(), !remove);
+            if remove {
+                assert!(shown.is_empty());
+            } else {
+                assert!(matches!(shown.as_slice(), [LoadState::Loading(..), LoadState::Loaded(bytes)]
+                    if Arc::ptr_eq(bytes, &preview)));
+            }
+        }
     }
 
     #[test]
@@ -3210,5 +3838,315 @@ mod composer_send_tests {
         assert_eq!(input.text(), "follow-up text");
         assert_eq!(composer.staged_attachments.len(), 1);
         assert_eq!(composer.staged_attachments[0].filename, "second.png");
+    }
+
+    #[test]
+    fn room_slash_commands_execute_live_from_composer_and_preserve_invalid_drafts() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (bar, _room) = new_test_input_bar(&mut cx);
+        let text_input_uid = {
+            let mut composer = bar.borrow_mut().unwrap();
+            let refs = composer.child_refs(&mut cx).clone();
+            refs.mentionable_text_input.set_text(&mut cx, "/help");
+            refs.mentionable_text_input.text_input_ref().widget_uid()
+        };
+
+        // Valid `/help` runs locally, clears the composer, and does NOT queue an outgoing room message.
+        let enter = cx.capture_actions(|cx| {
+            cx.widget_action(
+                text_input_uid,
+                TextInputAction::Returned("/help".into(), KeyModifiers::default()),
+            );
+        });
+        {
+            let mut composer = bar.borrow_mut().unwrap();
+            composer.handle_actions(&mut cx, &enter);
+            let refs = composer.child_refs(&mut cx).clone();
+            assert!(refs.mentionable_text_input.text().is_empty());
+            assert!(composer.pending_sends.is_empty());
+
+            // Invalid `/upgraderoom` keeps the text so the user can edit and retry.
+            refs.mentionable_text_input.set_text(&mut cx, "/upgraderoom");
+        }
+
+        let enter_invalid = cx.capture_actions(|cx| {
+            cx.widget_action(
+                text_input_uid,
+                TextInputAction::Returned("/upgraderoom".into(), KeyModifiers::default()),
+            );
+        });
+        {
+            let mut composer = bar.borrow_mut().unwrap();
+            composer.handle_actions(&mut cx, &enter_invalid);
+            let refs = composer.child_refs(&mut cx).clone();
+            assert_eq!(refs.mentionable_text_input.text(), "/upgraderoom");
+            assert!(composer.pending_sends.is_empty());
+        }
+    }
+
+    #[test]
+    fn voice_recorder_bar_records_stops_transfers_transcript_and_discards() {
+        use super::super::voice_message::VOICE_SAMPLE_RATE_HZ;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (bar, _room) = new_test_input_bar(&mut cx);
+
+        // Clicking voice_message_button without native PCM capture must stay Idle (never fake-record).
+        let voice_btn_uid = bar
+            .borrow()
+            .unwrap()
+            .view
+            .button(&cx, ids!(voice_message_button))
+            .widget_uid();
+        let click_voice = cx.capture_actions(|cx| {
+            cx.widget_action(voice_btn_uid, ButtonAction::Clicked(KeyModifiers::default()));
+        });
+        {
+            let mut composer = bar.borrow_mut().unwrap();
+            composer.handle_actions(&mut cx, &click_voice);
+            assert!(composer.voice_recorder.is_idle());
+            assert!(!composer.view.view(&mut cx, ids!(voice_recorder_bar)).visible());
+        }
+
+        // Escape cancels an active voice recording cleanly.
+        {
+            let mut composer = bar.borrow_mut().unwrap();
+            composer.voice_recorder.start();
+            composer.sync_voice_recorder_bar(&mut cx);
+            assert!(composer.voice_recorder.is_recording());
+            composer.handle_event(
+                &mut cx,
+                &Event::KeyDown(KeyEvent {
+                    key_code: KeyCode::Escape,
+                    is_repeat: false,
+                    modifiers: KeyModifiers::default(),
+                    time: 0.0,
+                }),
+                &mut Scope::empty(),
+            );
+            assert!(composer.voice_recorder.is_idle());
+            assert!(!composer.view.view(&mut cx, ids!(voice_recorder_bar)).visible());
+        }
+
+        {
+            let mut composer = bar.borrow_mut().unwrap();
+            assert!(composer.voice_recorder.is_idle());
+            assert!(!composer.view.view(&mut cx, ids!(voice_recorder_bar)).visible());
+
+            // Simulate recording with real PCM16 samples, level telemetry, and transcript.
+            composer.voice_recorder.start();
+            for lvl in [0.15, 0.55, 0.9, 0.4] {
+                composer.voice_recorder.push_level(lvl);
+            }
+            let pcm = vec![4_000i16; (VOICE_SAMPLE_RATE_HZ as usize) * 2];
+            composer.voice_recorder.push_pcm_samples(&pcm);
+            composer.voice_recorder.set_transcript("Meeting starts in 5 minutes");
+            composer.sync_voice_recorder_bar(&mut cx);
+            assert!(composer.view.view(&mut cx, ids!(voice_recorder_bar)).visible());
+            assert!(composer.view.button(&mut cx, ids!(voice_stop_button)).visible());
+            assert!(!composer.view.button(&mut cx, ids!(voice_send_button)).visible());
+
+            // Finalize recording into Ready state.
+            composer
+                .voice_recorder
+                .stop_with_duration(std::time::Duration::from_millis(2000))
+                .expect("voice clip with real PCM should finalize");
+            composer.sync_voice_recorder_bar(&mut cx);
+            assert!(composer.voice_recorder.is_ready());
+            assert!(composer.view.button(&mut cx, ids!(voice_send_button)).visible());
+            assert!(composer.view.button(&mut cx, ids!(voice_to_text_button)).visible());
+            assert!(
+                composer
+                    .view
+                    .label(&mut cx, ids!(voice_status_label))
+                    .text()
+                    .contains("0:02")
+            );
+        }
+
+        // Clicking "Use text" inserts the captured transcript into the composer and closes the voice bar.
+        let use_text_uid = bar.borrow().unwrap().view.button(&cx, ids!(voice_to_text_button)).widget_uid();
+        let click_use_text = cx.capture_actions(|cx| {
+            cx.widget_action(use_text_uid, ButtonAction::Clicked(KeyModifiers::default()));
+        });
+        {
+            let mut composer = bar.borrow_mut().unwrap();
+            composer.handle_actions(&mut cx, &click_use_text);
+            let refs = composer.child_refs(&mut cx).clone();
+            assert_eq!(refs.mentionable_text_input.text(), "Meeting starts in 5 minutes");
+            assert!(composer.voice_recorder.is_idle());
+            assert!(!composer.view.view(&mut cx, ids!(voice_recorder_bar)).visible());
+        }
+
+        // Switching rooms while an upload is in flight must still track and consume its result.
+        {
+            let mut composer = bar.borrow_mut().unwrap();
+            composer.in_flight_voice_requests.insert(9001);
+            let failed = cx.capture_actions(|cx| {
+                cx.action(VoiceMessageSendResult {
+                    request_id: 9001,
+                    room_id: ruma::room_id!("!other-room:example.org").to_owned(),
+                    result: Err("Upload failed".to_owned()),
+                });
+            });
+            composer.handle_actions(&mut cx, &failed);
+            assert!(!composer.in_flight_voice_requests.contains(&9001));
+        }
+    }
+
+    #[test]
+    fn narrow_emoji_picker_scrolls_horizontally_on_touch_drag_and_inserts_tapped_emoji() {
+        use makepad_widgets::event::{TouchPoint, TouchState, TouchUpdateEvent};
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        use std::cell::Cell;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let root = cx.with_vm(|vm| {
+            crate::theme::tests::install(vm, crate::theme::Selection::default());
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, { mod.widgets.MobileRoomInputBar {} });
+            let widget = WidgetRef::script_from_value(vm, value);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "MobileRoomInputBar script errors: {errors:?}");
+            widget.register_as_ui_root(vm);
+            widget
+        });
+
+        let bar = root.as_room_input_bar();
+        let room = TimelineKind::MainRoom {
+            room_id: ruma::room_id!("!emoji-scroll-test:example.org").to_owned(),
+        };
+        bar.set_room_context(&mut cx, WidgetUid(1001), room.clone(), None);
+        bar.update_room_state(&mut cx, room.room_id(), None, UserPowerLevels::all());
+
+        let draw = |cx: &mut Cx, root: &WidgetRef| {
+            cx.redraw_all();
+            let pass = DrawPass::new(cx);
+            let win = dvec2(360.0, 240.0);
+            pass.set_size(cx, win);
+            let mut list = DrawList2d::new(cx);
+            let event = std::mem::take(&mut cx.new_draw_event);
+            let mut cx_draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut cx_draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(win, Layout::flow_down());
+            root.draw_walk_all(
+                &mut cx2d,
+                &mut Scope::empty(),
+                Walk::new(Size::Fixed(360.0), Size::fit()),
+            );
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        };
+
+        let window_id = WindowId(0, 0);
+        let touch = |uid: u64, state: TouchState, abs: Vec2d, time: f64| {
+            Event::TouchUpdate(TouchUpdateEvent {
+                time,
+                window_id,
+                modifiers: KeyModifiers::default(),
+                touches: vec![TouchPoint {
+                    state,
+                    abs,
+                    time,
+                    uid,
+                    rotation_angle: 0.0,
+                    force: 1.0,
+                    radius: dvec2(1.0, 1.0),
+                    handled: Cell::new(Area::Empty),
+                    sweep_lock: Cell::new(Area::Empty),
+                }],
+            })
+        };
+        let dispatch = |cx: &mut Cx, root: &WidgetRef, event: &Event| {
+            let run = |cx: &mut Cx, root: &WidgetRef, ev: &Event| {
+                let actions = cx.capture_actions(|cx| {
+                    root.handle_event(cx, ev, &mut Scope::empty());
+                });
+                if !actions.is_empty() {
+                    root.handle_event(cx, &Event::Actions(actions), &mut Scope::empty());
+                }
+            };
+            run(cx, root, event);
+            for cancel in cx.fingers.take_pending_cancels(0.0) {
+                run(cx, root, &Event::FingerCancel(cancel));
+            }
+            if let Event::TouchUpdate(e) = event {
+                cx.fingers.process_touch_update_end(&e.touches);
+            }
+        };
+
+        // Initial draw and toggle open via the mobile emoji button.
+        draw(&mut cx, &root);
+        let toggle_uid = root.button(&mut cx, ids!(mobile_emoji_button)).widget_uid();
+        let toggle_actions = cx.capture_actions(|cx| {
+            cx.widget_action(toggle_uid, ButtonAction::Clicked(KeyModifiers::default()));
+        });
+        root.handle_event(&mut cx, &Event::Actions(toggle_actions), &mut Scope::empty());
+
+        draw(&mut cx, &root);
+        let popup = root.view(&mut cx, ids!(emoji_picker_popup));
+        assert!(popup.visible(), "emoji picker popup should open after clicking toggle");
+        let before = popup
+            .borrow()
+            .unwrap()
+            .scroll_extent()
+            .expect("emoji_picker_popup must have horizontal scroll_bars");
+        assert!(
+            before.max().x > 50.0,
+            "narrow emoji strip must have horizontal scroll extent: {before:?}"
+        );
+
+        // Tap the first emoji button before dragging -> inserts into composer.
+        let smile_rect = root.button(&mut cx, ids!(emoji_smile_button)).area().rect(&cx);
+        let smile_center = smile_rect.pos + smile_rect.size * 0.5;
+        dispatch(&mut cx, &root, &touch(1, TouchState::Start, smile_center, 0.0));
+        dispatch(&mut cx, &root, &touch(1, TouchState::Stop, smile_center, 0.02));
+        let input = root.mentionable_text_input(&mut cx, ids!(mentionable_text_input));
+        assert_eq!(input.text(), "😀");
+
+        // Horizontal touch drag starting over an emoji button scrolls the strip
+        // without accidentally inserting that emoji.
+        let fire_rect = root.button(&mut cx, ids!(emoji_fire_button)).area().rect(&cx);
+        let drag_start = fire_rect.pos + fire_rect.size * 0.5;
+        let drag_end = dvec2(drag_start.x - 100.0, drag_start.y);
+        dispatch(&mut cx, &root, &touch(2, TouchState::Start, drag_start, 0.20));
+        dispatch(&mut cx, &root, &touch(2, TouchState::Move, drag_end, 0.22));
+        // Hold briefly before releasing so velocity settles to 0 (no momentum fling).
+        dispatch(&mut cx, &root, &touch(2, TouchState::Move, drag_end, 0.50));
+        dispatch(&mut cx, &root, &touch(2, TouchState::Stop, drag_end, 0.52));
+
+        let after = popup
+            .borrow()
+            .unwrap()
+            .scroll_extent()
+            .expect("emoji_picker_popup keeps scroll_bars after drag");
+        assert!(
+            after.pos.x > 40.0,
+            "horizontal touch drag over emoji buttons must scroll the strip: {after:?}"
+        );
+        assert_eq!(
+            input.text(),
+            "😀",
+            "horizontal drag over an emoji button must not trigger a tap insertion"
+        );
+
+        // Redraw at scrolled offset and tap an emoji that was previously clipped on the right.
+        draw(&mut cx, &root);
+        let popup_rect = popup.area().rect(&cx);
+        let clap_rect = root.button(&mut cx, ids!(emoji_clap_button)).area().rect(&cx);
+        assert!(
+            clap_rect.pos.x >= popup_rect.pos.x - 0.5
+                && clap_rect.pos.x + clap_rect.size.x <= popup_rect.pos.x + popup_rect.size.x + 0.5,
+            "scrolled emoji should sit cleanly inside popup bounds: clap={clap_rect:?} popup={popup_rect:?}"
+        );
+        let clap_center = clap_rect.pos + clap_rect.size * 0.5;
+        dispatch(&mut cx, &root, &touch(3, TouchState::Start, clap_center, 1.00));
+        dispatch(&mut cx, &root, &touch(3, TouchState::Stop, clap_center, 1.02));
+        assert_eq!(input.text(), "😀👏");
     }
 }

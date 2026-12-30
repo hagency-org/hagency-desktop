@@ -579,4 +579,21 @@ mod tests {
             Err(Error::MigrationMadeByAnotherBuild { version: 3, .. })
         ));
     }
+
+    #[test]
+    fn open_enforces_wal_and_full_synchronous_durability() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let db = open(&state, definition(1, &[])).unwrap();
+        let journal_mode: String = db
+            .connection
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert!(journal_mode.eq_ignore_ascii_case("wal"));
+        let synchronous: i64 = db
+            .connection
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        assert_eq!(synchronous, 2, "store must enforce PRAGMA synchronous = FULL");
+    }
 }

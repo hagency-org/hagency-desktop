@@ -46,43 +46,80 @@ script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
 
-    // A header control: a full control-height square with a tooltip below.
     let SideIconButton = NavigationBarButton {
-        width: (mod.widgets.RINX_CONTROL_HEIGHT) height: (mod.widgets.RINX_CONTROL_HEIGHT)
+        width: 28 height: 28
         align: Align{x: 0.5 y: 0.5} tooltip_below: true
-        draw_bg +: {color_hover: mod.widgets.RINX_HOVER color_active: mod.widgets.RINX_SELECTED border_radius: 6}
-        icon := Icon {icon_walk: Walk{width: 16 height: 16} draw_icon +: {color: mod.widgets.RINX_INK}}
+        draw_bg +: {color_hover: mod.widgets.RINX_HOVER color_active: mod.widgets.RINX_SELECTED border_radius: mod.widgets.RINX_RADIUS_XS}
+        icon := Icon {icon_walk: Walk{width: 15 height: 15} draw_icon +: {color: mod.widgets.RINX_MUTED}}
     }
 
-    // TODO(R4): side.rs is over budget; the tab strip (MiniAppsTabStrip + this
-    // DSL) should split into its own tab_strip.rs.
-    // One tab: one rounded chip holding the opened item's title and its close
-    // button. The chip itself shows the selection (its background is turned
-    // on from Rust), so the buttons inside only show hover.
+    // One tab: a sleek 28pt content-fitted desktop tab chip matching CaptionTabPill.
     mod.widgets.MiniAppsSideTab = RoundedView {
-        width: Fill{max: 220} height: Fit flow: Right align: Align{y: 0.5}
-        show_bg: false
-        draw_bg +: {color: mod.widgets.RINX_SELECTED border_radius: 6.0}
-        select := NavigationBarButton {
-            width: Fill height: (mod.widgets.RINX_CONTROL_HEIGHT) flow: Right
-            padding: Inset{left: 10 right: 2} align: Align{x: 0 y: 0.5}
-            draw_bg +: {color_hover: mod.widgets.RINX_HOVER color_active: #0000 border_radius: 6}
-            title := Label {
-                width: Fill max_lines: 1 text_overflow: Ellipsis
-                draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular{font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}}
+        width: Fit{min: FitBound.Abs(84.0), max: FitBound.Abs(180.0)}
+        height: 28
+        flow: Right
+        align: Align{y: 0.5}
+        show_bg: true
+        draw_bg +: {
+            selected_tab: instance(0.0)
+            color: mod.widgets.RINX_SURFACE
+            border_color: mod.widgets.RINX_BORDER
+            border_radius: mod.widgets.RINX_RADIUS_SM
+            pixel: fn() {
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                if self.selected_tab < 0.5 {
+                    return vec4(0.0, 0.0, 0.0, 0.0)
+                }
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, max(1.0, self.border_radius))
+                sdf.fill_keep(self.color)
+                sdf.stroke(self.border_color, 1.0)
+                return sdf.result
             }
         }
-        // A small close button whose hover circle sits inside the chip.
+        select := NavigationBarButton {
+            width: Fit{min: FitBound.Abs(54.0), max: FitBound.Abs(150.0)}
+            height: 28
+            flow: Right
+            padding: Inset{left: 10 right: 4}
+            align: Align{x: 0 y: 0.5}
+            draw_bg +: {
+                color_hover: mod.widgets.RINX_HOVER
+                color_active: vec4(0.0, 0.0, 0.0, 0.0)
+                border_radius: mod.widgets.RINX_RADIUS_SM
+                get_color: fn() -> vec4 {
+                    if self.active > 0.5 {
+                        return vec4(0.0, 0.0, 0.0, 0.0)
+                    }
+                    return vec4(self.color_hover.xyz, self.color_hover.w * max(self.hover, self.focus))
+                }
+            }
+            title := Label {
+                width: Fit{max: FitBound.Abs(134.0)}
+                max_lines: 1
+                text_overflow: Ellipsis
+                padding: 0
+                draw_text +: {
+                    selected_tab: instance(0.0)
+                    color: mod.widgets.RINX_INK
+                    color_inactive: instance(mod.widgets.RINX_MUTED)
+                    text_style: theme.font_bold{font_size: (10.5 * mod.widgets.RINX_TEXT_SCALE)}
+                    get_color: fn() -> vec4 {
+                        return self.color_inactive.mix(self.color, self.selected_tab)
+                    }
+                }
+            }
+        }
+        // A small close button whose hover circle sits inside the chip right beside the title.
         close := SideIconButton {
-            width: 20 height: 20 margin: Inset{right: 6}
+            width: 18 height: 18 margin: Inset{left: 2 right: 6}
             tooltip_text: #(crate::i18n::tr("Close"))
-            draw_bg +: {color_active: #0000 border_radius: 10}
-            icon +: {icon_walk: Walk{width: 10 height: 10} draw_icon +: {svg: ICON_CLOSE color: mod.widgets.RINX_MUTED}}
+            draw_bg +: {color_active: vec4(0.0, 0.0, 0.0, 0.0) border_radius: 9}
+            icon +: {icon_walk: Walk{width: 9 height: 9} draw_icon +: {svg: ICON_CLOSE color: mod.widgets.RINX_MUTED}}
         }
     }
 
     mod.widgets.MiniAppsTabStrip = #(MiniAppsTabStrip::register_widget(vm)) {
-        width: Fill height: Fit flow: Right spacing: 2 align: Align{y: 0.5}
+        width: Fill height: Fit flow: Right spacing: 4 align: Align{y: 0.5}
         Tab := mod.widgets.MiniAppsSideTab {}
     }
 
@@ -101,30 +138,57 @@ script_mod! {
             width: Fill height: Fill flow: Down
             draw_bg.color: mod.widgets.RINX_PAGE
             header := SolidView {
-                width: Fill height: Fit flow: Right align: Align{y: 0.5}
-                padding: Inset{left: 4 right: 4 top: 2 bottom: 2} spacing: 2
-                draw_bg.color: mod.widgets.RINX_SURFACE
+                width: Fill height: 38 flow: Right align: Align{y: 0.5}
+                padding: Inset{left: 14 right: 10 top: 5 bottom: 5} spacing: 6
+                draw_bg.color: mod.widgets.RINX_PAGE
                 back := SideIconButton {
                     visible: false tooltip_text: #(crate::i18n::tr("Back to chat"))
-                    icon +: {draw_icon +: {svg: ICON_CHEVRON_LEFT}}
+                    icon +: {draw_icon +: {svg: ICON_CHEVRON_LEFT color: mod.widgets.RINX_INK}}
                 }
                 tabs := mod.widgets.MiniAppsTabStrip {}
                 hosting := NavigationBarButton {
-                    visible: false width: Fit height: (mod.widgets.RINX_CONTROL_HEIGHT)
+                    visible: false width: Fit height: 28
                     padding: Inset{left: 10 right: 10} align: Align{y: 0.5}
-                    draw_bg +: {color_hover: mod.widgets.RINX_HOVER color_active: mod.widgets.RINX_SELECTED border_radius: 6}
-                    label := RinxLabel {text: #(crate::i18n::tr("Hosting"))}
+                    draw_bg +: {
+                        base_fill: instance(mod.widgets.RINX_SURFACE)
+                        border_col: instance(mod.widgets.RINX_BORDER)
+                        color_hover: mod.widgets.RINX_HOVER
+                        color_active: mod.widgets.RINX_SELECTED
+                        border_radius: mod.widgets.RINX_RADIUS_SM
+                        pixel: fn() {
+                            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                            sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, max(1.0, self.border_radius))
+                            let fill = self.base_fill.mix(self.color_hover, self.hover).mix(self.color_active, self.active)
+                            sdf.fill_keep(fill)
+                            sdf.stroke(self.border_col, 1.0)
+                            return sdf.result
+                        }
+                    }
+                    label := RinxLabel {
+                        padding: 0
+                        draw_text +: {
+                            color: mod.widgets.RINX_INK
+                            text_style: theme.font_bold{font_size: (10.5 * mod.widgets.RINX_TEXT_SCALE)}
+                        }
+                        text: #(crate::i18n::tr("Hosting"))
+                    }
                 }
                 pop_out := SideIconButton {
                     tooltip_text: #(crate::i18n::tr("Open in a new window"))
-                    icon +: {draw_icon +: {svg: ICON_EXTERNAL_LINK}}
+                    icon +: {draw_icon +: {svg: ICON_EXTERNAL_LINK color: mod.widgets.RINX_MUTED}}
                 }
             }
-            SolidView {width: Fill height: 1 draw_bg.color: mod.widgets.RINX_BORDER}
+            SolidView {width: Fill height: 1 draw_bg.color: mod.widgets.RINX_BORDER_SUBTLE}
             content := mod.widgets.MiniAppsSurfaceDeck {
                 Surface := mod.widgets.MiniAppsSurface {
-                    // The tabs sit above the panel; a narrow column keeps its edges close.
-                    mini_apps_panel +: {padding: Inset{top: 8 right: 12 bottom: 12 left: 12}}
+                    // Override `panel_chrome` directly instead of stacking outer padding on top of it.
+                    mini_apps_panel +: {
+                        padding: 0
+                        panel_chrome +: {
+                            padding: Inset{top: 8 right: 14 bottom: 10 left: 14}
+                            spacing: 6
+                        }
+                    }
                 }
             }
         }
@@ -230,7 +294,8 @@ impl ScriptHook for MiniAppsTabStrip {
                     let selected = tab.navigation_bar_button(vm.cx_mut(), ids!(select)).borrow()
                         .is_some_and(|button| button.animator_in_state(vm.cx_mut(), ids!(active.on)));
                     tab.script_apply(vm, apply, scope, value);
-                    tab.navigation_bar_button(vm.cx_mut(), ids!(select)).set_selected(vm.cx_mut(), selected);
+                    let cx = vm.cx_mut();
+                    apply_side_tab_selection(cx, tab, selected);
                 }
             }
             self.template = Some(template_ref);
@@ -299,6 +364,19 @@ impl Widget for MiniAppsTabStrip {
     }
 }
 
+fn apply_side_tab_selection(cx: &mut Cx, tab: &WidgetRef, selected: bool) {
+    tab.navigation_bar_button(cx, ids!(select)).set_selected(cx, selected);
+    let active_val: f32 = if selected { 1.0 } else { 0.0 };
+    if let Some(mut view) = tab.as_view().borrow_mut() {
+        view.draw_bg.set_dyn_instance(cx, id!(selected_tab), &[active_val]);
+        view.redraw(cx);
+    }
+    if let Some(mut lbl) = tab.label(cx, ids!(select.title)).borrow_mut() {
+        lbl.draw_text.set_dyn_instance(cx, id!(selected_tab), &[active_val]);
+        lbl.redraw(cx);
+    }
+}
+
 impl MiniAppsTabStrip {
     /// Shows these tabs, in this order, with these titles and this selection.
     fn set_tabs(&mut self, cx: &mut Cx, items: &[(LiveId, String, bool)]) {
@@ -306,6 +384,7 @@ impl MiniAppsTabStrip {
         let mut tabs = Vec::with_capacity(items.len());
         for (id, title, selected) in items {
             let existing = self.tabs.iter().position(|(old, _)| old == id).map(|index| self.tabs.remove(index));
+            let is_new = existing.is_none();
             let tab = match existing {
                 Some((_, tab)) => tab,
                 None => {
@@ -320,12 +399,10 @@ impl MiniAppsTabStrip {
             // schedules another frame by itself.
             tab.label(cx, ids!(select.title)).set_text(cx, title);
             let select = tab.navigation_bar_button(cx, ids!(select));
-            if select.borrow().is_some_and(|button| button.animator_in_state(cx, ids!(active.on)) != *selected) {
-                select.set_selected(cx, *selected);
-                // The whole chip, close button included, shows the selection.
-                let mut chip = tab.clone();
-                script_apply_eval!(cx, chip, {show_bg: #(*selected)});
-                chip.redraw(cx);
+            let changed = is_new
+                || select.borrow().is_some_and(|button| button.animator_in_state(cx, ids!(active.on)) != *selected);
+            if changed {
+                apply_side_tab_selection(cx, &tab, *selected);
             }
             if let Some(mut close) = tab.navigation_bar_button(cx, ids!(close)).borrow_mut() {
                 close.set_tooltip_text(crate::i18n::tr("Close"));
@@ -410,13 +487,15 @@ impl Widget for MiniAppsSideHandle {
     }
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct MiniAppsSideRegion {
     #[deref]
     view: View,
     /// Tab ids, left to right. The deck holds their surfaces, the strip their buttons.
     #[rust]
     tabs: Vec<LiveId>,
+    #[rust]
+    parked: Option<WidgetRef>,
     #[rust]
     selected: Option<LiveId>,
     /// What each tab showed after the last event, to notice an app opened twice.
@@ -448,8 +527,24 @@ pub struct MiniAppsSideRegion {
     host_visible: bool,
 }
 
+impl ScriptHook for MiniAppsSideRegion {
+    fn on_before_apply(&mut self, _vm: &mut ScriptVm, apply: &Apply, _scope: &mut Scope, _value: ScriptValue) {
+        if matches!(apply, Apply::Rebake | Apply::ScriptReapply) { self.parked = None; }
+    }
+}
+
 impl Widget for MiniAppsSideRegion {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        if let Some(surface) = self.parked.clone() {
+            if matches!(event, Event::Signal | Event::Timer(_))
+                && surface.as_mini_apps_surface().needs_background_events(cx)
+            {
+                surface.handle_event(cx, event, scope);
+            }
+            if !surface.as_mini_apps_surface().panel(cx).parked_for_reopen() {
+                self.parked = None;
+            }
+        }
         self.view.handle_event(cx, event, scope);
         match event {
             Event::Background => self.foreground = false,
@@ -692,7 +787,18 @@ impl MiniAppsSideRegion {
                 .or_else(|| self.tabs.iter().copied().find(|id| matches!(self.key_of(cx, *id), Some(SurfaceKey::App(_))))),
             None => return,
         };
-        let Some(id) = existing.or_else(|| self.new_tab(cx)) else { return };
+        let parked = self.parked.take();
+        let Some(id) = existing.or_else(|| {
+            if matches!(action, MiniAppsAction::OpenAgent) && let Some(surface) = parked
+                && surface.as_mini_apps_surface().panel(cx).parked_for_reopen()
+            {
+                let id = LiveId::unique();
+                self.deck(cx).insert(cx, id, surface);
+                self.tabs.push(id);
+                return Some(id);
+            }
+            self.new_tab(cx)
+        }) else { return };
         self.select(cx, id);
         self.run_on(cx, id, |cx, surface| surface.action(cx, action));
         self.remember_keys(cx);
@@ -750,7 +856,11 @@ impl MiniAppsSideRegion {
     fn close_tab(&mut self, cx: &mut Cx, id: LiveId) {
         let Some(index) = self.tabs.iter().position(|tab| *tab == id) else { return };
         if let Some(surface) = self.deck(cx).remove(cx, id) {
+            let agent = surface.as_mini_apps_surface().hosting_state(cx) == Some(false);
             surface.as_mini_apps_surface().close(cx);
+            if agent && surface.as_mini_apps_surface().panel(cx).parked_for_reopen() {
+                self.parked = Some(surface);
+            }
         }
         self.tabs.remove(index);
         self.keys.retain(|(tab, _)| *tab != id);
@@ -811,6 +921,7 @@ impl MiniAppsSideRegion {
         for id in self.tabs.clone() {
             self.close_tab(cx, id);
         }
+        self.parked = None;
     }
 
     /// Lets the person see the chat: an overlay steps aside, a docked region stays.

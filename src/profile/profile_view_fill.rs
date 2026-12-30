@@ -5,7 +5,6 @@
 use std::borrow::Cow;
 use makepad_widgets::*;
 use crate::{
-    avatar_cache,
     block_user_modal::BlockUserRequest,
     shared::{avatar::{AvatarState, AvatarWidgetRefExt}, popup_list::{enqueue_popup_notification, PopupKind}},
     sliding_sync::{current_user_id, is_user_blocked},
@@ -54,6 +53,17 @@ pub fn standing(cx: &mut Cx, info: &UserProfilePaneInfo) -> (Cow<'static, str>, 
 /// Sets the name, Matrix ID, avatar, membership, verification and buttons of
 /// the desktop profile `view`.
 pub fn fill_profile_view(cx: &mut Cx, view: &WidgetRef, info: &UserProfilePaneInfo) {
+    fill_profile_view_with_blocked(cx, view, info, is_user_blocked(&info.user_id));
+}
+
+/// Sets the desktop profile `view` using a pre-cached `is_blocked` status so
+/// animation frames (`draw_walk`) never lock the global `BLOCKED_USERS` mutex.
+pub fn fill_profile_view_with_blocked(
+    cx: &mut Cx,
+    view: &WidgetRef,
+    info: &UserProfilePaneInfo,
+    is_blocked: bool,
+) {
     view.label(cx, ids!(user_name)).set_text(cx, info.displayable_name());
     view.label(cx, ids!(user_id)).set_text(cx, info.user_id.as_str());
     let avatar_ref = view.avatar(cx, ids!(avatar));
@@ -82,7 +92,7 @@ pub fn fill_profile_view(cx: &mut Cx, view: &WidgetRef, info: &UserProfilePaneIn
     // The Matrix SDK's RoomMember does not track blocking, so it is kept separately.
     let block = view.button(cx, ids!(block_user_button));
     block.set_visible(cx, !own);
-    block.set_text(cx, crate::i18n::tr(if is_user_blocked(&info.user_id) { "Unblock User" } else { "Block User" }));
+    block.set_text(cx, crate::i18n::tr(if is_blocked { "Unblock User" } else { "Block User" }));
 }
 
 /// Copies the user's matrix.to link and says so.
@@ -122,11 +132,8 @@ pub fn fill_member_from_cache(cx: &mut Cx, info: &mut UserProfilePaneInfo) {
 }
 
 /// Re-reads `info` from the caches after a background update (a UI Signal).
-/// The caches invalidate their consumers when data arrives, so callers do not
-/// redraw for a Signal themselves: GPU completion signals carry no new data.
+/// Top-level `App` drains the profile and avatar queues on `Signal` before widgets run.
 pub fn refresh_info(cx: &mut Cx, info: &mut UserProfilePaneInfo) {
-    user_profile_cache::process_user_profile_updates(cx);
-    avatar_cache::process_avatar_updates(cx);
     let room_id = info.room_id.clone();
     let Some((new_profile, room_member)) = user_profile_cache::with_user_profile(
         cx, info.user_id.clone(), Some(&room_id), false,

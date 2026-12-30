@@ -4,7 +4,7 @@
 use super::*;
 use crate::hagency::hosting::{self, Execution};
 use ::hagency::daemon::bridge::ControllerClient;
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
 use std::time::Duration;
 
 /// Whether this computer runs an account's local Agents, and if not, why.
@@ -26,6 +26,13 @@ impl LocalAgentHost {
         }
     }
 
+    pub(crate) fn require(self) -> Result<(), String> {
+        match self {
+            Self::Here => Ok(()),
+            Self::OtherAccount | Self::HostingNotSetUp => Err("owner_daemon_hosting_required".into()),
+        }
+    }
+
     /// The word the mini app receives when no local Agent runs here.
     pub fn need(self) -> Option<&'static str> {
         match self {
@@ -37,8 +44,8 @@ impl LocalAgentHost {
 }
 
 /// An attempt returns true when the owner was released or the account left.
-#[cfg(unix)]
-async fn retry_daemon_handoff<F, Fut>(mut attempt: F)
+#[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
+pub(super) async fn retry_daemon_handoff<F, Fut>(mut attempt: F)
 where
     F: FnMut() -> Fut + Send,
     Fut: std::future::Future<Output = Result<bool, String>> + Send,
@@ -62,17 +69,52 @@ where
     }
 }
 
+struct Draining<'a>(&'a std::sync::atomic::AtomicUsize);
+impl Drop for Draining<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 impl Service {
+    fn holds_local(&self) -> bool {
+        self.0
+            .local
+            .owners
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|w| w.alive())
+            || self.root().is_ok_and(::hagency::owner_host::held_in_this_process)
+            || self.0.locations.registry_held()
+    }
+
+    #[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
+    pub(in crate::hagency) fn current_holds_or_drains_local(account: &hosting::Account) -> bool {
+        let service = super::CURRENT.lock().ok().and_then(|slot|slot.clone());
+        service.is_some_and(|s|s.0.origin == account.origin && s.0.owner == account.owner
+            && (s.0.local.drains.load(std::sync::atomic::Ordering::Acquire) > 0 || s.holds_local()))
+    }
+
     /// The enrollment helper calls this when native registration begins.
     /// A progress message alone grants nothing: wait for the durable
     /// assignment of this exact account before draining its Desktop owner.
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
     pub(in crate::hagency) fn request_current_daemon_handoff(account: &hosting::Account) {
         let service = super::CURRENT.lock().ok().and_then(|slot| {
             slot.as_ref().filter(|service| service.0.origin == account.origin && service.0.owner == account.owner).cloned()
         });
         let Some(service) = service else { return };
+        if service
+            .0
+            .local
+            .requesting
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
         crate::sliding_sync::backend_runtime().spawn(async move {
+            let current = service.clone();
             retry_daemon_handoff(move || {
                 let service = service.clone();
                 async move {
@@ -85,6 +127,7 @@ impl Service {
                     service.remote_client().await.map(|remote| remote.is_some())
                 }
             }).await;
+            current.0.local.requesting.store(false, std::sync::atomic::Ordering::Release);
         });
     }
     pub(super) fn execution(&self) -> Result<Execution, String> {
@@ -96,10 +139,35 @@ impl Service {
     /// does. An account that only manages from this computer has nothing
     /// here to run a local Agent.
     pub fn local_agent_host(&self) -> Result<LocalAgentHost, String> {
-        Ok(LocalAgentHost::of(&self.execution()?))
+        if !crate::hagency::ui::SUPPORTS_LOCAL_HOSTING {
+            return Ok(LocalAgentHost::HostingNotSetUp);
+        }
+        let execution = self.execution()?;
+        // Per-account daemon homes make a different owner's enrollment
+        // look like NotEnrolled. Distinguish it only in the UI hint.
+        #[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
+        if matches!(execution, Execution::Setup(hosting::SetupReason::NotEnrolled))
+            && ::hagency::daemon::accounts::has_other_enrollment(
+                self.0.locations.daemon_home(), &self.0.origin, &self.0.owner,
+            )
+        {
+            return Ok(LocalAgentHost::OtherAccount);
+        }
+        Ok(LocalAgentHost::of(&execution))
+    }
+
+    pub(crate) fn require_local_agent_host(&self) -> Result<(), String> {
+        self.check()?;
+        if !crate::hagency::ui::SUPPORTS_LOCAL_HOSTING {
+            return LocalAgentHost::HostingNotSetUp.require();
+        }
+        LocalAgentHost::of(&self.execution()?).require()
     }
 
     pub(super) fn local_management_only(&self) -> Result<bool, String> {
+        if !crate::hagency::ui::SUPPORTS_LOCAL_HOSTING {
+            return Ok(true);
+        }
         match self.execution()? {
             Execution::InProcess => Ok(false),
             Execution::Setup(_) => Ok(true),
@@ -147,6 +215,16 @@ impl Service {
                 return Ok(None);
             }
         };
+        {
+            let mut slot = self.0.remote.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(remote) = slot.as_ref() {
+                if remote.home() == home && !self.holds_local() {
+                    return Ok(Some(remote.clone()));
+                }
+                remote.retire();
+                slot.take();
+            }
+        }
         self.release_local_for_daemon().await?;
         self.check()?;
         if self.daemon_home()?.as_ref() != Some(&home) {
@@ -171,8 +249,13 @@ impl Service {
     /// cancelled waiter or failed drain. Completed selections also own the
     /// canonical registry writer, even after the native owner has suspended.
     pub(super) async fn release_local_for_daemon(&self) -> Result<(), String> {
-                let mut activation = self.0.activation.lock().await;
-                if matches!(*activation, super::adoption::ActivationTask::Running(_)) {
+        self.0
+            .local
+            .drains
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let _draining = Draining(&self.0.local.drains);
+        let mut activation = self.0.activation.lock().await;
+        if matches!(*activation, super::adoption::ActivationTask::Running(_)) {
             let _ = Self::await_activation(&mut activation).await;
         }
         let mut native = self.0.native.lock().await;
@@ -186,10 +269,9 @@ impl Service {
         if let Some(owner) = &owner {
             owner.retire();
         }
-                {
-            self.0.allocations.retire();
-            self.0.allocations.drain().await;
-        }
+        self.retire_poll_clients();
+        self.0.allocations.retire();
+        self.0.allocations.drain().await;
         #[cfg(feature = "shared-execution")]
         {
             self.0.shared.retire();
@@ -204,11 +286,36 @@ impl Service {
                 .unwrap_or_else(|p| p.into_inner())
                 .take();
         }
-                {
-            self.0.current_initialization.lock()
-                .map_err(|_| "management_unavailable")?.take();
-            *activation = super::adoption::ActivationTask::Empty;
-            self.0.setup_pending.store(false, std::sync::atomic::Ordering::Release);
+        // Retain the selection across cancellation until the writer has
+        // acknowledged shutdown, even when no owner was published.
+        let selection = self
+            .0
+            .current_initialization
+            .lock()
+            .map_err(|_| "management_unavailable")?
+            .clone();
+        if let Some(selection) = selection {
+            selection.shutdown_registry().await.map_err(|e| e.code)?;
+        }
+        self.0
+            .current_initialization
+            .lock()
+            .map_err(|_| "management_unavailable")?
+            .take();
+        *activation = super::adoption::ActivationTask::Empty;
+        self.0
+            .setup_pending
+            .store(false, std::sync::atomic::Ordering::Release);
+        // Calls already admitted retain their handles. Do not advertise a
+        // remote client until the last one releases actual kernel custody.
+        for _ in 0..10 {
+            if !self.holds_local() {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        if self.holds_local() {
+            return Err("desktop_owner_releasing".into());
         }
         Ok(())
     }
@@ -223,24 +330,44 @@ impl Service {
     }
 
     pub(super) fn watch_daemon_assignment(&self) {
-        let weak = Arc::downgrade(&self.0);
-        crate::sliding_sync::backend_runtime().spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                let Some(inner) = weak.upgrade() else { break };
-                let service = Service(inner);
-                if service.check().is_err() {
-                    break;
+        #[cfg(not(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos")))))]
+        {
+            let _ = self;
+        }
+        #[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
+        {
+            let weak = Arc::downgrade(&self.0);
+            crate::sliding_sync::backend_runtime().spawn(async move {
+                loop {
+                    let already_attached = weak.upgrade().is_some_and(|inner| {
+                        inner.remote.lock().ok().is_some_and(|slot| slot.is_some())
+                    });
+                    let delay = if already_attached {
+                        std::time::Duration::from_secs(15)
+                    } else {
+                        std::time::Duration::from_secs(1)
+                    };
+                    tokio::time::sleep(delay).await;
+                    let Some(inner) = weak.upgrade() else { break };
+                    let service = Service(inner);
+                    if service.check().is_err() {
+                        break;
+                    }
+                    // Once attached to the daemon with no local fallback pending, avoid
+                    // repeating 1 Hz disk/JSON reads + canonicalize on Tokio workers.
+                    if already_attached {
+                        continue;
+                    }
+                    if service.daemon_home().ok().flatten().is_some() {
+                        let _ = service.remote_client().await;
+                    }
                 }
-                if service.daemon_home().ok().flatten().is_some() {
-                    let _ = service.remote_client().await;
-                }
-            }
-        });
+            });
+        }
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos")))))]
 mod tests {
     use super::*;
 

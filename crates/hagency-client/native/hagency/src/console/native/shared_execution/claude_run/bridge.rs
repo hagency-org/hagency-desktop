@@ -407,10 +407,10 @@ mod room_tests {
     use hagency_runtime::room_tools::{ROOM_HISTORY_TOOL, RoomTools};
     use serde_json::json;
 
-    /// A shared run never reads or proposes room memory, even if a session
+    /// A shared run never proposes room memory, even if a session
     /// offered it the personal tool set.
     #[test]
-    fn a_shared_run_answers_room_memory_as_unavailable() {
+    fn a_shared_run_can_only_read_room_knowledge() {
         let personal = RoomTools::personal();
         for (name, arguments) in [
             (MEMORY_LIST_TOOL, json!({})),
@@ -422,7 +422,7 @@ mod room_tests {
         ] {
             assert!(personal.parse(name, &arguments).is_ok(), "{name}: the personal tool set parses these arguments");
             let operation = personal.parse(name, &arguments).expect(name);
-            assert!(!offered_to_shared_run(&operation), "{name}");
+            assert_eq!(offered_to_shared_run(&operation),matches!(name,MEMORY_LIST_TOOL|SKILL_READ_TOOL), "{name}");
             assert!(RoomTools::history_and_files().parse(name, &arguments).is_err(), "{name} is not offered");
         }
         let history = personal.parse(ROOM_HISTORY_TOOL, &json!({"cursor":null})).unwrap();
@@ -553,11 +553,10 @@ impl Drop for Matrix {
         self.card.finish(State::Unknown);
     }
 }
-/// The room tools a shared run serves: history and files. Timers, roles and
-/// room memory are kept by an owner's own host for local Agents; a shared run
-/// answers them as unavailable, whatever tools its session was offered.
-fn offered_to_shared_run(operation: &RoomOperation) -> bool {
-    matches!(operation, RoomOperation::History { .. } | RoomOperation::File(_))
+/// Only admitted room reads and the separately gated file operations.
+fn offered_to_shared_run(operation:&RoomOperation)->bool {
+    matches!(operation,RoomOperation::File(_) | RoomOperation::Invalid{..}) ||
+        hagency_runtime::room_tools::shared_names().any(|name|name==operation.name())
 }
 async fn serve_room(
     live: &Live,
@@ -574,18 +573,13 @@ async fn serve_room(
             _=pending.closed()=>continue,
             result=tokio::time::timeout(Duration::from_secs(60),async{
                 if live.check_held().await.is_err(){return RoomReply::unavailable();}
+                if matches!(operation,RoomOperation::Post(_)) && files.is_none(){return RoomReply::unavailable();}
                 if !offered_to_shared_run(&operation){return RoomReply::unavailable();}
                 let Some(history)=history.as_mut()else{return RoomReply::unavailable()};
                 let text=match &operation{
-                    RoomOperation::History{cursor}=>match history.read(cursor.as_deref()).await{Ok(v)=>v,Err(_)=>return RoomReply::unavailable()},
+                    RoomOperation::History{cursor}=>match history.read_native(cursor.as_deref(),None).await{Ok(v)=>v,Err(_)=>return RoomReply::unavailable()},
                     RoomOperation::File(operation)=>match files.as_mut(){Some(files)=>files.handle(operation,history).await,None=>return RoomReply::unavailable()},
-                    // Timers, roles, room memory and team skills are kept by an owner's own host for local Agents; a shared run is offered none.
-                    RoomOperation::Timer(_)
-                    | RoomOperation::Role(_)
-                    | RoomOperation::Memory(_)
-                    | RoomOperation::Skill(_) => {
-                        return RoomReply::unavailable();
-                    }
+                    _=>history.extra(&operation,None).await,
                 };
                 let error=serde_json::from_str::<Value>(&text).ok().is_some_and(|v|v.get("error").is_some());
                 RoomReply::new(text,error).unwrap_or_else(|_|RoomReply::unavailable())

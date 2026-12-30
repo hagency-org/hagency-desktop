@@ -28,9 +28,19 @@ mod supervisor;
 #[cfg(unix)]
 pub use supervisor::run_guardian;
 
+/// File name of the standalone minimal guardian binary located alongside the
+/// main executable when packaged separately.
+pub const GUARDIAN_BINARY_NAME: &str = if cfg!(windows) {
+    "hagency-guardian.exe"
+} else {
+    "hagency-guardian"
+};
+
 /// The executable that implements this program's private helper roles (the
-/// `guardian` of every provider process, the document reader): this program
-/// itself.
+/// `guardian` of every provider process, the document reader): prefers a
+/// validated sibling `hagency-guardian` binary when installed alongside the
+/// main executable (on macOS, where `hagency-guardian` also implements the
+/// PDFKit document worker), falling back to this program itself.
 ///
 /// A developer's run under the Makepad JIT runner is the one exception. There
 /// the running executable is the runner, and a helper started through it is
@@ -45,7 +55,76 @@ pub fn helper_executable() -> std::io::Result<std::path::PathBuf> {
     if let Some(named) = std::env::var_os("HAGENCY_NATIVE_HELPER") {
         return named_helper(named.into());
     }
-    std::env::current_exe()
+    #[cfg(target_os = "macos")]
+    {
+        guardian_executable()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::env::current_exe()
+    }
+}
+
+/// The executable that implements the `guardian` supervisor entry point.
+///
+/// Priority order:
+/// 1. `HAGENCY_NATIVE_HELPER` when built with `development-native-helper`.
+/// 2. On Unix, a validated sibling `hagency-guardian` binary in the same
+///    directory as `current_exe()` (checked via `file_identity`, non-symlink
+///    regular file, trusted owner and non-group/world-writable permissions).
+/// 3. Fallback to `std::env::current_exe()`.
+pub fn guardian_executable() -> std::io::Result<std::path::PathBuf> {
+    #[cfg(feature = "development-native-helper")]
+    if let Some(named) = std::env::var_os("HAGENCY_NATIVE_HELPER") {
+        return named_helper(named.into());
+    }
+    let current = std::env::current_exe()?;
+    #[cfg(unix)]
+    if let Some(sibling) = trusted_sibling_executable(&current, GUARDIAN_BINARY_NAME) {
+        return Ok(sibling);
+    }
+    Ok(current)
+}
+
+/// Validates a sibling executable next to `host` without following symlinks.
+/// Rejects symlinks, non-regular files, untrusted owners, or group/world-writable
+/// permissions, and confirms the resolved path matches the opened `FileIdentity`.
+#[cfg(unix)]
+fn trusted_sibling_executable(host: &std::path::Path, binary_name: &str) -> Option<PathBuf> {
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if !host.is_absolute()
+        || binary_name.is_empty()
+        || binary_name.contains(['/', '\\'])
+    {
+        return None;
+    }
+    let parent = host.parent()?;
+    let candidate = parent.join(binary_name);
+    let dir = cap_std::fs::Dir::open_ambient_dir(parent, cap_std::ambient_authority()).ok()?;
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    let file = dir.open_with(binary_name, &options).ok()?.into_std();
+    let candidate_identity = file_identity(&file).ok()?;
+    let meta = file.metadata().ok()?;
+    let mode = meta.permissions().mode();
+    if !meta.is_file() || mode & 0o111 == 0 || mode & 0o022 != 0 {
+        return None;
+    }
+    let host_uid = std::fs::metadata(host).ok()?.uid();
+    let effective_uid = rustix::process::geteuid().as_raw();
+    if meta.uid() != host_uid && meta.uid() != effective_uid {
+        return None;
+    }
+    let link_meta = std::fs::symlink_metadata(&candidate).ok()?;
+    if link_meta.file_type().is_symlink() {
+        return None;
+    }
+    let reopened = std::fs::File::open(&candidate).ok()?;
+    if file_identity(&reopened).ok()? != candidate_identity {
+        return None;
+    }
+    Some(candidate)
 }
 
 /// A named helper is used as given or refused: never searched for on PATH,
@@ -64,6 +143,8 @@ fn named_helper(path: std::path::PathBuf) -> std::io::Result<std::path::PathBuf>
 #[cfg(test)]
 mod helper_tests {
     use super::named_helper;
+    #[cfg(unix)]
+    use super::{GUARDIAN_BINARY_NAME, trusted_sibling_executable};
 
     #[test]
     fn a_named_helper_is_an_absolute_path_to_an_existing_file() {
@@ -75,6 +156,41 @@ mod helper_tests {
             let error = named_helper(refused.into()).unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{refused}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sibling_guardian_discovery_verifies_file_identity_permissions_and_rejects_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let host = dir.path().join("hagency");
+        std::fs::write(&host, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Missing sibling returns None (caller falls back to current_exe).
+        assert_eq!(trusted_sibling_executable(&host, GUARDIAN_BINARY_NAME), None);
+
+        // Valid executable sibling owned by same user with non-writable group/other bits.
+        let sibling = dir.path().join(GUARDIAN_BINARY_NAME);
+        std::fs::write(&sibling, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            trusted_sibling_executable(&host, GUARDIAN_BINARY_NAME),
+            Some(sibling.clone())
+        );
+
+        // Non-executable sibling is rejected.
+        std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(trusted_sibling_executable(&host, GUARDIAN_BINARY_NAME), None);
+
+        // Group/world-writable sibling is rejected.
+        std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(trusted_sibling_executable(&host, GUARDIAN_BINARY_NAME), None);
+
+        // Symlink in place of sibling is rejected.
+        std::fs::remove_file(&sibling).unwrap();
+        symlink(&host, &sibling).unwrap();
+        assert_eq!(trusted_sibling_executable(&host, GUARDIAN_BINARY_NAME), None);
     }
 }
 pub use supervisor::{
@@ -92,18 +208,49 @@ pub use cgroup::CgroupRecovery;
 #[cfg(windows)]
 pub use windows::stdio::Pipe as WindowsPipe;
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(unsafe_code)]
 mod unix_spawn;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use unix::Process;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows;
 #[cfg(windows)]
 use windows::Process;
+#[cfg(any(test, not(any(target_os = "linux", target_os = "macos", windows))))]
+mod unsupported_process {
+    use crate::{Launch, StopReport};
+    use std::{io, time::Duration};
+
+    pub(crate) struct Process(pub(crate) ());
+
+    fn unsupported() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "owned process custody is unsupported on this platform",
+        )
+    }
+
+    impl Process {
+        pub(crate) fn spawn(_launch: &Launch) -> io::Result<Self> {
+            Err(unsupported())
+        }
+        pub(crate) fn id(&self) -> u32 {
+            0
+        }
+        pub(crate) fn is_leader_running(&self) -> io::Result<bool> {
+            Err(unsupported())
+        }
+        pub(crate) fn stop(&mut self, _timeout: Duration) -> io::Result<StopReport> {
+            Err(unsupported())
+        }
+    }
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+use unsupported_process::Process;
 
 /// Explicit host configuration; no serde constructor and no environment inheritance.
 pub struct Launch {
@@ -180,7 +327,7 @@ impl OwnedProcess {
             inner: Process::spawn(launch)?,
         })
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn spawn_piped(launch: &Launch, pipes: stdio::ChildPipes) -> io::Result<Self> {
         launch.validate()?;
         Ok(Self {
@@ -215,5 +362,101 @@ impl OwnedProcess {
 impl Drop for OwnedProcess {
     fn drop(&mut self) {
         let _ = self.inner.stop(Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod mobile_custody_tests {
+    use super::*;
+
+    fn sample_launch(dir: &std::path::Path) -> Launch {
+        Launch {
+            executable: std::env::current_exe().unwrap(),
+            arguments: Vec::new(),
+            directory: dir.to_path_buf(),
+            environment: BTreeMap::new(),
+            require_crash_containment: false,
+        }
+    }
+
+    #[test]
+    fn mobile_custody_unsupported_primitives_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let launch = sample_launch(dir.path());
+        assert_eq!(
+            unsupported_process::Process::spawn(&launch)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::Unsupported)
+        );
+        let mut proc_stub = unsupported_process::Process(());
+        assert_eq!(proc_stub.id(), 0);
+        assert_eq!(
+            proc_stub.is_leader_running().unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            proc_stub.stop(Duration::from_secs(1)).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+
+        let guardian = std::env::current_exe().unwrap();
+        assert_eq!(
+            supervisor::unsupported::run_guardian().unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            supervisor::unsupported::Supervisor::spawn(&guardian, &launch)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::Unsupported)
+        );
+        assert_eq!(
+            supervisor::unsupported::Supervisor::spawn_piped(&guardian, &launch)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::Unsupported)
+        );
+        let mut sup_stub = supervisor::unsupported::Supervisor(());
+        assert_eq!(sup_stub.id(), 0);
+        assert_eq!(
+            sup_stub
+                .observe_leader(Duration::from_secs(1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            sup_stub.wait(Duration::from_secs(1)).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            sup_stub.stop(Duration::from_secs(1)).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert!(sup_stub.guardian_stderr_tail().is_empty());
+
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        assert_eq!(
+            child_identity::unsupported::Handle::capture(&child)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::Unsupported)
+        );
+        let _ = child.wait();
+        let id_stub = child_identity::unsupported::Handle;
+        assert_eq!(
+            id_stub.is_current().unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            id_stub.terminate().unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
     }
 }

@@ -45,7 +45,8 @@ fn fixture_with_open(source: &str, open: &str) -> (Cx, SplashRef) {
     // The panel gives its system apps this budget; the full bundle does not
     // fit Makepad's default in an unoptimised test build.
     card.set_time_budget(&mut cx, Some(SYSTEM_APP_TIME_BUDGET));
-    card.set_text(&mut cx, &format!("{source}\n{open}"));
+    // The offscreen fixture has no timer pump. Deliver a redraw at once.
+    card.set_text(&mut cx, &format!("{source}\nlet fixture_defer=A.defer_redraw\nA.defer_redraw=fn(done){{done()}}\n{open}"));
     // The app normally seeds this tree during its first frame. Materialize the
     // real children before entering a callback that mutably borrows Splash.
     assert!(!cx
@@ -867,5 +868,55 @@ let task_fixture_open=fn(){
         Some("poll first:8 statuses:20 draws:1 reread:20 redraws:0 hidden_armed:no shown_lists:1"),
         "{found:?}"
     );
+    card.set_text(&mut cx, "");
+}
+
+#[test]
+fn automatic_refresh_coalesces_draws_without_losing_interactive_state() {
+    let source = include_str!("../../apps/hagency/bundle/main.splash");
+    // Keep the shipped scheduler and capture its timer callbacks so the
+    // offscreen test can advance one event turn at a time.
+    let source = source.replace("A.defer_redraw=fn(done)", "let timers=[]\nlet start_timeout=fn(delay,done){timers.push(done)}\nA.defer_redraw=fn(done)");
+    let open = r#"
+let task_fixture_open=fn(){
+    let real_request=host.request let real_paint=A.paint
+    let seen=[] let requests=[]
+    A.defer_redraw=fixture_defer
+    A.paint=fn(){seen.push(H.notice)}
+    H.ready=true H.busy=false H.command=nil H.needs_signin=false H.session={account:"@owner:test" features:[]}
+    H.page="projects" H.webRefresh.visible=true H.projects=[] H.project_after=nil H.ux.errorCode=""
+    host.request=fn(service,args,done){requests.push(done)}
+    let first=timers.len()
+    H.notice="first" A.redraw() H.notice="last" A.redraw()
+    let r="paint queued:"+(timers.len()-first)
+    let fire=fn(index){let done=timers[index] done()}
+    fire(first)
+    r=r+" shown:"+seen[0]
+    let observe=fn(cursor){A.web_refresh_now() let done=requests[requests.len()-1] done({is_ok:true data:{items:[] nextAfter:cursor}})}
+    observe(nil)
+    r=r+" same:"+(timers.len()-first-1)
+    observe("next")
+    fire(first+1)
+    r=r+" after:"+H.project_after
+    H.ux.errorCode="offline" observe("next")
+    fire(first+2)
+    r=r+" draws:"+seen.len()
+    A.paint=real_paint host.request=real_request H.notice=""
+    H.page="operator_tasks" H.task_filters_open=false
+    H.task_page={supported:true tasks:[{id:"task_a" title:r status:"created" priority:"p1" assignee:nil updatedAt:"old"}] nextOffset:nil}
+    A.redraw() fire(first+3)
+}
+"#;
+    let (mut cx, card) = fixture_with_open(&source, open);
+    draw_card(&mut cx, &card);
+    assert!(card.last_errors().is_empty(), "{:?}", card.last_errors());
+    fn title(widget: &WidgetRef, found: &mut Vec<String>) {
+        let text = widget.text();
+        if text.starts_with("paint ") { found.push(text); }
+        widget.children(&mut |_, child| title(&child, found));
+    }
+    let mut found = Vec::new();
+    card.borrow().unwrap().view.children(&mut |_, child| title(&child, &mut found));
+    assert_eq!(found.first().map(String::as_str), Some("paint queued:1 shown:last same:0 after:next draws:3"), "{found:?}");
     card.set_text(&mut cx, "");
 }

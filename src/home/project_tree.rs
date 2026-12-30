@@ -291,6 +291,8 @@ pub struct ProjectTree {
     identity: Option<String>,
     #[rust]
     error: Option<String>,
+    #[rust]
+    applied_row_bg: std::collections::HashMap<WidgetUid, [u32; 4]>,
 }
 impl ProjectTree {
     fn handle_row_actions(&mut self, cx: &mut Cx, captured: &Actions) {
@@ -688,7 +690,20 @@ impl Widget for ProjectTree {
                 item.navigation_bar_button(cx, ids!(row)).set_selected(cx, row_selected);
                 let mut surface = item.view(cx, ids!(row_surface));
                 let background = if row_selected {selection_color} else {Vec4f::default()};
-                script_apply_eval!(cx, surface, {draw_bg.color: #(background)});
+                let bg_key = [
+                    background.x.to_bits(),
+                    background.y.to_bits(),
+                    background.z.to_bits(),
+                    background.w.to_bits(),
+                ];
+                let surface_uid = surface.widget_uid();
+                if self.applied_row_bg.get(&surface_uid) != Some(&bg_key) {
+                    if self.applied_row_bg.len() > 256 {
+                        self.applied_row_bg.clear();
+                    }
+                    self.applied_row_bg.insert(surface_uid, bg_key);
+                    script_apply_eval!(cx, surface, {draw_bg.color: #(background)});
+                }
                 let project = if let Row::Project(id) = row {
                     self.snapshot
                         .as_ref()
@@ -719,9 +734,11 @@ impl Widget for ProjectTree {
                     });
                 let open = project
                     .is_some_and(|p| self.expanded.contains(&p.id) || !self.query.is_empty());
-                let mut indent = item.view(cx, ids!(indent));
+                let indent = item.view(cx, ids!(indent));
                 indent.set_visible(cx, room.is_some());
-                script_apply_eval!(cx, indent, {width: #(if room.is_some() {18.0} else {0.0})});
+                if let Some(mut indent_view) = indent.borrow_mut() {
+                    indent_view.walk.width = Size::Fixed(if room.is_some() { 18.0 } else { 0.0 });
+                }
                 item.label(cx, ids!(name)).set_text(cx, &text);
                 item.button(cx, ids!(more))
                     .set_text(cx, "⋯");

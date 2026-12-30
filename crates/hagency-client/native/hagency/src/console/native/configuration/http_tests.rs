@@ -116,6 +116,9 @@ async fn fixture() -> (String, Arc<StdMutex<State>>, tokio::task::JoinHandle<()>
                         "/hagency/api/v1/agents" => {
                             json!({"agents":[{"id":"agent_a","ownerUserId":"uid","puppetMxid":"@agent:test","displayName":"A","state":"active","executionDeviceId":"dev_a","generation":1,"ownerDirectRoomId":null}]})
                         }
+                        "/hagency/api/v1/agents/agent_a" => {
+                            json!({"agent":{"id":"agent_a","ownerUserId":"uid","puppetMxid":"@agent:test","displayName":"A","state":"active","executionDeviceId":"dev_a","generation":1,"ownerDirectRoomId":null}})
+                        }
                         "/hagency/api/v1/agents/agent_a/configuration" => {
                             json!({"configuration":{"agentId":"agent_a","agentGeneration":1,"executionDeviceId":"dev_a","deviceGeneration":1,"online":true,"lastSeenAtMs":now(),"observedAtMs":null,"cached":false,"environment":null}})
                         }

@@ -54,8 +54,24 @@ impl OwnerOperation {
         matches!(self, Self::PrepareGrant | Self::PrepareSuccessor)
             && matches!(
                 (failure.status, failure.code.as_str()),
-                (401, "management_access_required" | "management_scope_changed")
-                    | (409, "native_confirmation_expired")
+                (
+                    401,
+                    "management_access_required"
+                        | "management_scope_changed"
+                        | "sign_in_required"
+                        | "matrix_sign_in_required"
+                        | "matrix_oauth_sign_in_required"
+                        | "matrix_authorization_required"
+                        | "matrix_account_mismatch"
+                        | "matrix_account_changed"
+                        | "daemon_bridge_lease_expired"
+                ) | (503, "matrix_authorization_unavailable")
+                    | (
+                        409,
+                        "native_confirmation_expired"
+                            | "management_enrollment_changed"
+                            | "owner_resource_revision_changed"
+                    )
             )
     }
 
@@ -218,8 +234,42 @@ pub struct DeviceSetupReview {
     view: DeviceView,
     custody: DeviceCustody,
 }
+// Every clone refers to the same revocable slot. Never retain a mutex
+// guard across a native call or await.
+struct Local<T>(Arc<Mutex<Option<T>>>);
+impl<T> Clone for Local<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+impl<T> Local<T> {
+    fn take(&self) -> Result<T, NativeError> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .ok_or_else(|| error(401, "management_scope_changed"))
+    }
+    fn expired(&self, check: impl FnOnce(&T) -> bool) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_none_or(check)
+    }
+    fn get(&self) -> Result<T, NativeError>
+    where
+        T: Clone,
+    {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .ok_or_else(|| error(401, "management_scope_changed"))
+    }
+}
 enum DeviceCustody {
-    Local(native::DeviceSetupReview),
+    Local(Local<native::DeviceSetupReview>),
     Remote {
         package: Package,
         handle: String,
@@ -237,7 +287,7 @@ impl DeviceSetupReview {
             view: DeviceView {
                 context: review.context().clone(),
             },
-            custody: DeviceCustody::Local(review),
+            custody: DeviceCustody::Local(Local(review.park())),
         }
     }
     pub fn context(&self) -> &native::DeviceSetupContext {
@@ -245,13 +295,13 @@ impl DeviceSetupReview {
     }
     pub fn expired(&self) -> bool {
         match &self.custody {
-            DeviceCustody::Local(r) => r.expired(),
+            DeviceCustody::Local(r) => r.expired(|review| review.expired()),
             DeviceCustody::Remote { until, .. } => Instant::now() >= *until,
         }
     }
     pub fn into_local(self) -> Result<native::DeviceSetupReview, NativeError> {
         match self.custody {
-            DeviceCustody::Local(r) => Ok(r),
+            DeviceCustody::Local(r) => r.take(),
             _ => Err(error(401, "management_scope_changed")),
         }
     }
@@ -425,7 +475,7 @@ enum ReviewResult<R, P> {
     Progress { progress: P },
 }
 enum Custody<T> {
-    Local(T),
+    Local(Local<T>),
     Remote {
         handle: String,
         access: String,
@@ -448,7 +498,7 @@ impl OwnerGrantReview {
     }
     pub fn expired(&self) -> bool {
         match &self.custody {
-            Custody::Local(r) => r.expired(),
+            Custody::Local(r) => r.expired(|review| review.expired()),
             Custody::Remote { until, .. } => Instant::now() >= *until,
         }
     }
@@ -459,7 +509,7 @@ impl OwnerGrantReview {
                 context: review.context().clone(),
                 capacity_available: review.capacity_available(),
             },
-            custody: Custody::Local(review),
+            custody: Custody::Local(Local(review.park())),
         }
     }
 }
@@ -482,7 +532,7 @@ impl OwnerGrantPublicationReview {
     }
     pub fn expired(&self) -> bool {
         match &self.custody {
-            Custody::Local(r) => r.expired(),
+            Custody::Local(r) => r.expired(|review| review.expired()),
             Custody::Remote { until, .. } => Instant::now() >= *until,
         }
     }
@@ -494,7 +544,7 @@ impl OwnerGrantPublicationReview {
                 contribution_revision: review.contribution_revision(),
                 observed_at_ms: review.observed_at_ms(),
             },
-            custody: Custody::Local(review),
+            custody: Custody::Local(Local(review.park())),
         }
     }
 }
@@ -511,7 +561,7 @@ impl OwnerGrantCancellationReview {
     }
     pub fn expired(&self) -> bool {
         match &self.custody {
-            Custody::Local(r) => r.expired(),
+            Custody::Local(r) => r.expired(|review| review.expired()),
             Custody::Remote { until, .. } => Instant::now() >= *until,
         }
     }
@@ -521,7 +571,7 @@ impl OwnerGrantCancellationReview {
                 summary: review.summary(),
                 server_origin: review.server_origin().into(),
             },
-            custody: Custody::Local(review),
+            custody: Custody::Local(Local(review.park())),
         }
     }
 }
@@ -545,7 +595,7 @@ pub struct OwnerGrantAccess {
 }
 #[derive(Clone)]
 enum Access {
-    Local(native::OwnerGrantAccess),
+    Local(Local<native::OwnerGrantAccess>),
     Remote(Arc<RemoteAccess>),
 }
 struct RemoteAccess {
@@ -564,9 +614,15 @@ impl RemoteAccess {
         let _call=self.calls.lock().await;
         let arguments=encode(args)?;
         let mut result=self.controller.owner_access(self.package.clone(),op,encode((self.id(),arguments.clone()))?).await;
-        // A read may reopen access after a daemon/controller restart. Native
-        // confirmations never migrate their old sealed review to a new access.
-        if !op.is_mutation() && result.as_ref().is_err_and(|e|e.code=="daemon_bridge_lease_expired") {
+        // A read, or a fresh prepare before any sealed review handle exists,
+        // may reopen access after a daemon/controller restart or lease expiry.
+        // Confirmations never migrate an old sealed review to a new access.
+        let reopenable = !op.is_mutation()
+            || matches!(
+                op,
+                OwnerOperation::PrepareGrant | OwnerOperation::PrepareSuccessor
+            );
+        if reopenable && result.as_ref().is_err_and(|e|e.code=="daemon_bridge_lease_expired") {
             let fresh:String=decode(self.controller.owner_access(self.package.clone(),OwnerOperation::AttachGrants,Value::Null).await?)?;
             if self.retired.load(Ordering::Acquire) {
                 self.controller.retire_owner_access(fresh);
@@ -582,9 +638,12 @@ impl RemoteAccess {
     }
 }
 impl OwnerGrantAccess {
+    pub fn is_local(&self) -> bool {
+        matches!(self.inner, Access::Local(_))
+    }
     pub fn local(value: native::OwnerGrantAccess) -> Self {
         Self {
-            inner: Access::Local(value),
+            inner: Access::Local(Local(value.park())),
             gate: None,
         }
     }
@@ -634,13 +693,13 @@ impl OwnerGrantAccess {
     pub fn retired(&self) -> bool {
         self.gate.as_ref().is_some_and(|gate| !gate())
             || match &self.inner {
-                Access::Local(a) => a.retired(),
+                Access::Local(a) => a.expired(|access| access.retired()),
                 Access::Remote(a) => a.retired.load(Ordering::Acquire),
             }
     }
     pub fn retire(&self) {
         match &self.inner {
-            Access::Local(a) => a.retire(),
+            Access::Local(a) => if let Ok(access) = a.take() { access.retire(); },
             Access::Remote(a) => {
                 if !a.retired.swap(true, Ordering::AcqRel) {
                     a.controller.retire_owner_access(a.id());
@@ -667,7 +726,7 @@ impl OwnerGrantAccess {
         let gate = Arc::new(gate);
         if let Access::Local(a) = &self.inner {
             let g = gate.clone();
-            self.inner = Access::Local(a.clone().restrict_to_host(move || g())?);
+            self.inner = Access::Local(Local(a.get()?.restrict_to_host(move || g())?.park()));
         }
         let prior = self.gate.take();
         self.gate = Some(Arc::new(move || {
@@ -682,7 +741,7 @@ impl OwnerGrantAccess {
     ) -> Result<OwnerGrantReview, NativeError> {
         self.check()?;
         let result = match &self.inner {
-            Access::Local(a) => OwnerGrantReview::local(a.prepare(contribution, choices).await?),
+            Access::Local(a) => OwnerGrantReview::local(a.get()?.prepare(contribution, choices).await?),
             Access::Remote(a) => {
                 let offered: Offered<ReviewView> = decode(
                     a.call(
@@ -709,7 +768,7 @@ impl OwnerGrantAccess {
         self.check()?;
         let result = match &self.inner {
             Access::Local(a) => {
-                OwnerGrantReview::local(a.prepare_successor(contribution, kind, choices).await?)
+                OwnerGrantReview::local(a.get()?.prepare_successor(contribution, kind, choices).await?)
             }
             Access::Remote(a) => {
                 let offered: Offered<ReviewView> = decode(
@@ -731,7 +790,7 @@ impl OwnerGrantAccess {
     pub async fn review(&self, id: String) -> Result<OwnerGrantReviewResult, NativeError> {
         self.check()?;
         let result = match &self.inner {
-            Access::Local(a) => match a.review(id).await? {
+            Access::Local(a) => match a.get()?.review(id).await? {
                 native::OwnerGrantReviewResult::Review(r) => {
                     OwnerGrantReviewResult::Review(Box::new(OwnerGrantReview::local(*r)))
                 }
@@ -758,7 +817,7 @@ impl OwnerGrantAccess {
     ) -> Result<native::OwnerGrantProgress, NativeError> {
         self.check()?;
         let result = match (&self.inner, review.custody) {
-            (Access::Local(a), Custody::Local(r)) => a.confirm(r).await,
+            (Access::Local(a), Custody::Local(r)) => a.get()?.confirm(r.take()?).await,
             (
                 Access::Remote(a),
                 Custody::Remote {
@@ -795,9 +854,9 @@ impl OwnerGrantAccess {
         let result = match &self.inner {
             Access::Local(a) => {
                 let result = if recover {
-                    a.recover_publication(id).await?
+                    a.get()?.recover_publication(id).await?
                 } else {
-                    a.review_publication(id).await?
+                    a.get()?.review_publication(id).await?
                 };
                 match result {
                     native::OwnerGrantPublicationResult::Review(r) => {
@@ -841,7 +900,7 @@ impl OwnerGrantAccess {
     ) -> Result<native::OwnerGrantPublicationProgress, NativeError> {
         self.check()?;
         let result = match (&self.inner, review.custody) {
-            (Access::Local(a), Custody::Local(r)) => a.confirm_publication(r).await,
+            (Access::Local(a), Custody::Local(r)) => a.get()?.confirm_publication(r.take()?).await,
             (
                 Access::Remote(a),
                 Custody::Remote {
@@ -864,7 +923,7 @@ impl OwnerGrantAccess {
     ) -> Result<OwnerGrantCancellationResult, NativeError> {
         self.check()?;
         let result = match &self.inner {
-            Access::Local(a) => match a.review_cancellation(id).await? {
+            Access::Local(a) => match a.get()?.review_cancellation(id).await? {
                 native::OwnerGrantCancellationResult::Review(r) => {
                     OwnerGrantCancellationResult::Review(Box::new(
                         OwnerGrantCancellationReview::local(*r),
@@ -899,7 +958,7 @@ impl OwnerGrantAccess {
     ) -> Result<native::OwnerGrantProgress, NativeError> {
         self.check()?;
         let result = match (&self.inner, review.custody) {
-            (Access::Local(a), Custody::Local(r)) => a.confirm_cancellation(r).await,
+            (Access::Local(a), Custody::Local(r)) => a.get()?.confirm_cancellation(r.take()?).await,
             (
                 Access::Remote(a),
                 Custody::Remote {
@@ -925,7 +984,7 @@ fn remote_custody<T>(access: &RemoteAccess, handle: &str) -> Custody<T> {
     }
 }
 macro_rules! access_reads {
-    ($($name:ident($($arg:ident:$ty:ty),*)->$result:ty = $op:ident;)*)=>{impl OwnerGrantAccess{$(pub async fn $name(&self,$($arg:$ty),*)->Result<$result,NativeError>{self.check()?;let result=match &self.inner{Access::Local(a)=>a.$name($($arg),*).await,Access::Remote(a)=>decode(a.call(OwnerOperation::$op,($($arg,)* )).await?)};self.check()?;result})*}}
+    ($($name:ident($($arg:ident:$ty:ty),*)->$result:ty = $op:ident;)*)=>{impl OwnerGrantAccess{$(pub async fn $name(&self,$($arg:$ty),*)->Result<$result,NativeError>{self.check()?;let result=match &self.inner{Access::Local(a)=>a.get()?.$name($($arg),*).await,Access::Remote(a)=>decode(a.call(OwnerOperation::$op,($($arg,)* )).await?)};self.check()?;result})*}}
 }
 access_reads! {
     publication_form(contribution:String)->native::OwnerGrantForm=PublicationForm;
@@ -1604,6 +1663,40 @@ mod tests {
         assert_eq!(probe.controller.load(Ordering::Acquire),2);
         assert_eq!(probe.access.load(Ordering::Acquire),2);
         server.stop().await;
+    }
+
+    #[test]
+    fn settled_prepare_denial_covers_auth_and_revision_failures_only_for_prepare() {
+        for (status, code) in [
+            (401, "sign_in_required"),
+            (401, "matrix_authorization_required"),
+            (503, "matrix_authorization_unavailable"),
+            (401, "daemon_bridge_lease_expired"),
+            (409, "management_enrollment_changed"),
+            (409, "owner_resource_revision_changed"),
+        ] {
+            let failure = super::super::Failure {
+                status,
+                code: code.into(),
+                terminal: false,
+            };
+            assert!(
+                OwnerOperation::PrepareGrant.settled_prepare_denial(&failure),
+                "{code} should settle PrepareGrant"
+            );
+            assert!(
+                OwnerOperation::PrepareSuccessor.settled_prepare_denial(&failure),
+                "{code} should settle PrepareSuccessor"
+            );
+            assert!(
+                !OwnerOperation::ConfirmGrant.settled_prepare_denial(&failure),
+                "{code} must never auto-settle ConfirmGrant"
+            );
+            assert!(
+                !OwnerOperation::ConfirmPublication.settled_prepare_denial(&failure),
+                "{code} must never auto-settle ConfirmPublication"
+            );
+        }
     }
 
 }

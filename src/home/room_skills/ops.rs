@@ -38,6 +38,10 @@ pub fn lock() -> MutexGuard<'static, Store> {
     // A panic elsewhere cannot leave this plain data half-written.
     STORE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
+/// Clears all in-memory team skills caches on logout or account switch.
+pub fn clear() {
+    *lock() = Store::default();
+}
 
 pub type Planner = Box<dyn FnOnce(&Loaded) -> Result<Write, WriteError> + Send>;
 
@@ -115,6 +119,7 @@ pub fn submit(room_id: &RoomId, subject: &str, plan: Planner) {
 
 async fn run(client: &matrix_sdk::Client, room_id: &RoomId, plan: Planner) -> Result<Option<Loaded>, String> {
     let loaded = io::load(client, room_id).await?;
+    // An acceptance can revise or archive an entry. Always plan against this fresh snapshot.
     let write = plan(&loaded).map_err(|error| crate::i18n::tr(error.message()).to_owned())?;
     io::send(client, room_id, loaded.storage, &write).await?;
     Ok(io::load(client, room_id).await.ok())

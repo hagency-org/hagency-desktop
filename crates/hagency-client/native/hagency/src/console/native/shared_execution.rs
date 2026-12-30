@@ -4,6 +4,7 @@ mod context_io;
 mod launch;
 mod antigravity_run;
 mod claude_run;
+mod work_intake;
 mod octos_capture;
 mod octos_run;
 mod claude_workspace;

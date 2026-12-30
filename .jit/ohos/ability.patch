@@ -1,0 +1,189 @@
+--- a/platform/hal/src/backend/ohos/napi.rs
++++ b/platform/hal/src/backend/ohos/napi.rs
+@@ -54,6 +54,12 @@
+                 eprintln!("[hal-ohos] the XComponent refused its callbacks");
+             }
+         }
+-    }
+-    exports
++        return exports;
++    }
++    // The ability imports the same module as the XComponent. Add the app's
++    // #[napi] functions to its exports without registering another module.
++    extern "C" {
++        fn napi_register_module_v1(env: napi_env, exports: napi_value) -> napi_value;
++    }
++    napi_register_module_v1(env, exports)
+ }
+@@ -112,7 +118,14 @@
+ /// `MAKEPAD_HAL_LOG=1`, as `cargo makepad android run` passes its extras.
+ unsafe extern "C" fn start(env: napi_env, info: napi_callback_info) -> napi_value {
+     let a = args::<9>(env, info);
+-    for line in string(env, a[8]).lines() {
++    // The ability may be launched by another application. Require an
++    // explicit build-time opt-in before forwarding any launch parameters.
++    let launch = if option_env!("MAKEPAD_OHOS_FORWARD_LAUNCH_PARAMETERS") == Some("1") {
++        string(env, a[8])
++    } else {
++        String::new()
++    };
++    for line in launch.lines() {
+         if let Some((name, value)) = line.split_once('=').filter(|(name, _)| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')) {
+             std::env::set_var(format!("MAKEPAD_{name}"), value);
+         }
+--- a/platform/shader/src/shader_ir_glsl.rs
++++ b/platform/shader/src/shader_ir_glsl.rs
+@@ -96,7 +96,11 @@
+         struct_def(&cx, s as u32, &mut done, &mut shared);
+     }
+     shared.push_str("uint _mp_iter = 0u;\n");
+-    shared.push_str("vec2 _mp_unpack2f16(float x){ return unpackHalf2x16(floatBitsToUint(x)); }\n");
++    shared.push_str("float _mp_half_to_float(uint h){ uint s = (h & 0x8000u) << 16u; uint e = (h >> 10u) & 0x1fu; uint m = h & 0x03ffu; if (e == 0u) { return (m == 0u) ? uintBitsToFloat(s) : ((s != 0u ? -1.0 : 1.0) * float(m) * 5.9604644775390625e-8); } if (e == 31u) { return uintBitsToFloat(s | 0x7f800000u | (m << 13u)); } return uintBitsToFloat(s | ((e + 112u) << 23u) | (m << 13u)); }\n");
++    shared.push_str("vec2 _mp_unpack_half2x16(uint u){ return vec2(_mp_half_to_float(u & 0xffffu), _mp_half_to_float(u >> 16u)); }\n");
++    shared.push_str("vec2 _mp_unpack2f16(float x){ return _mp_unpack_half2x16(floatBitsToUint(x)); }\n");
++    shared.push_str("vec2 _mp_unpack_unorm2x16(uint u){ return vec2(float(u & 0xffffu), float((u >> 16u) & 0xffffu)) * (1.0 / 65535.0); }\n");
++    shared.push_str("vec2 _mp_unpack_snorm2x16(uint u){ ivec2 i = ivec2(int(u << 16u), int(u)) >> 16; return clamp(vec2(i) / 32767.0, -1.0, 1.0); }\n");
+     shared.push_str("vec4 _mp_unpack4u8(float x){ uint u = floatBitsToUint(x); return vec4(float(u & 0xffu), float((u >> 8u) & 0xffu), float((u >> 16u) & 0xffu), float((u >> 24u) & 0xffu)) * (1.0 / 255.0); }\n");
+     shared.push_str("vec4 _mp_unpack_unorm4x8(uint u){ return vec4(float(u & 0xffu), float((u >> 8u) & 0xffu), float((u >> 16u) & 0xffu), float((u >> 24u) & 0xffu)) * (1.0 / 255.0); }\n");
+     shared.push_str("vec4 _mp_unpack_snorm4x8(uint u){ ivec4 i = ivec4(int(u << 24u), int(u << 16u), int(u << 8u), int(u)) >> 24; return clamp(vec4(i) / 127.0, -1.0, 1.0); }\n");
+--- a/platform/shader/src/shader_ir_text.rs
++++ b/platform/shader/src/shader_ir_text.rs
+@@ -902,19 +902,19 @@
+             }
+             Builtin::Unpack2x16Float => {
+                 if glsl {
+-                    "unpackHalf2x16"
++                    "_mp_unpack_half2x16"
+                 } else {
+                     "unpack2x16float"
+                 }
+             }
+             Builtin::Unpack2x16Unorm => {
+                 if glsl {
+-                    "unpackUnorm2x16"
++                    "_mp_unpack_unorm2x16"
+                 } else {
+                     "unpack2x16unorm"
+                 }
+             }
+             Builtin::Unpack2x16Snorm => {
+                 if glsl {
+-                    "unpackSnorm2x16"
++                    "_mp_unpack_snorm2x16"
+                 } else {
+                     "unpack2x16snorm"
+                 }
+--- a/platform/script/src/heap.rs
++++ b/platform/script/src/heap.rs
+@@ -423,6 +423,16 @@
+         self.allocation_budget.is_some() || self.heap_cap.is_some()
+     }
+
++    /// Whether a string native code builds without an allocation preflight is
++    /// charged its real length when it is stored, instead of being refused up
++    /// front. A scoped run budget refuses it unless its caller opted in; the
++    /// retained heap cap alone always charges it on storage, so an isolate under
++    /// a cap keeps working and the cap still holds.
++    #[inline]
++    pub(crate) fn charges_native_strings_after(&self) -> bool {
++        self.charge_native_strings_after || self.allocation_budget.is_none()
++    }
++
+     pub(crate) fn allocation_remaining(&self) -> usize {
+         let scoped = self
+             .allocation_budget
+@@ -2010,6 +2020,23 @@
+         // The scoped refusal is not a retained-cap refusal.
+         assert!(!vm.bx.heap.take_heap_limit_exceeded());
+         assert_eq!(vm.bx.heap.accounted_heap_bytes(), before);
++    }
++
++    #[test]
++    fn retained_cap_charges_native_strings_when_stored() {
++        let mut heap = ScriptHeap::empty();
++        heap.set_max_heap_bytes(Some(usize::MAX));
++        let before = heap.accounted_heap_bytes();
++        // Under the retained cap alone, a string native code builds without a
++        // preflight is stored and charged; refusing it would poison the heap.
++        let value = heap.new_string_with(|_, out| out.push_str("a native string long enough to live on the heap"));
++        assert!(value.as_string().is_some());
++        assert!(heap.accounted_heap_bytes() > before);
++        assert!(!heap.take_heap_limit_exceeded());
++        // A scoped run budget still refuses it unless its caller opted in.
++        let previous = heap.begin_allocation_budget(usize::MAX / 2);
++        assert!(heap.new_string_with(|_, out| out.push_str("refused under a scoped budget")).is_nil());
++        assert!(heap.end_allocation_budget(previous).exceeded);
+     }
+
+     #[test]
+--- a/platform/script/src/string_heap.rs
++++ b/platform/script/src/string_heap.rs
+@@ -393,5 +393,5 @@
+
+     pub fn new_string_with<F: FnOnce(&mut Self, &mut String)>(&mut self, cb: F) -> ScriptValue {
+-        if self.has_allocation_budget() && self.charge_native_strings_after {
++        if self.has_allocation_budget() && self.charges_native_strings_after() {
+             // Charged on its real length when it is stored.
+             let mut out = String::new();
+--- a/platform/script/src/vm_ctl.rs
++++ b/platform/script/src/vm_ctl.rs
+@@ -531,7 +531,7 @@
+                 0
+             }
+             CTL_NATIVE_STRING_PREFLIGHT => {
+-                if self.heap.has_allocation_budget() && !self.heap.charge_native_strings_after {
++                if self.heap.has_allocation_budget() && !self.heap.charges_native_strings_after() {
+                     let _ = self.heap.charge_allocation(usize::MAX, "building a native string without an allocation preflight");
+                     return 0;
+                 }
+--- a/widgets/core/src/splash.rs
++++ b/widgets/core/src/splash.rs
+@@ -314,7 +314,4 @@
+         crate::splash_host::set_prompts_for_heap(heap_key, self.host_prompts);
+         crate::splash_storage::set_quota_for_heap(heap_key, self.storage_quota);
+-        if let Some(bytes) = self.memory_bytes {
+-            cx.with_script_vm_id(self.vm_id, |vm| vm.bx.heap.set_max_heap_bytes(Some(bytes)));
+-        }
+         cx.set_splash_vm_time_budget(self.vm_id, self.time_budget);
+         self.apply_policy(heap_key);
+@@ -370,4 +367,11 @@
+             }
+             let (view, body_modules, errors) = cx.with_script_vm_id(vm_id, |vm| {
++                if let Some(bytes) = self.memory_bytes {
++                    // Later isolates register UI lazily. Finish the trusted registration
++                    // before metering guest allocations, as on the first mount. The cap
++                    // includes the registered library and is in force before guest code.
++                    vm.expand_lazy_key(id!(prelude));
++                    vm.bx.heap.set_max_heap_bytes(Some(bytes));
++                }
+                 // Everything on `mod` that is not the body's own; whatever the run
+                 // adds beyond this is the body's.
+--- a/platform/src/event/window.rs
++++ b/platform/src/event/window.rs
+@@ -37,9 +37,9 @@
+     pub dpi_factor: f64,
+     pub can_fullscreen: bool,
+     pub xr_is_presenting: bool,
+-    /// Maximize-or-fullscreen, not true fullscreen: only macOS reports real
+-    /// fullscreen here, Windows and X11 report maximized, Wayland reports
+-    /// either. Don't hide window chrome off this without checking the platform.
++    /// Maximized to the work area, with the caption still available.
++    pub is_maximized: bool,
++    /// Fullscreen as reported by the platform or host window manager.
+     pub is_fullscreen: bool,
+     pub is_topmost: bool,
+     pub position: Vec2d,
+@@ -76,6 +76,13 @@
+     pub window_chrome_buttons: Rect,
+ }
+ 
++impl WindowGeom {
++    /// Whether the caption's maximize button should offer Restore.
++    pub fn can_restore(&self) -> bool {
++        self.is_maximized || self.is_fullscreen
++    }
++}
++
+ #[derive(Clone, Debug)]
+ pub struct WindowGeomChangeEvent {
+     pub window_id: WindowId,

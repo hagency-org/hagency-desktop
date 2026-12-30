@@ -18,7 +18,11 @@ use std::{
 };
 use crate::mini_app::{MiniAppCardWidgetRefExt, SharedMiniApp};
 use crate::forwarding::{ForwardAction, ForwardBundle, ForwardCardWidgetRefExt, ForwardMessage};
-use crate::home::mobile_chat_info::MobileChatInfoWidgetExt;
+use crate::home::mobile_chat_info::{
+    MobileChatInfoWidgetExt,
+    pinned_messages_bar::{PinnedMessagesBarAction, PinnedMessagesBarWidgetExt},
+};
+use crate::home::create_poll_modal::CreatePollModalAction;
 use crate::shared::navigation_bar_button::NavigationBarButtonWidgetExt;
 
 use hashbrown::{HashMap, HashSet};
@@ -39,7 +43,7 @@ use matrix_sdk::{
     }
 };
 use matrix_sdk_ui::timeline::{
-    self, EmbeddedEvent, EncryptedMessage, EventSendState, EventTimelineItem, InReplyToDetails, LiveLocationState, MemberProfileChange, MsgLikeContent, MsgLikeKind, OtherMessageLike, PollState, RoomMembershipChange, TimelineDetails, TimelineEventItemId, TimelineItem, TimelineItemContent, TimelineItemKind, VirtualTimelineItem,
+    self, EmbeddedEvent, EncryptedMessage, EventSendState, EventTimelineItem, InReplyToDetails, LiveLocationState, MemberProfileChange, MsgLikeContent, MsgLikeKind, OtherMessageLike, RoomMembershipChange, TimelineDetails, TimelineEventItemId, TimelineItem, TimelineItemContent, TimelineItemKind, VirtualTimelineItem,
 };
 use ruma::{OwnedUserId, api::client::receipt::create_receipt::v3::ReceiptType, events::{AnyRedactionEvent, AnySyncMessageLikeEvent, AnySyncTimelineEvent, StateEventContentChange, SyncMessageLikeEvent, room::member::MembershipState,
     },
@@ -47,7 +51,7 @@ use ruma::{OwnedUserId, api::client::receipt::create_receipt::v3::ReceiptType, e
 
 use matrix_sdk_ui::sync_service::State;
 use crate::{
-    app::{AppStateAction, SelectedRoom}, avatar_cache, event_preview::{plaintext_body_of_timeline_item, text_preview_of_encrypted_message, text_preview_of_member_profile_change, text_preview_of_other_message_like, text_preview_of_other_state, text_preview_of_room_membership_change, text_preview_of_timeline_item}, home::{edited_indicator::EditedIndicatorWidgetRefExt, link_preview::{LinkPreviewCache, LinkPreviewRef, LinkPreviewWidgetRefExt}, loading_pane::LoadingPaneWidgetExt, room_image_viewer::{fetch_full_image_for_viewer, get_image_name_and_filesize}, rooms_list::{RoomsListAction, RoomsListRef}, rooms_list_header::RoomsListHeaderAction, tombstone_footer::SuccessorRoomDetails}, media_cache::{MediaCache, MediaCacheEntry}, profile::{
+    app::{AppStateAction, SelectedRoom}, event_preview::{plaintext_body_of_timeline_item, text_preview_of_encrypted_message, text_preview_of_member_profile_change, text_preview_of_other_message_like, text_preview_of_other_state, text_preview_of_room_membership_change, text_preview_of_timeline_item}, home::{edited_indicator::EditedIndicatorWidgetRefExt, link_preview::{LinkPreviewCache, LinkPreviewRef, LinkPreviewWidgetRefExt}, loading_pane::LoadingPaneWidgetExt, room_image_viewer::{fetch_full_image_for_viewer, get_image_name_and_filesize}, rooms_list::{RoomsListAction, RoomsListRef}, rooms_list_header::RoomsListHeaderAction, tombstone_footer::SuccessorRoomDetails}, media_cache::{MediaCache, MediaCacheEntry}, profile::{
         user_profile::{ShowUserProfileAction, UserProfile, UserProfileAndRoomId, UserProfilePaneAction, UserProfilePaneInfo, UserProfileSlidingPaneRef, UserProfileSlidingPaneWidgetExt},
         user_profile_cache,
     },
@@ -72,17 +76,18 @@ use crate::{
         jump_to_bottom_button::{
             JumpToBottomButtonRef, JumpToBottomButtonWidgetExt, UnreadMessageCount, SCROLL_TO_BOTTOM_SPEED,
         },
+        lazy_view::{LazyViewRef, LazyViewWidgetExt, LazyViewWidgetRefExt},
         popup_list::{PopupKind, enqueue_popup_notification},
         restore_status_view::RestoreStatusViewWidgetExt,
         room_input_popup_menu::{
-            RoomInputPopupMenuAction, RoomInputPopupMenuRef, RoomInputPopupMenuWidgetExt,
+            RoomInputPopupMenuAction, RoomInputPopupMenuPollAction, RoomInputPopupMenuRef, RoomInputPopupMenuWidgetExt,
         },
         text_or_image::{TextOrImageAction, TextOrImageRef, TextOrImageWidgetRefExt},
         timestamp::TimestampWidgetRefExt,
     },
     sliding_sync::{BackwardsPaginateUntilEventRequest, MatrixRequest, PaginationDirection, TimelineEndpoints, TimelineKind, TimelineRequestSender, UserPowerLevels, submit_async_request, take_timeline_endpoints, TimelineEndpointsRecreated}, utils::{self, MEDIA_THUMBNAIL_FORMAT, RoomNameId, unix_time_millis_to_datetime}
 };
-use crate::home::event_reaction_list::ReactionListWidgetRefExt;
+use crate::home::event_reaction_list::{ReactionListRef, ReactionListWidgetExt, ReactionListWidgetRefExt};
 use crate::home::room_read_receipt::AvatarRowWidgetRefExt;
 use crate::home::failed_send_banner::{BlockedSend, FailedSendBannerWidgetExt};
 use crate::home::send_status_indicator::{self, SendStatusIndicatorAction, SendStatusIndicatorRef, SendStatusIndicatorWidgetExt};
@@ -149,10 +154,10 @@ script_mod! {
 
     mod.widgets.REACTION_TEXT_COLOR = mod.widgets.RINX_ACCENT
 
-    mod.widgets.COLOR_THREAD_SUMMARY_BG = mod.widgets.RINX_FIELD
+    mod.widgets.COLOR_THREAD_SUMMARY_BG = mod.widgets.RINX_SURFACE
     mod.widgets.COLOR_THREAD_SUMMARY_BG_HOVER = mod.widgets.RINX_HOVER
     mod.widgets.COLOR_THREAD_SUMMARY_BORDER = mod.widgets.RINX_BORDER
-    mod.widgets.COLOR_THREAD_SUMMARY_REPLY_COUNT = mod.widgets.RINX_MUTED
+    mod.widgets.COLOR_THREAD_SUMMARY_REPLY_COUNT = mod.widgets.RINX_ACCENT
 
     // An empty view that takes up no space in the portal list.
     mod.widgets.Empty = View { }
@@ -200,7 +205,7 @@ script_mod! {
             spacing: 8,
             padding: Inset{left: 12, right: 6}
 
-            spinner := LoadingSpinner {
+            spinner := PacedLoadingSpinner {
                 width: 16, height: 16
                 draw_bg.color: (COLOR_ACTIVE_PRIMARY)
             }
@@ -245,54 +250,115 @@ script_mod! {
         }
     }
 
-    // Preserve the reply card; stack its metadata to leave more horizontal
-    // room for the two-line latest-reply preview.
+    // Compact single-line inline pill for a message's thread reply count and latest reply preview.
     mod.widgets.ThreadRootSummary = RoundedView {
         visible: false
-        width: Fill
-        height: Fit
-        flow: Right
+        width: Fit
+        height: (22.0 * mod.widgets.RINX_TEXT_SCALE)
+        flow: Flow.Right{wrap: false, row_align: RowAlign.Top}
         align: Align{x: 0.0, y: 0.5}
-        spacing: 8
-        margin: Inset{top: 5}
-        padding: 12
+        spacing: 4.5
+        margin: Inset{top: 3.0}
+        padding: Inset{left: 8.0, right: 7.0, top: 0.0, bottom: 0.0}
         cursor: MouseCursor.Hand
         show_bg: true
         draw_bg +: {
             color: mod.widgets.COLOR_THREAD_SUMMARY_BG
-            border_radius: 4
-            border_size: 1.5
+            border_radius: mod.widgets.RINX_RADIUS_SM
+            border_size: 1.0
             border_color: mod.widgets.COLOR_THREAD_SUMMARY_BORDER
         }
-        View {
-            width: Fit height: Fit
-            flow: Down spacing: 2
-            align: Align{x: 0.5}
-            Icon {
-                width: 25 height: 25
-                draw_icon +: {
-                    svg: crate_resource("self://resources/icons/double_chat.svg")
-                    color: mod.widgets.COLOR_THREAD_SUMMARY_REPLY_COUNT
-                }
-                icon_walk: Walk{width: 25 height: 25}
+        Icon {
+            width: (13.0 * mod.widgets.RINX_TEXT_SCALE)
+            height: (13.0 * mod.widgets.RINX_TEXT_SCALE)
+            draw_icon +: {
+                svg: crate_resource("self://resources/icons/double_chat.svg")
+                color: mod.widgets.COLOR_THREAD_SUMMARY_REPLY_COUNT
             }
-            thread_summary_count := Label {
-                width: Fit padding: 0
-                draw_text +: {
-                    text_style: USERNAME_TEXT_STYLE {font_size: (11 * mod.widgets.RINX_TEXT_SCALE)}
-                    color: mod.widgets.COLOR_THREAD_SUMMARY_REPLY_COUNT
-                }
-                text: ""
+            icon_walk: Walk{
+                width: (13.0 * mod.widgets.RINX_TEXT_SCALE)
+                height: (13.0 * mod.widgets.RINX_TEXT_SCALE)
             }
         }
-        thread_summary_latest := MessageHtml {
-            max_lines: 2
+        thread_summary_count := Label {
+            width: Fit
+            height: Fit
+            padding: 0
+            margin: 0
+            flow: Flow.Right{wrap: false}
+            draw_text +: {
+                ink_centered: false
+                text_style: USERNAME_TEXT_STYLE {font_size: (9.5 * mod.widgets.RINX_TEXT_SCALE)}
+                color: mod.widgets.COLOR_THREAD_SUMMARY_REPLY_COUNT
+            }
+            text: ""
+        }
+        thread_summary_sep := Label {
+            width: Fit
+            height: Fit
+            padding: 0
+            margin: 0
+            flow: Flow.Right{wrap: false}
+            draw_text +: {
+                ink_centered: false
+                text_style: SMALL_STATE_TEXT_STYLE {font_size: (9.5 * mod.widgets.RINX_TEXT_SCALE)}
+                color: mod.widgets.RINX_MUTED
+            }
+            text: "·"
+        }
+        thread_summary_latest := Label {
+            width: Fit{max: FitBound.Abs(220.0)}
+            height: Fit
+            padding: 0
+            margin: 0
+            max_lines: 1
+            flow: Flow.Right{wrap: false}
             text_overflow: Ellipsis
+            draw_text +: {
+                ink_centered: false
+                text_style: SMALL_STATE_TEXT_STYLE {font_size: (9.5 * mod.widgets.RINX_TEXT_SCALE)}
+                color: mod.widgets.RINX_MUTED
+            }
+            text: ""
+        }
+        Icon {
+            width: (10.0 * mod.widgets.RINX_TEXT_SCALE)
+            height: (10.0 * mod.widgets.RINX_TEXT_SCALE)
+            draw_icon +: {
+                svg: crate_resource("self://resources/icons/chevron_right.svg")
+                color: mod.widgets.RINX_MUTED
+            }
+            icon_walk: Walk{
+                width: (10.0 * mod.widgets.RINX_TEXT_SCALE)
+                height: (10.0 * mod.widgets.RINX_TEXT_SCALE)
+            }
         }
     }
 
+    // Each row has several optional controls. Construct only the ones used by
+    // this message, keeping each slot's size and visibility in the bubble layout.
+    let CardSlot = PageFlip {
+        width: Fill height: Fit visible: false lazy_init: true active_page: @card
+    }
+    let MiniAppSlot = CardSlot {card := mod.widgets.MiniAppCard {}}
+    let ForwardSlot = CardSlot {card := mod.widgets.ForwardCard {}}
+    let ApprovalSlot = CardSlot {card := mod.widgets.AgentApprovalCard {}}
+    let QuestionSlot = CardSlot {card := mod.widgets.AgentQuestionCard {}}
+    let GitfabSlot = CardSlot {card := mod.widgets.GitfabStageCard {}}
+    let MemoryProposalSlot = CardSlot {card := mod.widgets.MemoryProposalCard {}}
+    let SkillProposalSlot = CardSlot {card := mod.widgets.SkillProposalCard {}}
+    let DownloadSlot = CardSlot {card := mod.widgets.MessageDownloadSection {visible: true}}
+    let ReplySlot = CardSlot {card := mod.widgets.AgentReply {width: Fill}}
+    let UsageSlot = CardSlot {card := mod.widgets.AgentUsage {show_toggle: false}}
+    let UsageToggleSlot = CardSlot {width: Fit card := mod.widgets.AgentUsage {width: Fit show_details: false}}
+    let RunSlot = CardSlot {card := mod.widgets.AgentRunCard {}}
+
     // The view used for each text-based message event in a room's timeline.
-    mod.widgets.Message = set_type_default() do #(Message::register_widget(vm)) {
+    // Keep the Rust type default free of child trees so derived layouts
+    // (`OwnMessage`, `CondensedMessage`, `ImageMessage`, `Mobile*Message`)
+    // construct only their own body once without first building and retaining
+    // the full desktop `Message` subtree.
+    mod.widgets.MessageBase = set_type_default() do #(Message::register_widget(vm)) {
 
         width: Fill,
         height: Fit,
@@ -311,13 +377,15 @@ script_mod! {
 
             mentions_bar_color: instance((COLOR_PRIMARY))
             mentions_bar_width: instance(4.0)
+            mentioned: instance(0.0)
 
             pixel: fn() {
                 // Multiply rather than replace, so a mention-highlighted message
                 // keeps its yellow on hover, just darker.
+                let color = mix(self.color, mod.widgets.RINX_MENTION, self.mentioned);
                 let base_color = mix(
-                    self.color,
-                    self.color * self.color_hover,
+                    color,
+                    color * self.color_hover,
                     self.hover
                 );
 
@@ -337,7 +405,7 @@ script_mod! {
                 // across the whole message when the marker has zero width.
                 if self.mentions_bar_width > 0.0 {
                     sdf.rect(0., 0., self.mentions_bar_width, self.rect_size.y);
-                    sdf.fill(self.mentions_bar_color);
+                    sdf.fill(mix(self.mentions_bar_color, mod.widgets.RINX_ACCENT, self.mentioned));
                 }
 
                 return sdf.result;
@@ -377,14 +445,18 @@ script_mod! {
 
         // Floats at the top-right while the mouse hovers; drawn by `Message::draw_walk`.
         hover_toolbar: mod.widgets.MessageHoverToolbar {}
+    }
 
+    mod.widgets.Message = mod.widgets.MessageBase {
         // A preview of the earlier message that this message was in reply to.
-        replied_to_message := mod.widgets.RepliedToMessage {
-            flow: Down
-            margin: Inset{ bottom: 3, top: 10 }
-            preview_content +: {
-                margin +: { left: 29 }
-                padding +: { bottom: 10 }
+        quote_slot := CardSlot {
+            card := mod.widgets.RepliedToMessage {
+                flow: Down
+                margin: Inset{ bottom: 3, top: 10 }
+                preview_content +: {
+                    margin +: { left: 29 }
+                    padding +: { bottom: 10 }
+                }
             }
         }
 
@@ -407,7 +479,7 @@ script_mod! {
                 timestamp := Timestamp {
                     margin: Inset{ top: 5.9 }
                 }
-                tsp_sign_indicator := TspSignIndicator { }
+                tsp_sign_indicator := LazyView { template: TspSignIndicator { visible: true } }
             }
 
             content := View {
@@ -435,37 +507,122 @@ script_mod! {
                         text: #(crate::i18n::tr("<Username not available>"))
                     }
                     agent_badge := mod.widgets.AgentBadge {}
-                    agent_usage_toggle := mod.widgets.AgentUsage {width: Fit show_details: false}
+                    agent_usage_toggle := UsageToggleSlot {}
                 }
 
                 message := HtmlOrPlaintext { width: Fill{max: mod.widgets.RINX_READING_WIDTH} selectable: true }
-                mini_app_card := mod.widgets.MiniAppCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                forward_card := mod.widgets.ForwardCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_approval_card := mod.widgets.AgentApprovalCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_question_card := mod.widgets.AgentQuestionCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_question_card_1 := mod.widgets.AgentQuestionCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_question_card_2 := mod.widgets.AgentQuestionCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_run_card := mod.widgets.AgentRunCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_run_card_1 := mod.widgets.AgentRunCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_run_card_2 := mod.widgets.AgentRunCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                mini_app_card := MiniAppSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                forward_card := ForwardSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_approval_card := ApprovalSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_question_card := QuestionSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_question_card_1 := QuestionSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_question_card_2 := QuestionSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_run_card := RunSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_run_card_1 := RunSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_run_card_2 := RunSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
                 octos_action_card := mod.widgets.OctosActionCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                gitfab_stage_card := mod.widgets.GitfabStageCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                memory_proposal_card := mod.widgets.MemoryProposalCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                skill_proposal_card := mod.widgets.SkillProposalCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_reply := mod.widgets.AgentReply {width: Fill}
-                agent_usage := mod.widgets.AgentUsage {width: Fill{max: mod.widgets.RINX_READING_WIDTH} show_toggle: false}
+                gitfab_stage_card := GitfabSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                memory_proposal_card := MemoryProposalSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                skill_proposal_card := SkillProposalSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_reply := ReplySlot {}
+                agent_usage := UsageSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
                 link_preview_view := mod.widgets.LinkPreview {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                download_section := mod.widgets.MessageDownloadSection {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                edited_indicator := EditedIndicator {}
+                download_section := DownloadSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                edited_indicator := LazyView { template: EditedIndicator { visible: true } }
                 delivery_status := View {
                     width: Fill,
-                    height: Fit
+                    height: Fit,
                     flow: Right,
-                    reaction_list := mod.widgets.ReactionList { }
+                    align: Align{x: 0.0, y: 0.5},
+                    spacing: 8.0,
+                    View {
+                        width: Fill,
+                        height: Fit,
+                        flow: Flow.Right{wrap: true, row_align: RowAlign.Center},
+                        spacing: 6.0,
+                        wrap_spacing: 4.0,
+                        reaction_list := mod.widgets.ReactionList { }
+                        thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true } }
+                    }
                     avatar_row := mod.widgets.AvatarRow {}
                     send_status_indicator := mod.widgets.SendStatusIndicator {}
                 }
-                thread_root_summary := mod.widgets.ThreadRootSummary {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+            }
+        }
+    }
+
+    // Lightweight fast-path template for ordinary plain-text messages that carry no
+    // rich cards, link previews, downloads, or reply quotes.
+    mod.widgets.PlainMessage = mod.widgets.MessageBase {
+        body := View {
+            width: Fill,
+            height: Fit
+            flow: Right,
+            padding: Inset{top: 0, bottom: 10, left: (1.5 * mod.widgets.RINX_GUTTER), right: (1.5 * mod.widgets.RINX_GUTTER)},
+
+            profile := View {
+                align: Align{x: 0.5, y: 0.0}
+                width: 49.0,
+                height: Fit,
+                margin: Inset{top: 4.5, right: 10}
+                flow: Down,
+                avatar := Avatar {
+                    width: 32,
+                    height: 32,
+                }
+                timestamp := Timestamp {
+                    margin: Inset{ top: 5.9 }
+                }
+                tsp_sign_indicator := LazyView { template: TspSignIndicator { visible: true } }
+            }
+
+            content := View {
+                width: Fill,
+                height: Fit
+                flow: Down,
+                padding: 0.0
+
+                username_view := View {
+                    flow: Right,
+                    width: Fill,
+                    height: Fit,
+                    align: Align{y: 0.5} spacing: 5 padding: Inset{top: 8 bottom: 7}
+                    username := Label {
+                        width: Fit{max: FitBound.Rel{base: Base.Line, factor: 0.8}},
+                        flow: Flow.Right { wrap: false },
+                        padding: 0,
+                        margin: 0,
+                        max_lines: 1
+                        text_overflow: Ellipsis
+                        draw_text +: {
+                            text_style: USERNAME_TEXT_STYLE {},
+                            color: (USERNAME_TEXT_COLOR)
+                        }
+                        text: #(crate::i18n::tr("<Username not available>"))
+                    }
+                    agent_badge := mod.widgets.AgentBadge {}
+                }
+
+                message := PlaintextOnly { width: Fill{max: mod.widgets.RINX_READING_WIDTH} selectable: true }
+                edited_indicator := LazyView { template: EditedIndicator { visible: true } }
+                delivery_status := View {
+                    width: Fill,
+                    height: Fit,
+                    flow: Right,
+                    align: Align{x: 0.0, y: 0.5},
+                    spacing: 8.0,
+                    View {
+                        width: Fill,
+                        height: Fit,
+                        flow: Flow.Right{wrap: true, row_align: RowAlign.Center},
+                        spacing: 6.0,
+                        wrap_spacing: 4.0,
+                        reaction_list := mod.widgets.ReactionList { }
+                        thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true } }
+                    }
+                    avatar_row := mod.widgets.AvatarRow {}
+                    send_status_indicator := mod.widgets.SendStatusIndicator {}
+                }
             }
         }
     }
@@ -473,7 +630,7 @@ script_mod! {
     let MobileMessageProfile = View {
         width: 40 height: Fit flow: Down spacing: 3
         avatar := MobileAvatar {width: 40 height: 40}
-        tsp_sign_indicator := TspSignIndicator {}
+        tsp_sign_indicator := LazyView { template: TspSignIndicator { visible: true } }
     }
     let MobileMessageContent = View {
         width: 250 height: Fit flow: Down spacing: 4
@@ -484,45 +641,107 @@ script_mod! {
                 draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: (9 * mod.widgets.RINX_TEXT_SCALE)}}
             }
             agent_badge := mod.widgets.AgentBadge {}
-            agent_usage_toggle := mod.widgets.AgentUsage {width: Fit show_details: false}
+            agent_usage_toggle := UsageToggleSlot {}
         }
         bubble := RoundedView {
             width: Fill height: Fit flow: Down padding: 10
-            draw_bg +: {color: mod.widgets.RINX_INCOMING border_radius: theme.corner_radius}
+            draw_bg +: {color: mod.widgets.RINX_INCOMING border_radius: mod.widgets.RINX_RADIUS_LG}
             message := HtmlOrPlaintext {
                 selectable: true
                 plaintext_view +: {pt_label +: {draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular {font_size: mod.widgets.MOBILE_MESSAGE_FONT_SIZE}}}}
                 html_view +: {html +: {font_size: mod.widgets.MOBILE_MESSAGE_FONT_SIZE font_color: mod.widgets.RINX_INK}}
             }
-            mini_app_card := mod.widgets.MiniAppCard {}
-                forward_card := mod.widgets.ForwardCard {}
-                agent_approval_card := mod.widgets.AgentApprovalCard {}
-                agent_question_card := mod.widgets.AgentQuestionCard {}
-                agent_question_card_1 := mod.widgets.AgentQuestionCard {}
-                agent_question_card_2 := mod.widgets.AgentQuestionCard {}
-                agent_run_card := mod.widgets.AgentRunCard {}
-                agent_run_card_1 := mod.widgets.AgentRunCard {}
-                agent_run_card_2 := mod.widgets.AgentRunCard {}
-                octos_action_card := mod.widgets.OctosActionCard {}
-                gitfab_stage_card := mod.widgets.GitfabStageCard {}
-                memory_proposal_card := mod.widgets.MemoryProposalCard {}
-                skill_proposal_card := mod.widgets.SkillProposalCard {}
-                agent_reply := mod.widgets.AgentReply {}
-                agent_usage := mod.widgets.AgentUsage {show_toggle: false}
+            mini_app_card := MiniAppSlot {}
+            forward_card := ForwardSlot {}
+            agent_approval_card := ApprovalSlot {}
+            agent_question_card := QuestionSlot {}
+            agent_question_card_1 := QuestionSlot {}
+            agent_question_card_2 := QuestionSlot {}
+            agent_run_card := RunSlot {}
+            agent_run_card_1 := RunSlot {}
+            agent_run_card_2 := RunSlot {}
+            octos_action_card := mod.widgets.OctosActionCard {}
+            gitfab_stage_card := GitfabSlot {}
+            memory_proposal_card := MemoryProposalSlot {}
+            skill_proposal_card := SkillProposalSlot {}
+            agent_reply := ReplySlot {}
+            agent_usage := UsageSlot {}
             link_preview_view := mod.widgets.LinkPreview {font_size: mod.widgets.MOBILE_MESSAGE_FONT_SIZE}
-            download_section := mod.widgets.MessageDownloadSection {}
-            edited_indicator := EditedIndicator {}
+            download_section := DownloadSlot {}
+            edited_indicator := LazyView { template: EditedIndicator { visible: true } }
         }
-        mobile_reply_preview := mod.widgets.MobileRepliedToMessage {}
-        View {
-            width: Fill height: Fit flow: Right
+        mobile_reply_preview := LazyView { template: mod.widgets.MobileRepliedToMessage { visible: true } }
+        footer_row := View {
+            width: Fit{max: FitBound.Rel{base: Base.Full, factor: 1.0}}
+            height: Fit
+            flow: Flow.Right{wrap: true, row_align: RowAlign.Center}
+            align: Align{y: 0.5}
+            spacing: 6.0
+            wrap_spacing: 4.0
             reaction_list := mod.widgets.ReactionList {}
+            thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true } }
             avatar_row := mod.widgets.AvatarRow {}
             send_status_indicator := mod.widgets.SendStatusIndicator {}
         }
-        thread_root_summary := mod.widgets.ThreadRootSummary {}
     }
-    mod.widgets.MobileMessage = mod.widgets.Message {
+    let MobilePlainMessageContent = View {
+        width: 250 height: Fit flow: Down spacing: 4
+        username_view := View {
+            width: Fill height: Fit flow: Right align: Align{y: 0.5} spacing: 4
+            username := Label {
+                width: Fit{max: FitBound.Rel{base: Base.Line, factor: 0.8}} max_lines: 1 text_overflow: Ellipsis padding: 0
+                draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: (9 * mod.widgets.RINX_TEXT_SCALE)}}
+            }
+            agent_badge := mod.widgets.AgentBadge {}
+        }
+        bubble := RoundedView {
+            width: Fill height: Fit flow: Down padding: 10
+            draw_bg +: {color: mod.widgets.RINX_INCOMING border_radius: mod.widgets.RINX_RADIUS_LG}
+            message := PlaintextOnly {
+                selectable: true
+                plaintext_view +: {pt_label +: {draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_regular {font_size: mod.widgets.MOBILE_MESSAGE_FONT_SIZE}}}}
+            }
+            edited_indicator := LazyView { template: EditedIndicator { visible: true } }
+        }
+        footer_row := View {
+            width: Fit{max: FitBound.Rel{base: Base.Full, factor: 1.0}}
+            height: Fit
+            flow: Flow.Right{wrap: true, row_align: RowAlign.Center}
+            align: Align{y: 0.5}
+            spacing: 6.0
+            wrap_spacing: 4.0
+            reaction_list := mod.widgets.ReactionList {}
+            thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true } }
+            avatar_row := mod.widgets.AvatarRow {}
+            send_status_indicator := mod.widgets.SendStatusIndicator {}
+        }
+    }
+    mod.widgets.MobilePlainMessage = mod.widgets.MessageBase {
+        mobile_bubble: true
+        draw_bg +: {color: mod.widgets.RINX_PAGE mentions_bar_color: mod.widgets.RINX_PAGE mentions_bar_width: 0}
+        body := View {
+            width: Fill height: Fit flow: Right spacing: 10 padding: Inset{left: 12 right: 12 top: 8 bottom: 8}
+            profile := MobileMessageProfile {}
+            content := MobilePlainMessageContent {}
+            View {width: Fill height: 1}
+        }
+    }
+    mod.widgets.MobileOwnPlainMessage = mod.widgets.MessageBase {
+        mobile_bubble: true
+        draw_bg +: {color: mod.widgets.RINX_PAGE mentions_bar_color: mod.widgets.RINX_PAGE mentions_bar_width: 0}
+        body := View {
+            width: Fill height: Fit flow: Right spacing: 10 padding: Inset{left: 12 right: 12 top: 8 bottom: 8}
+            View {width: Fill height: 1}
+            content := MobilePlainMessageContent {
+                align: Align{x: 1}
+                username_view.visible: false
+                bubble +: {draw_bg.color: mod.widgets.RINX_OUTGOING}
+                footer_row +: {align: Align{x: 1.0, y: 0.5}}
+            }
+            profile := MobileMessageProfile {}
+        }
+    }
+    mod.widgets.MobileMessage = mod.widgets.MessageBase {
         mobile_bubble: true
         draw_bg +: {color: mod.widgets.RINX_PAGE mentions_bar_color: mod.widgets.RINX_PAGE mentions_bar_width: 0}
         body := View {
@@ -532,7 +751,7 @@ script_mod! {
             View {width: Fill height: 1}
         }
     }
-    mod.widgets.MobileOwnMessage = mod.widgets.Message {
+    mod.widgets.MobileOwnMessage = mod.widgets.MessageBase {
         mobile_bubble: true
         draw_bg +: {color: mod.widgets.RINX_PAGE mentions_bar_color: mod.widgets.RINX_PAGE mentions_bar_width: 0}
         body := View {
@@ -542,6 +761,7 @@ script_mod! {
                 align: Align{x: 1}
                 username_view.visible: false
                 bubble +: {draw_bg.color: mod.widgets.RINX_OUTGOING}
+                footer_row +: {align: Align{x: 1.0, y: 0.5}}
             }
             profile := MobileMessageProfile {}
         }
@@ -556,9 +776,9 @@ script_mod! {
         margin: Inset{top: 4.5}
         avatar := Avatar {width: 32, height: 32}
         timestamp := Timestamp {margin: Inset{top: 5.9}}
-        tsp_sign_indicator := TspSignIndicator {}
+        tsp_sign_indicator := LazyView { template: TspSignIndicator { visible: true } }
     }
-    mod.widgets.OwnMessage = mod.widgets.Message {
+    mod.widgets.OwnMessage = mod.widgets.MessageBase {
         mobile_bubble: true
         body := View {
             width: Fill height: Fit flow: Right spacing: 10
@@ -576,6 +796,28 @@ script_mod! {
                     }
                     link_preview_view +: {font_size: mod.widgets.MESSAGE_FONT_SIZE}
                 }
+                footer_row +: {align: Align{x: 1.0, y: 0.5}}
+            }
+            profile := OwnMessageProfile {}
+        }
+    }
+    mod.widgets.OwnPlainMessage = mod.widgets.MessageBase {
+        mobile_bubble: true
+        body := View {
+            width: Fill height: Fit flow: Right spacing: 10
+            padding: Inset{top: 0, bottom: 10, left: (1.5 * mod.widgets.RINX_GUTTER), right: (1.5 * mod.widgets.RINX_GUTTER)}
+            View {width: Fill height: 1}
+            content := MobilePlainMessageContent {
+                align: Align{x: 1}
+                margin: Inset{top: 4.5}
+                username_view.visible: false
+                bubble +: {
+                    draw_bg.color: mod.widgets.RINX_OUTGOING
+                    message +: {
+                        plaintext_view +: {pt_label +: {draw_text +: {text_style: theme.font_regular {font_size: mod.widgets.MESSAGE_FONT_SIZE}}}}
+                    }
+                }
+                footer_row +: {align: Align{x: 1.0, y: 0.5}}
             }
             profile := OwnMessageProfile {}
         }
@@ -618,18 +860,23 @@ script_mod! {
                 } }
             }
         }
-        download_section := mod.widgets.MessageDownloadSection {}
-        edited_indicator := EditedIndicator {}
-        mobile_reply_preview := mod.widgets.MobileRepliedToMessage {}
-        View {
-            width: Fill height: Fit flow: Right
+        download_section := DownloadSlot {}
+        edited_indicator := LazyView { template: EditedIndicator { visible: true } }
+        mobile_reply_preview := LazyView { template: mod.widgets.MobileRepliedToMessage { visible: true } }
+        footer_row := View {
+            width: Fit{max: FitBound.Rel{base: Base.Full, factor: 1.0}}
+            height: Fit
+            flow: Flow.Right{wrap: true, row_align: RowAlign.Center}
+            align: Align{y: 0.5}
+            spacing: 6.0
+            wrap_spacing: 4.0
             reaction_list := mod.widgets.ReactionList {}
+            thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true } }
             avatar_row := mod.widgets.AvatarRow {}
             send_status_indicator := mod.widgets.SendStatusIndicator {}
         }
-        thread_root_summary := mod.widgets.ThreadRootSummary {}
     }
-    mod.widgets.MobileImageMessage = mod.widgets.Message {
+    mod.widgets.MobileImageMessage = mod.widgets.MessageBase {
         mobile_media: true
         draw_bg +: {color: mod.widgets.RINX_PAGE mentions_bar_color: mod.widgets.RINX_PAGE mentions_bar_width: 0}
         body := View {
@@ -639,7 +886,7 @@ script_mod! {
             View {width: Fill height: 1}
         }
     }
-    mod.widgets.MobileOwnImageMessage = mod.widgets.Message {
+    mod.widgets.MobileOwnImageMessage = mod.widgets.MessageBase {
         mobile_media: true
         draw_bg +: {color: mod.widgets.RINX_PAGE mentions_bar_color: mod.widgets.RINX_PAGE mentions_bar_width: 0}
         body := View {
@@ -655,11 +902,12 @@ script_mod! {
                         image_view +: { align: Align{x: 1.0} }
                     }
                 }
+                footer_row +: {align: Align{x: 1.0, y: 0.5}}
             }
             profile := MobileMessageProfile {}
         }
     }
-    mod.widgets.OwnImageMessage = mod.widgets.Message {
+    mod.widgets.OwnImageMessage = mod.widgets.MessageBase {
         mobile_media: true
         body := View {
             width: Fill height: Fit flow: Right spacing: 10
@@ -676,6 +924,7 @@ script_mod! {
                         image_view +: { align: Align{x: 1.0} }
                     }
                 }
+                footer_row +: {align: Align{x: 1.0, y: 0.5}}
             }
             profile := OwnMessageProfile {}
         }
@@ -683,11 +932,15 @@ script_mod! {
 
     // The view used for a condensed message that came right after another message
     // from the same sender, and thus doesn't need to display the sender's profile again.
-    mod.widgets.CondensedMessage = mod.widgets.Message {
+    mod.widgets.CondensedMessage = mod.widgets.MessageBase {
         padding: Inset{ top: 2.0, bottom: 2.0 }
-        replied_to_message +: {
-            preview_content +: {
-                margin: Inset{ left: 58, bottom: 5.0 }
+        quote_slot := CardSlot {
+            card := mod.widgets.RepliedToMessage {
+                flow: Down
+                margin: Inset{ bottom: 3, top: 10 }
+                preview_content +: {
+                    margin: Inset{ left: 58, bottom: 5.0 }
+                }
             }
         }
         body := View {
@@ -703,7 +956,7 @@ script_mod! {
                 timestamp := Timestamp {
                     margin: Inset{top: 2.5}
                 }
-                tsp_sign_indicator := TspSignIndicator { }
+                tsp_sign_indicator := LazyView { template: TspSignIndicator { visible: true } }
             }
             content := View {
                 width: Fill,
@@ -714,46 +967,160 @@ script_mod! {
                 username_view := View {
                     visible: false width: Fill height: Fit flow: Right align: Align{y: 0.5} spacing: 5
                     username := Label {width: Fit{max: FitBound.Rel{base: Base.Line, factor: 0.8}} max_lines: 1 text_overflow: Ellipsis draw_text +: {text_style: USERNAME_TEXT_STYLE {} color: (USERNAME_TEXT_COLOR)}}
-                    agent_usage_toggle := mod.widgets.AgentUsage {width: Fit show_details: false}
+                    agent_usage_toggle := UsageToggleSlot {}
                 }
 
                 message := HtmlOrPlaintext { width: Fill{max: mod.widgets.RINX_READING_WIDTH} selectable: true }
-                mini_app_card := mod.widgets.MiniAppCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                forward_card := mod.widgets.ForwardCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_approval_card := mod.widgets.AgentApprovalCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_question_card := mod.widgets.AgentQuestionCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_question_card_1 := mod.widgets.AgentQuestionCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_question_card_2 := mod.widgets.AgentQuestionCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_run_card := mod.widgets.AgentRunCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_run_card_1 := mod.widgets.AgentRunCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_run_card_2 := mod.widgets.AgentRunCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                mini_app_card := MiniAppSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                forward_card := ForwardSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_approval_card := ApprovalSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_question_card := QuestionSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_question_card_1 := QuestionSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_question_card_2 := QuestionSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_run_card := RunSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_run_card_1 := RunSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_run_card_2 := RunSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
                 octos_action_card := mod.widgets.OctosActionCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                gitfab_stage_card := mod.widgets.GitfabStageCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                memory_proposal_card := mod.widgets.MemoryProposalCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                skill_proposal_card := mod.widgets.SkillProposalCard {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                agent_reply := mod.widgets.AgentReply {width: Fill}
-                agent_usage := mod.widgets.AgentUsage {width: Fill{max: mod.widgets.RINX_READING_WIDTH} show_toggle: false}
+                gitfab_stage_card := GitfabSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                memory_proposal_card := MemoryProposalSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                skill_proposal_card := SkillProposalSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                agent_reply := ReplySlot {}
+                agent_usage := UsageSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
                 link_preview_view := mod.widgets.LinkPreview {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                download_section := mod.widgets.MessageDownloadSection {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                edited_indicator := EditedIndicator {}
+                download_section := DownloadSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                edited_indicator := LazyView { template: EditedIndicator { visible: true } }
                 delivery_status := View {
                     width: Fill,
-                    height: Fit
+                    height: Fit,
                     flow: Right,
-                    reaction_list := mod.widgets.ReactionList { }
+                    align: Align{x: 0.0, y: 0.5},
+                    spacing: 8.0,
+                    View {
+                        width: Fill,
+                        height: Fit,
+                        flow: Flow.Right{wrap: true, row_align: RowAlign.Center},
+                        spacing: 6.0,
+                        wrap_spacing: 4.0,
+                        reaction_list := mod.widgets.ReactionList { }
+                        thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true } }
+                    }
                     avatar_row := mod.widgets.AvatarRow {}
                     send_status_indicator := mod.widgets.SendStatusIndicator {}
                 }
-                thread_root_summary := mod.widgets.ThreadRootSummary {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+            }
+        }
+    }
+
+    mod.widgets.CondensedPlainMessage = mod.widgets.MessageBase {
+        padding: Inset{ top: 2.0, bottom: 2.0 }
+        body := View {
+            width: Fill,
+            height: Fit
+            flow: Right,
+            padding: Inset{ top: 0, bottom: 2.5, left: (1.5 * mod.widgets.RINX_GUTTER), right: (1.5 * mod.widgets.RINX_GUTTER) },
+            profile := View {
+                align: Align{x: 0.5, y: 0.0}
+                width: 49.0,
+                height: Fit,
+                flow: Down,
+                timestamp := Timestamp {
+                    margin: Inset{top: 2.5}
+                }
+                tsp_sign_indicator := LazyView { template: TspSignIndicator { visible: true } }
+            }
+            content := View {
+                width: Fill,
+                height: Fit,
+                flow: Down,
+                padding: Inset{ left: 10.0 }
+
+                message := PlaintextOnly { width: Fill{max: mod.widgets.RINX_READING_WIDTH} selectable: true }
+                edited_indicator := LazyView { template: EditedIndicator { visible: true } }
+                delivery_status := View {
+                    width: Fill,
+                    height: Fit,
+                    flow: Right,
+                    align: Align{x: 0.0, y: 0.5},
+                    spacing: 8.0,
+                    View {
+                        width: Fill,
+                        height: Fit,
+                        flow: Flow.Right{wrap: true, row_align: RowAlign.Center},
+                        spacing: 6.0,
+                        wrap_spacing: 4.0,
+                        reaction_list := mod.widgets.ReactionList { }
+                        thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true } }
+                    }
+                    avatar_row := mod.widgets.AvatarRow {}
+                    send_status_indicator := mod.widgets.SendStatusIndicator {}
+                }
             }
         }
     }
 
     // The view used for each static image-based message event in a room's timeline.
     // This excludes stickers and other animated GIFs, video clips, audio clips, etc.
-    mod.widgets.ImageMessage = mod.widgets.Message {
-        body +: {
-            content +: {
+    mod.widgets.ImageMessage = mod.widgets.MessageBase {
+        quote_slot := CardSlot {
+            card := mod.widgets.RepliedToMessage {
+                flow: Down
+                margin: Inset{ bottom: 3, top: 10 }
+                preview_content +: {
+                    margin +: { left: 29 }
+                    padding +: { bottom: 10 }
+                }
+            }
+        }
+        body := View {
+            width: Fill,
+            height: Fit
+            flow: Right,
+            padding: Inset{top: 0, bottom: 10, left: (1.5 * mod.widgets.RINX_GUTTER), right: (1.5 * mod.widgets.RINX_GUTTER)},
+
+            profile := View {
+                align: Align{x: 0.5, y: 0.0}
+                width: 49.0,
+                height: Fit,
+                margin: Inset{top: 4.5, right: 10}
+                flow: Down,
+                avatar := Avatar {
+                    width: 32,
+                    height: 32,
+                }
+                timestamp := Timestamp {
+                    margin: Inset{ top: 5.9 }
+                }
+                tsp_sign_indicator := LazyView { template: TspSignIndicator { visible: true } }
+            }
+
+            content := View {
+                width: Fill,
+                height: Fit
+                flow: Down,
+                padding: 0.0
+
+                username_view := View {
+                    flow: Right,
+                    width: Fill,
+                    height: Fit,
+                    align: Align{y: 0.5} spacing: 5 padding: Inset{top: 8 bottom: 7}
+                    username := Label {
+                        width: Fit{max: FitBound.Rel{base: Base.Line, factor: 0.8}},
+                        flow: Flow.Right { wrap: false },
+                        padding: 0,
+                        margin: 0,
+                        max_lines: 1
+                        text_overflow: Ellipsis
+                        draw_text +: {
+                            text_style: USERNAME_TEXT_STYLE {},
+                            color: (USERNAME_TEXT_COLOR)
+                        }
+                        text: #(crate::i18n::tr("<Username not available>"))
+                    }
+                    agent_badge := mod.widgets.AgentBadge {}
+                    agent_usage_toggle := UsageToggleSlot {}
+                }
+
                 message := View {
                     width: Fill{max: mod.widgets.RINX_READING_WIDTH}, height: Fit,
                     flow: Down,
@@ -770,28 +1137,71 @@ script_mod! {
                         } }
                     }
                 }
-                download_section := mod.widgets.MessageDownloadSection {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                edited_indicator := EditedIndicator {}
+                download_section := DownloadSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                edited_indicator := LazyView { template: EditedIndicator { visible: true } }
                 delivery_status := View {
                     width: Fill,
                     height: Fit,
                     flow: Right,
-                    reaction_list := mod.widgets.ReactionList { }
+                    align: Align{x: 0.0, y: 0.5},
+                    spacing: 8.0,
+                    View {
+                        width: Fill,
+                        height: Fit,
+                        flow: Flow.Right{wrap: true, row_align: RowAlign.Center},
+                        spacing: 6.0,
+                        wrap_spacing: 4.0,
+                        reaction_list := mod.widgets.ReactionList { }
+                        thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true } }
+                    }
                     avatar_row := mod.widgets.AvatarRow {}
                     send_status_indicator := mod.widgets.SendStatusIndicator {}
                 }
-                thread_root_summary := mod.widgets.ThreadRootSummary {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
             }
-
         }
     }
 
     // The view used for a condensed image message that came right after another message
     // from the same sender, and thus doesn't need to display the sender's profile again.
     // This excludes stickers and other animated GIFs, video clips, audio clips, etc.
-    mod.widgets.CondensedImageMessage = mod.widgets.CondensedMessage {
-        body +: {
-            content +: {
+    mod.widgets.CondensedImageMessage = mod.widgets.MessageBase {
+        padding: Inset{ top: 2.0, bottom: 2.0 }
+        quote_slot := CardSlot {
+            card := mod.widgets.RepliedToMessage {
+                flow: Down
+                margin: Inset{ bottom: 3, top: 10 }
+                preview_content +: {
+                    margin: Inset{ left: 58, bottom: 5.0 }
+                }
+            }
+        }
+        body := View {
+            width: Fill,
+            height: Fit
+            flow: Right,
+            padding: Inset{ top: 0, bottom: 2.5, left: (1.5 * mod.widgets.RINX_GUTTER), right: (1.5 * mod.widgets.RINX_GUTTER) },
+            profile := View {
+                align: Align{x: 0.5, y: 0.0}
+                width: 49.0,
+                height: Fit,
+                flow: Down,
+                timestamp := Timestamp {
+                    margin: Inset{top: 2.5}
+                }
+                tsp_sign_indicator := LazyView { template: TspSignIndicator { visible: true } }
+            }
+            content := View {
+                width: Fill,
+                height: Fit,
+                flow: Down,
+                padding: Inset{ left: 10.0 }
+
+                username_view := View {
+                    visible: false width: Fill height: Fit flow: Right align: Align{y: 0.5} spacing: 5
+                    username := Label {width: Fit{max: FitBound.Rel{base: Base.Line, factor: 0.8}} max_lines: 1 text_overflow: Ellipsis draw_text +: {text_style: USERNAME_TEXT_STYLE {} color: (USERNAME_TEXT_COLOR)}}
+                    agent_usage_toggle := UsageToggleSlot {}
+                }
+
                 message := View {
                     width: Fill{max: mod.widgets.RINX_READING_WIDTH}, height: Fit,
                     flow: Down,
@@ -808,17 +1218,26 @@ script_mod! {
                         } }
                     }
                 }
-                download_section := mod.widgets.MessageDownloadSection {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
-                edited_indicator := EditedIndicator {}
+                download_section := DownloadSlot {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
+                edited_indicator := LazyView { template: EditedIndicator { visible: true } }
                 delivery_status := View {
                     width: Fill,
                     height: Fit,
                     flow: Right,
-                    reaction_list := mod.widgets.ReactionList { }
+                    align: Align{x: 0.0, y: 0.5},
+                    spacing: 8.0,
+                    View {
+                        width: Fill,
+                        height: Fit,
+                        flow: Flow.Right{wrap: true, row_align: RowAlign.Center},
+                        spacing: 6.0,
+                        wrap_spacing: 4.0,
+                        reaction_list := mod.widgets.ReactionList { }
+                        thread_root_summary := LazyView { template: mod.widgets.ThreadRootSummary { visible: true } }
+                    }
                     avatar_row := mod.widgets.AvatarRow {}
                     send_status_indicator := mod.widgets.SendStatusIndicator {}
                 }
-                thread_root_summary := mod.widgets.ThreadRootSummary {width: Fill{max: mod.widgets.RINX_READING_WIDTH}}
             }
         }
     }
@@ -830,33 +1249,130 @@ script_mod! {
         width: Fill,
         height: Fit,
         flow: Down,
-        margin: Inset{ top: 4.0, bottom: 4.0}
-        padding: Inset{ top: 1.0, bottom: 1.0, right: 10.0 }
+        margin: Inset{ top: 3.0, bottom: 3.0 }
+        padding: Inset{ top: 1.0, bottom: 1.0 }
         spacing: 0.0
         cursor: MouseCursor.Default
 
-        system_updates := RinxButton {visible: false width: Fill height: 36 margin: Inset{left: 12 right: 12}}
+        system_updates_row := View {
+            visible: false
+            width: Fill
+            height: Fit
+            flow: Flow.Right{wrap: false, row_align: RowAlign.Top}
+            align: Align{x: 0.0, y: 0.5}
+            padding: Inset{
+                left: (1.5 * mod.widgets.RINX_GUTTER + 8.5),
+                right: (1.5 * mod.widgets.RINX_GUTTER + 8.5),
+                top: 2.0,
+                bottom: 2.0,
+            }
+            spacing: 8.0
+
+            system_updates_avatars := mod.widgets.AvatarRow {
+                visible: false
+                always_show: true
+                max_visible: 5
+                margin: Inset{ top: 0.0, bottom: 0.0, left: 0.0, right: 2.0 }
+            }
+
+            system_updates_summary := Label {
+                width: Fill
+                height: Fit
+                flow: Flow.Right{wrap: true}
+                margin: 0
+                padding: Inset{ top: 2.0, bottom: 2.0, left: 0.0, right: 0.0 }
+                draw_text +: {
+                    ink_centered: false
+                    text_style: SMALL_STATE_TEXT_STYLE {
+                        font_size: mod.widgets.RINX_META_SIZE,
+                        line_spacing: 1.2,
+                    }
+                    color: mod.widgets.RINX_MUTED
+                }
+                text: ""
+            }
+
+            system_updates_spacer := View {
+                visible: false
+                width: Fill
+                height: 1.0
+            }
+
+            system_updates := mod.widgets.RinxFocusButton {
+                visible: false
+                width: Fit
+                height: Fit
+                min_height: 0
+                grab_key_focus: false
+                margin: Inset{ left: 6.0, right: 0.0, top: 0.0, bottom: 0.0 }
+                padding: Inset{ left: 0.0, right: 0.0, top: 2.0, bottom: 2.0 }
+                spacing: 0.0
+                icon_walk: Walk{width: 0.0, height: 0.0}
+                icon_end_walk: Walk{width: 0.0, height: 0.0}
+                label_walk: Walk{width: Fit, height: Fit}
+                draw_bg +: {
+                    color: #0000
+                    color_focus: #0000
+                    color_hover: #0000
+                    color_down: #0000
+                    color_2: vec4(-1., -1., -1., -1.)
+                    border_size: 0.0
+                    border_radius: 0.0
+                    underline_color: uniform(mod.widgets.RINX_INK)
+                    underline_color_hover: uniform(mod.widgets.RINX_ACCENT)
+                    pixel: fn() {
+                        let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                        let uy = self.rect_size.y - 1.5
+                        sdf.rect(0.0, uy, self.rect_size.x, 1.0)
+                        let line_col = self.underline_color.mix(
+                            self.underline_color_hover,
+                            max(self.hover, self.down)
+                        )
+                        sdf.fill(line_col)
+                        return sdf.result
+                    }
+                }
+                draw_text +: {
+                    ink_centered: false
+                    color: mod.widgets.RINX_INK
+                    color_hover: mod.widgets.RINX_ACCENT
+                    color_down: mod.widgets.RINX_ACCENT
+                    color_focus: mod.widgets.RINX_INK
+                    text_style: theme.font_bold {
+                        font_size: mod.widgets.RINX_META_SIZE,
+                        line_spacing: 1.2,
+                    }
+                }
+                text: #(crate::i18n::tr("expand")) i18n_text: "expand"
+            }
+        }
 
         body := View {
             width: Fill,
             height: Fit
             flow: Right,
-            padding: Inset{ left: 7.0, top: 2.0, bottom: 2.0 }
-            spacing: 5.0
+            align: Align{x: 0.0, y: 0.5}
+            padding: Inset{
+                left: (1.5 * mod.widgets.RINX_GUTTER + 8.5),
+                right: (1.5 * mod.widgets.RINX_GUTTER + 8.5),
+                top: 2.0,
+                bottom: 2.0,
+            }
+            spacing: 6.0
 
             left_container := View {
-                align: Align{x: 0.5, y: 0}
-                width: 70.0,
+                align: Align{x: 0.0, y: 0.5}
+                width: 34.0,
                 height: Fit
 
                 timestamp := Timestamp {
-                    margin: Inset{top: 3}
+                    margin: 0
                 }
             }
 
             avatar := Avatar {
-                width: 19.,
-                height: 19.,
+                width: 18.,
+                height: 18.,
                 margin: 0
 
                 text_view +: {
@@ -872,8 +1388,8 @@ script_mod! {
             // All other small state events will not show this button.
             invite_user_button := RobrixPositiveIconButton {
                 visible: false
-                margin: Inset{ top: -1.5, left: 2, right: 2}
-                padding: Inset{top: 4, bottom: 4, left: 9, right: 9}
+                margin: Inset{ top: 0.0, left: 2, right: 2}
+                padding: Inset{top: 3, bottom: 3, left: 9, right: 9}
                 draw_bg +: {
                     border_size: 0.75
                 }
@@ -887,30 +1403,45 @@ script_mod! {
                 width: Fill,
                 height: Fit
                 flow: Flow.Right{wrap: true},
-                margin: Inset{top: 2.5}
+                margin: 0
                 padding: Inset{ top: 0.0, bottom: 0.0, left: 0.0, right: 0.0 }
                 draw_text +: {
+                    ink_centered: false,
                     text_style: SMALL_STATE_TEXT_STYLE {},
                     color: (SMALL_STATE_TEXT_COLOR)
                 }
                 text: ""
             }
 
-            avatar_row := mod.widgets.AvatarRow {}
+            avatar_row := mod.widgets.AvatarRow {
+                margin: 0
+            }
         }
     }
 
 
     mod.widgets.MobileStateEvent = mod.widgets.SmallStateEvent {
-        padding: Inset{left: 28 right: 28 top: 3 bottom: 3}
+        padding: Inset{ top: 3.0, bottom: 3.0 }
+        system_updates_row +: {
+            padding: Inset{ left: 16.0, right: 16.0, top: 2.0, bottom: 2.0 }
+        }
         body +: {
-            padding: 0
+            flow: Down
+            align: Align{x: 0.5, y: 0.0}
+            padding: Inset{ left: 24.0, right: 24.0, top: 0.0, bottom: 0.0 }
+            spacing: 4.0
             left_container.visible: false
             avatar.visible: false
+            invite_user_button +: {
+                margin: Inset{ top: 4.0, bottom: 2.0 }
+            }
             content +: {
-                align: Align{x: 0.5 y: 0.5}
+                align: Align{x: 0.5, y: 0.5}
                 margin: 0
                 draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: (9 * mod.widgets.RINX_TEXT_SCALE)}}
+            }
+            avatar_row +: {
+                margin: Inset{ top: 2.0, right: 0.0 }
             }
         }
     }
@@ -932,7 +1463,7 @@ script_mod! {
             padding: Inset{left: 7.0, right: 7.0}
             draw_text +: {
                 text_style: TEXT_SUB {},
-                color: (COLOR_DIVIDER_DARK)
+                color: mod.widgets.RINX_MUTED
             }
             text: #(crate::i18n::tr("<date>"))
         }
@@ -959,10 +1490,15 @@ script_mod! {
 
     mod.widgets.MobileDateDivider = mod.widgets.DateDivider {
         left_line.visible: false right_line.visible: false
-        padding: 6
+        padding: Inset{ left: 16.0, right: 16.0, top: 6.0, bottom: 6.0 }
         date +: {draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular {font_size: (9 * mod.widgets.RINX_TEXT_SCALE)}}}
     }
-    mod.widgets.MobileReadMarker = mod.widgets.MobileDateDivider {date.text: #(crate::i18n::tr("New Messages")) date.i18n_text: "New Messages"}
+    mod.widgets.MobileReadMarker = mod.widgets.MobileDateDivider {
+        date +: {
+            text: #(crate::i18n::tr("New Messages")) i18n_text: "New Messages"
+            draw_text +: {color: mod.widgets.COLOR_READ_MARKER}
+        }
+    }
 
 
     // The top space is used to display a loading message while the room is being paginated.
@@ -1010,30 +1546,32 @@ script_mod! {
             emit_scroll_actions: false,
             // Prefetch older history shortly before the user actually hits the top.
             reached_start_margin: 2,
-            // A message row is expensive to build (its cards, its text). The rows near the
-            // view stay alive, so reading back and forth does not build each one again.
-            keep_invisible_rows: 30,
-            // TODO: enable `reuse_items: true` once Makepad's Html/TextFlow widget
-            //   properly resets all internal state during `script_apply(Reload)`.
-            //   Currently, stale TextFlow layout state (particularly related to
-            //   list items) leaks through when a widget is recycled, causing
-            //   excessive whitespace in HTML messages with `<ul>`/`<ol>` lists.
+            // Recycle scrolled-out message rows instead of tearing down and rebuilding
+            // widget trees from ScriptVm; HtmlOrPlaintext::on_after_reload / reset_for_recycle
+            // and Message::on_after_reload clear all transient TextFlow and layout state.
+            reuse_items: true,
 
             // Below, we must place all of the possible templates (views) that can be used in the portal list.
             MobileMessage := mod.widgets.MobileMessage {}
+            MobilePlainMessage := mod.widgets.MobilePlainMessage {}
             MobileOwnMessage := mod.widgets.MobileOwnMessage {}
+            MobileOwnPlainMessage := mod.widgets.MobileOwnPlainMessage {}
             MobileMiniAppMessage := mod.widgets.MobileMiniAppMessage {}
             MobileOwnMiniAppMessage := mod.widgets.MobileOwnMiniAppMessage {}
             MiniAppMessage := mod.widgets.MiniAppMessage {}
             MobileImageMessage := mod.widgets.MobileImageMessage {}
             MobileOwnImageMessage := mod.widgets.MobileOwnImageMessage {}
             OwnMessage := mod.widgets.OwnMessage {}
+            OwnPlainMessage := mod.widgets.OwnPlainMessage {}
             OwnMiniAppMessage := mod.widgets.OwnMiniAppMessage {}
             OwnImageMessage := mod.widgets.OwnImageMessage {}
             Message := mod.widgets.Message {}
+            PlainMessage := mod.widgets.PlainMessage {}
             CondensedMessage := mod.widgets.CondensedMessage {}
+            CondensedPlainMessage := mod.widgets.CondensedPlainMessage {}
             ImageMessage := mod.widgets.ImageMessage {}
             CondensedImageMessage := mod.widgets.CondensedImageMessage {}
+            PollCard := mod.widgets.PollCard {}
             SmallStateEvent := mod.widgets.SmallStateEvent {}
             MobileStateEvent := mod.widgets.MobileStateEvent {}
             Empty := mod.widgets.Empty {}
@@ -1050,6 +1588,7 @@ script_mod! {
 
 
     mod.widgets.RoomScreen = #(RoomScreen::register_widget(vm)) {
+        new_batch: true
         width: Fill, height: Fill,
         cursor: MouseCursor.Default,
         flow: Down,
@@ -1105,7 +1644,7 @@ script_mod! {
                 }
                 desktop_chat_info_button := RinxRoomInfoToggleButton {}
             }
-            LineH { draw_bg.color: #x00000014 }
+            LineH { height: 1.0 draw_bg.color: mod.widgets.RINX_BORDER }
         }
 
         // Persistent widgets drawn as the final timeline row, not header children.
@@ -1133,6 +1672,9 @@ script_mod! {
                 width: Fill, height: Fill,
                 flow: Down,
 
+                room_call_banner := mod.widgets.RoomCallBanner {}
+                pinned_messages_bar := mod.widgets.PinnedMessagesBar {}
+
                 // First, display the timeline of all messages/events.
                 timeline := mod.widgets.Timeline { }
 
@@ -1157,7 +1699,10 @@ script_mod! {
             // stay in view. Its cursor keeps presses off the timeline. A member's profile
             // and the panes after it lie on top of it.
             history_overlay := View {visible: false width: Fill height: Fill cursor: MouseCursor.Default
-                history_panel := RoomHistoryPanel {padding: Inset{top: 0 bottom: 0}}
+                history_pages := PageFlip {
+                    width: Fill height: Fill lazy_init: true active_page: @history_panel
+                    history_panel := RoomHistoryPanel {padding: Inset{top: 0 bottom: 0}}
+                }
             }
 
             // The user profile sliding pane should be displayed on top of other "static" subviews
@@ -1195,12 +1740,20 @@ script_mod! {
                 }
                 desktop_chat_info_panel := SolidView {visible: false width: 280 height: Fill flow: Right draw_bg.color: mod.widgets.RINX_BORDER
                     View {width: 1 height: Fill}
-                    desktop_chat_info_card := View {width: Fill height: Fill desktop_chat_info := MobileChatInfo {history_in_room: true summary.summary_details.visible: false}}
+                    desktop_chat_info_card := View {width: Fill height: Fill
+                        info_pages := PageFlip {
+                            width: Fill height: Fill lazy_init: true active_page: @desktop_chat_info
+                            desktop_chat_info := MobileChatInfo {history_in_room: true summary.summary_details.visible: false}
+                        }
+                    }
                 }
             }
             compact_chat_info_panel := View {visible: false width: Fill height: Fill flow: Right align: Align{x: 1.0}
                 compact_chat_info_card := SolidView {width: 280 height: Fill draw_bg.color: mod.widgets.RINX_SURFACE
-                    compact_chat_info := MobileChatInfo {history_in_room: true summary.summary_details.visible: false}
+                    info_pages := PageFlip {
+                        width: Fill height: Fill lazy_init: true active_page: @compact_chat_info
+                        compact_chat_info := MobileChatInfo {history_in_room: true summary.summary_details.visible: false}
+                    }
                 }
             }
         }
@@ -1571,12 +2124,36 @@ pub(crate) fn index_of_event(
         .map(|position| max_idx.saturating_sub(position).saturating_sub(1))
 }
 
+fn invalidate_cards(
+    change: &crate::hagency::CardChange, room: &RoomId, drawn: &mut RangeSet<usize>,
+    locate: impl Fn(&str) -> Option<usize>,
+) -> bool {
+    if !change.matches(room) { return false; }
+    if change.events.is_empty() {
+        drawn.clear();
+        return true;
+    }
+    let mut found = false;
+    for index in change.events.iter().filter_map(|id| locate(id)) {
+        drawn.remove(index..index + 1);
+        found = true;
+    }
+    found
+}
+
 /// The main widget that displays a single Matrix room.
 #[derive(Script, Widget)]
 pub struct RoomScreen {
     #[find] #[deref] view: View,
     #[find] #[live] agent_status: WidgetRef,
     #[rust] agent_status_drawn: bool,
+    #[rust] pending_media_timer: Timer,
+    #[rust] notice_selected: Option<bool>,
+    #[rust] dock_hidden_since: Option<std::time::Instant>,
+    #[rust] typing_state: super::agent_typing::State,
+    #[rust] typing_timer: Timer,
+    #[rust] typing_enabled: bool,
+    #[rust] notice_session: Option<(u64, u64, bool)>,
 
     /// The name and ID of the currently-shown room, if any.
     #[rust] room_name_id: Option<RoomNameId>,
@@ -1637,7 +2214,14 @@ impl Drop for RoomScreen {
 }
 
 impl ScriptHook for RoomScreen {
-    fn on_after_apply(&mut self, _: &mut ScriptVm, _: &Apply, _: &mut Scope, _: ScriptValue) {
+    fn on_after_apply(&mut self, vm: &mut ScriptVm, apply: &Apply, _: &mut Scope, _: ScriptValue) {
+        if matches!(apply, Apply::Rebake | Apply::ScriptReapply) {
+            if let Some(state) = self.tl_state.as_mut() {
+                state.content_drawn_since_last_update.clear();
+                state.profile_drawn_since_last_update.clear();
+            }
+            vm.with_cx_mut(|cx| self.view.redraw_self(cx));
+        }
         // An apply (first build, theme change) puts the information toggle's icon back to its
         // declared look; the next layout gives it the current one again.
         self.chat_info_icon_open = None;
@@ -1691,20 +2275,98 @@ impl Widget for RoomScreen {
         if self.handle_room_restore(cx, event, _scope) {
             return;
         }
+        // Normal completions signal the timeline immediately. Also recover
+        // when the worker was cancelled or the sender was replaced.
+        if self.pending_media_timer.is_event(event).is_some() {
+            self.pending_media_timer = Timer::empty();
+            if let Some(tl) = self.tl_state.as_mut() {
+                if tl.media_cache.settle_rows(&mut tl.content_drawn_since_last_update)
+                    | tl.link_preview_cache.settle_rows(&mut tl.content_drawn_since_last_update)
+                {
+                    self.view.redraw(cx);
+                }
+                if tl.media_cache.rows.pending() || tl.link_preview_cache.rows.pending() {
+                    self.pending_media_timer = cx.start_timeout(5.0);
+                }
+            }
+        }
         let had_agent_status = self.has_agent_status(cx);
         let notice=self.agent_status.agent_runtime_notice(cx,ids!(agent_runtime_notice));
-        if let Some(app)=_scope.data.get::<crate::app::AppState>() {
-            let selected=app.selected_room.as_ref().is_some_and(|r|Some(r.room_id())==self.room_name_id.as_ref().map(|r|r.room_id()))
-                && matches!(app.selected_tab,crate::home::navigation_tab_bar::SelectedTab::Home | crate::home::navigation_tab_bar::SelectedTab::Space {..});
-            notice.set_active(cx,selected);
-            self.agent_status.shared_permission_notice(cx,ids!(shared_permission_notice)).set_active(cx,selected);
-            if !selected {self.agent_status_drawn = false;}
+        let permissions=self.agent_status.shared_permission_notice(cx,ids!(shared_permission_notice));
+        let selected=_scope.data.get::<crate::app::AppState>().map_or(self.notice_selected.unwrap_or(true),|app|
+            app.selected_room.as_ref().is_some_and(|r|Some(r.room_id())==self.room_name_id.as_ref().map(|r|r.room_id()))
+                && matches!(app.selected_tab,crate::home::navigation_tab_bar::SelectedTab::Home | crate::home::navigation_tab_bar::SelectedTab::Space {..}));
+        self.notice_selected=Some(selected);
+        let session=(crate::account_session::epoch(),crate::sliding_sync::client_revision(),crate::sliding_sync::token_expired() || crate::sliding_sync::account_changing());
+        let typing_selected = selected && !session.2 && self.dock_hidden_since.is_none()
+            && !crate::account_session::is_closing()
+            && !crate::logout::logout_state_machine::is_logout_in_progress()
+            && (self.tl_state.is_none() || self.timeline_epoch == session.0)
+            && !matches!(event, Event::Background | Event::Shutdown)
+            && _scope.data.get::<crate::app::AppState>().map_or(self.typing_enabled || self.notice_session.is_none(), |app|
+                match (&app.selected_room, &self.timeline_kind) {
+                    (Some(SelectedRoom::JoinedRoom {..}), Some(TimelineKind::MainRoom {..})) => true,
+                    (Some(SelectedRoom::Thread {thread_root_event_id, ..}), Some(kind)) =>
+                        kind.thread_root_event_id() == Some(thread_root_event_id),
+                    _ => false,
+                });
+        let typing_opened = typing_selected && (!self.typing_enabled || self.notice_session != Some(session));
+        if (self.typing_enabled && !typing_selected) || self.notice_session != Some(session) {
+            self.clear_typing(cx);
+        }
+        self.typing_enabled = typing_selected;
+        if !selected || self.notice_session!=Some(session) {
+            notice.set_active(cx,false);
+            permissions.set_active(cx,false);
+            self.agent_status_drawn=false;
+        }
+        if selected && self.notice_session!=Some(session) {
+            let room=self.room_name_id.as_ref().map(|r|r.room_id().as_str()).unwrap_or("");
+            let thread=self.timeline_kind.as_ref().and_then(|k|k.thread_root_event_id()).map(|id|id.as_str()).unwrap_or("");
+            notice.set_room(cx,room);
+            permissions.set_room(cx,room,thread);
+            self.notice_session=Some(session);
+        }
+        if selected {
+            notice.set_active(cx,true);
+            permissions.set_active(cx,true);
         }
         // Continue polling while scrolled into history, but do not let stale
         // off-screen hit areas receive input. MouseUp still releases capture.
         if self.agent_status_drawn || !event.requires_visibility() {
             notice.handle_event(cx,event,&mut Scope::empty());
             self.agent_status.shared_permission_notice(cx,ids!(shared_permission_notice)).handle_event(cx,event,&mut Scope::empty());
+        }
+        if self.typing_enabled {
+            let mut observe = typing_opened;
+            let mut status_changed = false;
+            if let Event::Actions(actions) = event {
+                for action in actions {
+                    status_changed |= action.downcast_ref::<super::shared_permission_notice::PermissionResult>().is_some()
+                        || action.downcast_ref::<crate::hagency::pending_questions::PendingQuestionsChanged>().is_some()
+                        || action.downcast_ref::<crate::hagency::resend_offers::ResendOffersChanged>().is_some();
+                    if let Some(sent) = action.downcast_ref::<super::agent_typing::Sent>()
+                        && sent.screen == self.widget_uid() && sent.epoch == session.0
+                        && Some(&sent.kind) == self.timeline_kind.as_ref() {
+                        self.typing_state.sent(sent, std::time::Instant::now());
+                        permissions.expedite(cx);
+                        observe = true;
+                    }
+                    if let Some(queued) = action.downcast_ref::<super::agent_typing::Queued>() {
+                        observe |= self.typing_state.queued(queued);
+                    }
+                }
+            }
+            if observe {
+                self.observe_typing();
+            }
+            if self.typing_timer.is_event(event).is_some() {
+                self.typing_state.renew();
+                status_changed = true;
+            }
+            if observe || status_changed {
+                self.refresh_typing(cx);
+            }
         }
         if had_agent_status != self.has_agent_status(cx) {
             self.view.redraw(cx);
@@ -1909,6 +2571,7 @@ impl Widget for RoomScreen {
                             mxc_uri,
                             texture,
                             index,
+                            &portal_list,
                         );
                         continue;
                     }
@@ -1983,7 +2646,9 @@ impl Widget for RoomScreen {
                     }
                 }
 
-                if matches!(action.downcast_ref::<crate::agent_access::AgentAccessAction>(), Some(crate::agent_access::AgentAccessAction::Changed)) {
+                if let Some(crate::agent_access::AgentAccessAction::Changed(room)) = action.downcast_ref::<crate::agent_access::AgentAccessAction>()
+                    && (room.is_none() || room.as_ref() == self.room_id())
+                {
                     if let Some(tl)=self.tl_state.as_mut() {tl.profile_drawn_since_last_update.clear();tl.content_drawn_since_last_update.clear();}
                     self.view.redraw(cx);
                 }
@@ -2011,16 +2676,20 @@ impl Widget for RoomScreen {
                 // Shared-execution requests and Agent questions arrive and resolve
                 // outside the timeline: re-populate so their cards appear, update and
                 // disappear in place.
-                if action.downcast_ref::<crate::hagency::pending_approvals::PendingApprovalsChanged>().is_some()
-                    || action.downcast_ref::<crate::hagency::pending_approvals::PendingApprovalDecided>().is_some()
-                    || action.downcast_ref::<crate::hagency::pending_questions::PendingQuestionsChanged>().is_some()
-                    || action.downcast_ref::<crate::hagency::resend_offers::ResendOffersChanged>().is_some()
-                    || action.downcast_ref::<crate::sliding_sync::SendAgainFailed>().is_some()
+                let failed = action.downcast_ref::<crate::sliding_sync::SendAgainFailed>()
+                    .map(|a| crate::hagency::CardChange::message(a.room_id.as_str(), a.event_id.as_str(), ""));
+                let change = action.downcast_ref::<crate::hagency::pending_approvals::PendingApprovalsChanged>().map(|a| &a.0)
+                    .or_else(|| action.downcast_ref::<crate::hagency::pending_approvals::PendingApprovalDecided>().map(|a| &a.change))
+                    .or_else(|| action.downcast_ref::<crate::hagency::pending_questions::PendingQuestionsChanged>().map(|a| &a.0))
+                    .or_else(|| action.downcast_ref::<crate::hagency::resend_offers::ResendOffersChanged>().map(|a| &a.0))
+                    .or(failed.as_ref());
+                if let Some(change) = change && let Some(tl) = self.tl_state.as_mut()
+                    && invalidate_cards(change, tl.kind.room_id(), &mut tl.content_drawn_since_last_update, |id| {
+                        let event = <&EventId>::try_from(id).ok()?;
+                        index_of_event(&tl.items, event, tl.items.len(), tl.items.len())
+                    })
                 {
-                    if let Some(tl) = self.tl_state.as_mut() {
-                        tl.content_drawn_since_last_update.clear();
-                        self.view.redraw(cx);
-                    }
+                    self.view.redraw(cx);
                 }
                 // Handle the outcome of sending an agent-chat approval verdict.
                 #[cfg(feature = "agent_chat")]
@@ -2089,6 +2758,19 @@ impl Widget for RoomScreen {
                     continue;
                 }
 
+                if let Some(discovered) = action.downcast_ref::<call_link::CallLinkDiscovered>()
+                    && !discovered.homeserver.is_empty()
+                {
+                    self.update_desktop_chat_header(cx);
+                    if let Some(room_id) = self.room_id() {
+                        use super::room_call_banner::RoomCallBannerWidgetExt;
+                        self.view
+                            .room_call_banner(cx, ids!(room_call_banner))
+                            .set_preferred_call_url(call_link::room_call_url(Some(room_id.as_ref())));
+                    }
+                    self.view.redraw(cx);
+                }
+
                 // Handle the highlight animation for a message.
                 let Some(tl) = self.tl_state.as_mut() else { continue };
                 if let MessageHighlightAnimationState::Pending { item_id } = tl.message_highlight_animation_state {
@@ -2111,13 +2793,6 @@ impl Widget for RoomScreen {
 
         if let Event::Signal = event {
             self.process_timeline_updates(cx, &portal_list);
-
-            // Ideally we would do this elsewhere on the main thread, because it's not room-specific,
-            // but it doesn't hurt to do it here.
-            // TODO: move this up a layer to something higher in the UI tree,
-            //       and wrap it in a `if let Event::Signal` conditional.
-            user_profile_cache::process_user_profile_updates(cx);
-            avatar_cache::process_avatar_updates(cx);
         }
 
         if self.tl_state.is_some() && !matches!(event, Event::Draw(_)) {
@@ -2174,12 +2849,27 @@ impl Widget for RoomScreen {
         let mut handled_disclosures = HashSet::new();
         for (index, wr) in disclosure_rows {
             if !handled_disclosures.insert(index) { continue; }
-            if wr.button(cx, ids!(system_updates)).clicked(&actions_generated_within_this_room_screen) {
+            let toggle = wr.button(cx, ids!(system_updates));
+            if toggle.clicked(&actions_generated_within_this_room_screen) {
+                toggle.reset_hover(cx);
                 if let Some(tl) = self.tl_state.as_mut() {
+                    let cleared_through = super::chat_actions::cleared_through(tl.kind.room_id());
+                    tl.refresh_system_update_groups(cleared_through);
+                    let group_range = tl
+                        .system_update_groups
+                        .as_ref()
+                        .and_then(|groups| groups.group_at(index))
+                        .map(|group| group.range.clone());
                     if let Some(event) = tl.items.get(index).and_then(|item| item.as_event()) {
                         let id = event.identifier();
-                        if !tl.expanded_system_updates.remove(&id) { tl.expanded_system_updates.insert(id); }
+                        if !tl.expanded_system_updates.remove(&id) {
+                            tl.expanded_system_updates.insert(id);
+                        }
                         tl.system_update_groups = None;
+                        if let Some(range) = group_range {
+                            tl.content_drawn_since_last_update.remove(range.clone());
+                            tl.profile_drawn_since_last_update.remove(range);
+                        }
                     }
                 }
                 self.relayout_redraws_left = 12;
@@ -2201,6 +2891,42 @@ impl Widget for RoomScreen {
                     self.handle_room_input_popup_menu_action(cx, room_popup_menu_action);
                     return false;
                 }
+            }
+            match action.as_widget_action().cast() {
+                RoomInputPopupMenuPollAction::CreatePoll => {
+                    if let Some(room_id) = self.room_id().cloned() {
+                        cx.action(CreatePollModalAction::Open(room_id));
+                    }
+                    return false;
+                }
+                RoomInputPopupMenuPollAction::StartCall => {
+                    if let Some(room) = self.room_name_id.as_ref() {
+                        let call_url = call_link::room_call_url_or_default(room.room_id());
+                        cx.action(super::call_window::CallWindowAction::Join {
+                            room_id: room.room_id().clone(),
+                            room_name: room.display().into_owned(),
+                            call_url,
+                            with_video: false,
+                        });
+                    }
+                    return false;
+                }
+                RoomInputPopupMenuPollAction::None => {}
+            }
+            if let PinnedMessagesBarAction::JumpToEvent { room_id, event_id } =
+                action.as_widget_action().cast()
+            {
+                if self.room_id() == Some(&room_id) {
+                    self.jump_to_event(
+                        cx,
+                        &event_id,
+                        None,
+                        crate::i18n::tr("pinned message").to_owned(),
+                        &portal_list,
+                        &loading_pane,
+                    );
+                }
+                return false;
             }
 
             // Handle the action that requests to show the user profile sliding pane.
@@ -2278,8 +3004,6 @@ impl Widget for RoomScreen {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        self.agent_status.agent_runtime_notice(cx,ids!(agent_runtime_notice)).set_room(cx,self.room_name_id.as_ref().map(|r|r.room_id().as_str()).unwrap_or(""));
-        self.agent_status.shared_permission_notice(cx,ids!(shared_permission_notice)).set_room(cx,self.room_name_id.as_ref().map(|r|r.room_id().as_str()).unwrap_or(""),self.timeline_kind.as_ref().and_then(|k|k.thread_root_event_id()).map(|id|id.as_str()).unwrap_or(""));
         self.update_desktop_chat_header(cx);
         let available = cx.peek_walk_turtle(walk).size.x;
         self.layout_desktop_chat_info(cx, available);
@@ -2362,6 +3086,18 @@ impl Widget for RoomScreen {
                     }
                     let group_header = system_group.filter(|group| group.range.start == tl_idx)
                         .map(|group| (group.range.len(), group.expanded));
+                    let group_presentation = system_group
+                        .filter(|group| group.range.start == tl_idx)
+                        .map(|group| {
+                            build_system_update_group_presentation(
+                                cx,
+                                &tl_state.kind,
+                                tl_items,
+                                group.range.clone(),
+                                group.expanded,
+                            )
+                        });
+                    let group_summary_label = group_presentation.as_ref().map(|(label, _)| label.clone());
 
                     // Determine whether this item's content and profile have been drawn since the last update.
                     // Pass this state to each of the `populate_*` functions so they can attempt to re-use
@@ -2393,7 +3129,9 @@ impl Widget for RoomScreen {
                                             let root_reactions = tl_state.thread_root_reactions.as_ref()
                                                 .filter(|_| is_thread_root)
                                                 .map(|live| crate::home::thread_root_reactions::merged(live, event_tl_item.reactions()));
-                                            populate_message_view(
+                                            tl_state.media_cache.rows.row = Some(tl_idx);
+                                            tl_state.link_preview_cache.rows.row = Some(tl_idx);
+                                            let populated = populate_message_view(
                                                 cx,
                                                 list,
                                                 item_id,
@@ -2403,6 +3141,8 @@ impl Widget for RoomScreen {
                                                 prev_event,
                                                 &mut tl_state.media_cache,
                                                 &mut tl_state.link_preview_cache,
+                                                timeline_item,
+                                                &mut tl_state.parsed_cards,
                                                 &tl_state.fetched_thread_summaries,
                                                 &mut tl_state.pending_thread_summary_fetches,
                                                 &tl_state.user_power,
@@ -2418,20 +3158,23 @@ impl Widget for RoomScreen {
                                                 item_drawn_status,
                                                 room_screen_widget_uid,
                                                 root_reactions.as_ref(),
-                                            )
+                                            );
+                                            tl_state.media_cache.rows.row = None;
+                                            tl_state.link_preview_cache.rows.row = None;
+                                            if self.pending_media_timer.is_empty()
+                                                && (tl_state.media_cache.rows.pending() || tl_state.link_preview_cache.rows.pending())
+                                            {
+                                                self.pending_media_timer = cx.start_timeout(5.0);
+                                            }
+                                            populated
                                         },
-                                        // TODO: properly implement `Poll` as a regular Message-like timeline item.
-                                        MsgLikeKind::Poll(poll_state) => populate_small_state_event(
-                                            cx,
-                                            list,
-                                            item_id,
-                                            &tl_state.kind,
-                                            event_tl_item,
-                                            poll_state,
-                                            item_drawn_status,
-                                            group_header,
-                                            tl_state.user_power.can_invite(),
-                                        ),
+                                        MsgLikeKind::Poll(poll) => {
+                                            let item = list.item(cx, item_id, id!(PollCard));
+                                            if let Some(mut card) = item.borrow_mut::<super::poll_card::PollCard>() {
+                                                card.populate(cx, tl_state.kind.room_id(), event_tl_item, poll, tl_state.user_power.can_redact_others());
+                                            }
+                                            (item, ItemDrawnStatus::both_drawn())
+                                        }
                                         MsgLikeKind::UnableToDecrypt(utd) => populate_small_state_event(
                                             cx,
                                             list,
@@ -2441,6 +3184,7 @@ impl Widget for RoomScreen {
                                             utd,
                                             item_drawn_status,
                                             group_header,
+                                            group_summary_label.as_deref(),
                                             tl_state.user_power.can_invite(),
                                         ),
                                         MsgLikeKind::LiveLocation(live_loc) => populate_small_state_event(
@@ -2452,6 +3196,7 @@ impl Widget for RoomScreen {
                                             live_loc,
                                             item_drawn_status,
                                             group_header,
+                                            group_summary_label.as_deref(),
                                             tl_state.user_power.can_invite(),
                                         ),
                                         MsgLikeKind::Other(other) => populate_small_state_event(
@@ -2463,6 +3208,7 @@ impl Widget for RoomScreen {
                                             other,
                                             item_drawn_status,
                                             group_header,
+                                            group_summary_label.as_deref(),
                                             tl_state.user_power.can_invite(),
                                         ),
                                     }
@@ -2490,6 +3236,7 @@ impl Widget for RoomScreen {
                                         membership_change,
                                         item_drawn_status,
                                         group_header,
+                                        group_summary_label.as_deref(),
                                         tl_state.user_power.can_invite(),
                                     )
                                 }
@@ -2503,6 +3250,7 @@ impl Widget for RoomScreen {
                                 profile_change,
                                 item_drawn_status,
                                 group_header,
+                                group_summary_label.as_deref(),
                                 tl_state.user_power.can_invite(),
                             ),
                             TimelineItemContent::OtherState(other) => {
@@ -2530,12 +3278,14 @@ impl Widget for RoomScreen {
                                         other,
                                         item_drawn_status,
                                         group_header,
+                                        group_summary_label.as_deref(),
                                         tl_state.user_power.can_invite(),
                                     )
                                 }
                             }
                             _unhandled => {
-                                let item = list.item(cx, item_id, id!(SmallStateEvent));
+                                let template = if super::home_screen::effective_is_desktop(cx) { id!(SmallStateEvent) } else { id!(MobileStateEvent) };
+                                let item = list.item(cx, item_id, template);
                                 item.label(cx, ids!(content))
                                     .set_text(cx, &plaintext_body_of_timeline_item(event_tl_item));
                                 (item, ItemDrawnStatus::both_drawn())
@@ -2563,6 +3313,17 @@ impl Widget for RoomScreen {
                             (item, ItemDrawnStatus::both_drawn())
                         }
                     };
+
+                    if let Some((ref summary, ref actors)) = group_presentation {
+                        present_system_update_group_with_actors(
+                            cx,
+                            &item,
+                            Some(&tl_state.kind),
+                            group_header,
+                            Some(summary.as_str()),
+                            actors,
+                        );
+                    }
 
                     // Now that we've drawn the item, add its index to the set of drawn items.
                     if item_new_draw_status.content_drawn {
@@ -2639,9 +3400,44 @@ impl Widget for RoomScreen {
 }
 
 impl RoomScreen {
+    fn clear_typing(&mut self, cx: &mut Cx) {
+        self.typing_state = Default::default();
+        cx.stop_timer(std::mem::take(&mut self.typing_timer));
+        self.view.typing_notice(cx, ids!(typing_notice)).clear(cx);
+    }
+
+    fn observe_typing(&mut self) {
+        if let Some(tl) = &self.tl_state {
+            self.typing_state.observe(tl.items.iter().rev().filter_map(|item|
+                item.as_event().map(|event| (item.unique_id().0.as_str(), event))),
+                tl.kind.thread_root_event_id().map(|id| id.as_str()));
+        }
+    }
+
+    fn refresh_typing(&mut self, cx: &mut Cx) {
+        let Some(kind) = &self.timeline_kind else {return};
+        let thread = kind.thread_root_event_id().map(|id| id.as_str()).unwrap_or_default();
+        let mut runs = crate::hagency::run_controls::typing(kind.room_id().as_str(), thread);
+        runs.extend(self.agent_status.shared_permission_notice(cx, ids!(shared_permission_notice)).typing());
+        if let Some(members) = self.tl_state.as_ref().and_then(|tl| tl.room_members.as_ref()) {
+            for run in runs.iter_mut().filter(|run| run.active && run.name.is_empty()) {
+                if let Some(member) = members.iter().find(|m| m.user_id().as_str() == run.agent) {
+                    run.name = member.display_name().unwrap_or(member.user_id().localpart()).to_owned();
+                }
+            }
+        }
+        if let Some((names, delay)) = self.typing_state.update(runs, std::time::Instant::now()) {
+            cx.stop_timer(std::mem::take(&mut self.typing_timer));
+            self.view.typing_notice(cx, ids!(typing_notice)).show_or_hide(cx, names);
+            if let Some(delay) = delay {
+                self.typing_timer = cx.start_timeout(delay.as_secs_f64().max(0.01));
+            }
+        }
+    }
+
     fn has_agent_status(&self, cx: &mut Cx) -> bool {
-        self.agent_status.widget(cx, ids!(agent_runtime_notice)).visible()
-            || self.agent_status.widget(cx, ids!(shared_permission_notice)).visible()
+        is_widget_shown(&self.agent_status.widget(cx, ids!(agent_runtime_notice)))
+            || is_widget_shown(&self.agent_status.widget(cx, ids!(shared_permission_notice)))
     }
 
     fn room_id(&self) -> Option<&OwnedRoomId> {
@@ -2797,13 +3593,13 @@ impl RoomScreen {
                                 }
                             })
                         });
-                    if membership_changed {
+                    if membership_changed && self.dock_hidden_since.is_none() {
                         // The composer keeps its own member snapshot. Refresh it
                         // along with the information sidebar when people join,
                         // leave or change their profile in this open Room.
                         submit_async_request(MatrixRequest::GetRoomMembers {
                             timeline_kind: tl.kind.clone(),
-                            memberships: matrix_sdk::RoomMemberships::JOIN,
+                            memberships: matrix_sdk::RoomMemberships::ACTIVE,
                             local_only: true,
                         });
                         cx.action(crate::home::mobile_chat_info::ChatMembershipChanged {
@@ -2906,6 +3702,9 @@ impl RoomScreen {
                         loading_pane.paginated_more_events(cx, new_items.len().saturating_sub(tl.items.len()));
                     }
 
+                    let invalid = if clear_cache { 0..usize::MAX } else { changed_indices.clone() };
+                    tl.media_cache.rows.forget(invalid.clone());
+                    tl.link_preview_cache.rows.forget(invalid);
                     if clear_cache {
                         tl.content_drawn_since_last_update.clear();
                         tl.profile_drawn_since_last_update.clear();
@@ -2945,7 +3744,16 @@ impl RoomScreen {
                         tl.profile_drawn_since_last_update.remove(changed_indices.clone());
                         // log!("process_timeline_updates(): changed_indices: {changed_indices:?}, items len: {}\ncontent drawn: {:#?}\nprofile drawn: {:#?}", items.len(), tl.content_drawn_since_last_update, tl.profile_drawn_since_last_update);
                     }
-                    tl.replace_items(new_items);
+                    if !clear_cache && tl.system_update_groups.is_some()
+                        && can_keep_system_groups(tl.items.len(), new_items.len(), changed_indices, |i| {
+                            tl.items.get(i).into_iter().chain(new_items.get(i)).any(|item| item.as_event()
+                                .is_some_and(|event| is_groupable_system_update(event.content())))
+                        })
+                    {
+                        tl.items = new_items;
+                    } else {
+                        tl.replace_items(new_items);
+                    }
                     items_changed = true;
                     done_loading = true;
                 }
@@ -3110,13 +3918,15 @@ impl RoomScreen {
                         tl.content_drawn_since_last_update.clear();
                     }
                 }
+                TimelineUpdate::RoomMembersSynced | TimelineUpdate::RoomMembersListFetched { .. }
+                    if self.dock_hidden_since.is_some() => continue,
                 TimelineUpdate::RoomMembersSynced => {
                     // log!("process_timeline_updates(): room members fetched for room {}", tl.kind.room_id());
                     // Now that the full room members list has been synced in the background,
                     // we need to actually get the new list for use in this room screen.
                     submit_async_request(MatrixRequest::GetRoomMembers {
                         timeline_kind: tl.kind.clone(),
-                        memberships: matrix_sdk::RoomMemberships::JOIN,
+                        memberships: matrix_sdk::RoomMemberships::ACTIVE,
                         local_only: true,
                     });
                     // Here, to be most efficient, we could redraw only the user avatars and names in the timeline,
@@ -3129,9 +3939,7 @@ impl RoomScreen {
                         .set_room_context(cx, ui, tl.kind.clone(), tl.room_members.clone());
                 },
                 TimelineUpdate::MediaFetched(_request) => {
-                    log!("process_timeline_updates(): media fetched for room {}", tl.kind.room_id());
-                    // Here, to be most efficient, we could redraw only the media items in the timeline,
-                    // but for now we just fall through and let the final `redraw()` call re-draw the whole timeline view.
+                    tl.media_cache.settle_rows(&mut tl.content_drawn_since_last_update);
                 }
                 TimelineUpdate::MessageEdited { timeline_event_item_id: timeline_event_id, result } => {
                     self.view.room_input_bar(cx, ids!(room_input_bar))
@@ -3168,6 +3976,14 @@ impl RoomScreen {
                 }
                 TimelineUpdate::PinnedEvents(pinned_events) => {
                     self.pinned_events = pinned_events;
+                    if matches!(tl.kind, TimelineKind::MainRoom { .. }) {
+                        let bar = self.view.pinned_messages_bar(cx, ids!(pinned_messages_bar));
+                        if self.pinned_events.is_empty() {
+                            bar.clear(cx);
+                        } else {
+                            bar.load_for_room(cx, tl.kind.room_id().clone());
+                        }
+                    }
                     // We need to redraw any events that might have been pinned or unpinned
                     // in order to have all events properly reflect their pinned state.
                     // However, it's intractable to find exactly which events in the timeline
@@ -3221,7 +4037,7 @@ impl RoomScreen {
                     }
                 }
                 TimelineUpdate::LinkPreviewFetched => {
-                    // fall through to this item being redrawn
+                    tl.link_preview_cache.settle_rows(&mut tl.content_drawn_since_last_update);
                 }
                 TimelineUpdate::ThreadRootReactions(reactions) => {
                     let root = tl.kind.thread_root_event_id().cloned();
@@ -3245,7 +4061,7 @@ impl RoomScreen {
                 }
                 TimelineUpdate::LocalEchoProgress { new_items } => {
                     // we don't have to do anything except update the timeline items and redraw.
-                    tl.replace_items(new_items);
+                    tl.items = new_items;
                     portal_list.redraw(cx);
                 }
                 TimelineUpdate::SendFailedBeforeBeingQueued { message, replied_to } => {
@@ -3336,10 +4152,12 @@ impl RoomScreen {
             self.view.identity_reset_banner(cx, ids!(identity_reset_banner)).show_or_hide(cx, resets.into_iter().next());
         }
 
-        if let Some(users) = typing_users {
-            self.view
-                .typing_notice(cx, ids!(typing_notice))
-                .show_or_hide(cx, &users);
+        if self.typing_enabled && (items_changed || typing_users.is_some()) {
+            if let Some(users) = typing_users {
+                self.typing_state.remote(users, std::time::Instant::now());
+            }
+            if items_changed { self.observe_typing(); }
+            self.refresh_typing(cx);
         }
 
         if let Some((event_id, searching_for)) = jump_to_read_receipt {
@@ -3465,14 +4283,41 @@ impl RoomScreen {
         portal_list.redraw(cx);
     }
 
-    /// Handles image clicks in message content by opening the image viewer.
+    /// Handles image clicks in message content by opening the image viewer,
+    /// or starting the video Save-and-play flow when the clicked preview is a video thumbnail.
     fn handle_image_click(
         &mut self,
         cx: &mut Cx,
         mxc_uri: Option<MediaSource>,
         texture: Option<Texture>,
         item_id: usize,
+        portal_list: &PortalListRef,
     ) {
+        let video_attachment = self
+            .tl_state
+            .as_ref()
+            .and_then(|tl| tl.items.get(item_id))
+            .and_then(|item| item.as_event())
+            .and_then(|ev| ev.content().as_message())
+            .and_then(|msg| match msg.msgtype() {
+                MessageType::Video(video) => Some(DownloadableAttachment {
+                    media_source: video.source.clone(),
+                    filename: video.filename().to_owned(),
+                    size: video.info.as_ref().and_then(|i| i.size).map(u64::from),
+                    kind: DownloadKind::Video,
+                }),
+                _ => None,
+            });
+        if let Some(info) = video_attachment {
+            self.begin_media_transfer(
+                cx,
+                portal_list,
+                &info,
+                TransferKind::Preview,
+                crate::shared::attachment_download::start_media_playback,
+            );
+            return;
+        }
         let Some(media_source) = mxc_uri else {
             return;
         };
@@ -4167,6 +5012,7 @@ impl RoomScreen {
                     request_sender,
                     media_cache: MediaCache::new(Some(update_sender.clone())),
                     link_preview_cache: LinkPreviewCache::new(Some(update_sender)),
+                    parsed_cards: ParsedCards::new(),
                     fetched_thread_summaries: HashMap::new(),
                     pending_thread_summary_fetches: HashSet::new(),
                     saved_state: SavedState::default(),
@@ -4223,7 +5069,7 @@ impl RoomScreen {
         }
 
         // Clear the previous room's typing notice and stop its animation.
-        self.view.typing_notice(cx, ids!(typing_notice)).clear(cx);
+        self.clear_typing(cx);
         self.view.identity_reset_banner(cx, ids!(identity_reset_banner)).show_or_hide(cx, None);
         // If the room is loaded, we need to get a few key states:
         // 1. Get the current user's power levels for this room so that we can
@@ -4238,7 +5084,7 @@ impl RoomScreen {
             });
             submit_async_request(MatrixRequest::GetRoomMembers {
                 timeline_kind: tl_state.kind.clone(),
-                memberships: matrix_sdk::RoomMemberships::JOIN,
+                memberships: matrix_sdk::RoomMemberships::ACTIVE,
                 // Fetch from the local cache, as we already requested to sync
                 // the room members from the homeserver above.
                 local_only: true,
@@ -4377,6 +5223,7 @@ impl RoomScreen {
 
     /// Invoke this when this RoomScreen/timeline is being hidden or no longer being shown.
     fn hide_timeline(&mut self) {
+        self.dock_hidden_since = None;
         let Some(timeline_kind) = self.timeline_kind.clone() else { return };
         // A retained tab can drop after teardown, even after another account
         // has opened the same room. Its draft and subscriptions belong to it.
@@ -4446,8 +5293,11 @@ impl RoomScreen {
             room_input_bar_state: room_input_bar.save_state(),
         };
         tl.saved_state = state;
-        // Clear room_members to avoid wasting memory (in case this room is never re-opened).
-        tl.room_members = None;
+        // Clear per-row draw flags because a single-pane `RoomScreen` reuses its
+        // `PortalList` across rooms, while keeping `media_cache`, `link_preview_cache`,
+        // `room_members`, `parsed_cards`, and `saved_state` warm inside the K=8 LRU.
+        tl.content_drawn_since_last_update.clear();
+        tl.profile_drawn_since_last_update.clear();
         // Store this Timeline's `TimelineUiState` until a RoomScreen shows it again.
         timeline_state_store::put_back(self.widget_uid(), tl);
     }
@@ -4496,6 +5346,9 @@ impl RoomScreen {
             tl_state.tombstone_info.as_ref(),
             tl_state.is_encrypted,
         );
+        if let Some(members) = tl_state.room_members.clone() {
+            room_input_bar.set_room_context(cx, self.widget_uid(), tl_state.kind.clone(), Some(members));
+        }
     }
 
     /// The request for the room's history that is this screen's to answer: one its own
@@ -4509,20 +5362,19 @@ impl RoomScreen {
         if search || media {
             return Some((self.room_name_id.clone()?, if search {HistoryFilter::Messages} else {HistoryFilter::Media}));
         }
-        let panels = [
-            self.view.widget(cx, ids!(desktop_chat_info)).widget_uid(),
-            self.view.widget(cx, ids!(compact_chat_info)).widget_uid(),
-        ];
         let own_room = match &self.timeline_kind {
             Some(TimelineKind::MainRoom {room_id}) => Some(room_id),
             _ => None,
         };
         actions.iter().find_map(|action| match action.as_widget_action() {
-            Some(action) if panels.contains(&action.widget_uid) => match action.action.downcast_ref() {
-                Some(RoomHistoryAction::Open {room, filter}) => Some((room.clone(), *filter)),
-                _ => None,
-            },
-            Some(_) => None,
+            Some(action) => {
+                let RoomHistoryAction::Open {room, filter} = action.action.downcast_ref()? else { return None };
+                // An unopened page has no widget of its own to send requests.
+                [ids!(desktop_chat_info), ids!(compact_chat_info)].into_iter().any(|id| {
+                    let panel = self.view.widget(cx, id);
+                    !panel.is_empty() && panel.widget_uid() == action.widget_uid
+                }).then(|| (room.clone(), *filter))
+            }
             None => match action.downcast_ref() {
                 Some(RoomHistoryAction::OpenInRoom {room, filter}) if own_room == Some(room.room_id()) => Some((room.clone(), *filter)),
                 _ => None,
@@ -4534,6 +5386,7 @@ impl RoomScreen {
     /// covers the whole window would also cover the room list beside the chat.
     fn open_room_history(&mut self, cx: &mut Cx, room: &RoomNameId, filter: super::room_history::HistoryFilter) {
         use super::room_history::RoomHistoryPanelWidgetExt;
+        self.view.page_flip(cx, ids!(history_pages)).ensure_page(cx, id!(history_panel));
         self.view.room_history_panel(cx, ids!(history_overlay.history_panel)).open_in_place(cx, room, filter);
         self.view.view(cx, ids!(history_overlay)).set_visible(cx, true);
         self.view.redraw(cx);
@@ -4556,7 +5409,8 @@ impl RoomScreen {
         if let Event::Actions(actions) = event {
             use super::room_history::RoomHistoryPanelWidgetExt;
             // Only the panel of this screen closes this screen's history.
-            if self.view.room_history_panel(cx, ids!(history_overlay.history_panel)).take_close_request() {
+            if self.view.view(cx, ids!(history_overlay)).visible()
+                && self.view.room_history_panel(cx, ids!(history_overlay.history_panel)).take_close_request() {
                 self.close_room_history(cx);
             }
             if let Some((room, filter)) = self.room_history_request(cx, actions) {
@@ -4566,8 +5420,18 @@ impl RoomScreen {
         }
         if !self.view.view(cx, ids!(desktop_chat_header)).visible() { return; }
         let room_id = self.room_name_id.as_ref().map(|r| r.room_id().clone());
+        let room_display = self.room_name_id.as_ref().map(|r| r.display().into_owned());
         if let Event::Actions(actions) = event
-            && call_link::handle_call_button(&self.view.navigation_bar_button(cx, ids!(desktop_call_button)), actions, room_id.as_deref()) { return; }
+            && call_link::handle_call_button(
+                cx,
+                &self.view.navigation_bar_button(cx, ids!(desktop_call_button)),
+                actions,
+                room_id.as_deref(),
+                room_display.as_deref(),
+            )
+        {
+            return;
+        }
         if let Event::Actions(actions) = event
             && self.view.navigation_bar_button(cx, ids!(desktop_chat_info_button)).clicked(actions) {
             self.set_desktop_chat_info_visible(cx, !self.chat_info_requested);
@@ -4575,7 +5439,9 @@ impl RoomScreen {
         }
         if self.chat_info_inline || !self.chat_info_requested { return; }
         let dismiss = match event {
-            Event::KeyDown(KeyEvent {key_code: KeyCode::Escape, ..}) => true,
+            Event::KeyDown(KeyEvent {key_code: KeyCode::Escape, ..}) => {
+                !self.view.mobile_chat_info(cx, ids!(compact_chat_info)).step_back_subpanel(cx)
+            }
             Event::MouseDown(e) if !self.view.user_profile_sliding_pane(cx, ids!(user_profile_sliding_pane)).is_currently_shown(cx) => {
                 let card = self.view.view(cx, ids!(compact_chat_info_card)).area().rect(cx);
                 let button = self.view.navigation_bar_button(cx, ids!(desktop_chat_info_button)).area().rect(cx);
@@ -4594,9 +5460,27 @@ impl RoomScreen {
         let id = if self.chat_info_inline {ids!(desktop_chat_info_card)} else {ids!(compact_chat_info_card)};
         self.view.view(cx, self.info_panel_id()).visible() && self.view.view(cx, id).area().rect(cx).contains(abs)
     }
-    fn set_desktop_chat_info_visible(&mut self, cx: &mut Cx, visible: bool) {
+    pub fn open_room_settings(&mut self, cx: &mut Cx) {
+        self.view.action_room_board(cx, ids!(actions_board)).show_history(cx);
+        self.view.view(cx, ids!(room_screen_wrapper)).set_visible(cx, true);
+        self.set_desktop_chat_info_visible(cx, true);
+    }
+
+    pub fn set_desktop_chat_info_visible(&mut self, cx: &mut Cx, visible: bool) {
         self.chat_info_requested = visible;
         let available = self.view.area().rect(cx).size.x;
+        if available <= 0.0 {
+            // A newly created tab has not drawn yet. Clear `chat_info_inline` so the
+            // first `draw_walk` preserves `chat_info_requested` at both wide and compact widths.
+            self.chat_info_inline = false;
+            self.view.redraw(cx);
+            return;
+        }
+        if visible {
+            // An explicit request to open room info must not be auto-dismissed on a
+            // narrow (< 600px) pane because of a prior `chat_info_inline = true` state.
+            self.chat_info_inline = available >= 600.0;
+        }
         self.layout_desktop_chat_info(cx, available);
         self.view.redraw(cx);
     }
@@ -4628,13 +5512,19 @@ impl RoomScreen {
                 });
             }
         }
+        // Single-pane mode creates a new RoomScreen on each switch. Build only
+        // the requested information panel, before it receives its first room.
         for (panel_id, info_id, visible) in [
-            (ids!(desktop_chat_info_panel), ids!(desktop_chat_info), show && inline),
-            (ids!(compact_chat_info_panel), ids!(compact_chat_info), show && !inline),
+            (ids!(desktop_chat_info_panel), id!(desktop_chat_info), show && inline),
+            (ids!(compact_chat_info_panel), id!(compact_chat_info), show && !inline),
         ] {
             let panel = self.view.view(cx, panel_id);
             let was_visible = panel.visible();
-            let info = self.view.mobile_chat_info(cx, info_id);
+            if !was_visible && !visible { continue; }
+            if visible && !was_visible {
+                panel.page_flip(cx, ids!(info_pages)).ensure_page(cx, info_id);
+            }
+            let info = self.view.mobile_chat_info(cx, &[info_id]);
             if was_visible && !visible {
                 info.close_picker(cx);
             }
@@ -4697,7 +5587,7 @@ impl RoomScreen {
         // Another room's history has no place over this one.
         self.close_room_history(cx);
 
-        self.view.typing_notice(cx, ids!(typing_notice)).clear(cx);
+        self.clear_typing(cx);
         self.view.identity_reset_banner(cx, ids!(identity_reset_banner)).show_or_hide(cx, None);
         crate::memory_budget::release_tree(cx, &self.child_by_path(ids!(timeline.list)));
         // A screen that is still waiting for this same conversation (its room just
@@ -4708,15 +5598,26 @@ impl RoomScreen {
             self.tl_state.is_none() && self.timeline_kind.as_ref() == Some(&timeline_kind);
         if !retrying_same_conversation {
             self.hide_timeline();
+            self.view.redraw_self(cx);
             self.restore.clear(cx);
             self.is_loaded = false;
+            // Opening or restoring a conversation gives the timeline the full width.
+            // Information is shown only after an explicit click on its header icon
+            // or "Settings" in the room context menu.
+            self.chat_info_requested = false;
+            self.chat_info_inline = true;
+            self.view.mobile_chat_info(cx, ids!(desktop_chat_info)).clear();
+            self.view.mobile_chat_info(cx, ids!(compact_chat_info)).clear();
+            self.pinned_events.clear();
+            self.notice_selected = None;
+            self.agent_status_drawn = false;
+            self.agent_status
+                .agent_runtime_notice(cx, ids!(agent_runtime_notice))
+                .set_active(cx, false);
+            self.agent_status
+                .shared_permission_notice(cx, ids!(shared_permission_notice))
+                .set_active(cx, false);
         }
-        // Opening or restoring a conversation gives the timeline the full width.
-        // Information is shown only after an explicit click on its header icon.
-        self.chat_info_requested = false;
-        self.chat_info_inline = true;
-        self.view.mobile_chat_info(cx, ids!(desktop_chat_info)).clear();
-        self.view.mobile_chat_info(cx, ids!(compact_chat_info)).clear();
         // Reset the the state of the inner loading pane.
         self.loading_pane(cx, ids!(loading_pane)).hide(cx);
         // Reset the user profile sliding pane so a previous room's open profile
@@ -4725,10 +5626,27 @@ impl RoomScreen {
 
         self.room_name_id = Some(room_name_id.clone());
         self.timeline_kind = Some(timeline_kind.clone());
+        self.notice_session = None;
         #[cfg(feature = "agent_chat")]
         crate::agent_access::room_roster::request(room_name_id.room_id());
         self.view.action_room_board(cx, ids!(actions_board)).select(cx,
             if matches!(timeline_kind, TimelineKind::MainRoom { .. }) { Some(room_name_id.room_id().clone()) } else { None });
+        if !retrying_same_conversation {
+            use super::room_call_banner::RoomCallBannerWidgetExt;
+            let pinned_bar = self.view.pinned_messages_bar(cx, ids!(pinned_messages_bar));
+            let call_banner = self.view.room_call_banner(cx, ids!(room_call_banner));
+            if matches!(timeline_kind, TimelineKind::MainRoom { .. }) {
+                pinned_bar.load_for_room(cx, room_name_id.room_id().clone());
+                call_banner.load_for_room(
+                    cx,
+                    room_name_id.clone(),
+                    call_link::room_call_url(Some(room_name_id.room_id())),
+                );
+            } else {
+                pinned_bar.clear(cx);
+                call_banner.clear(cx);
+            }
+        }
         self.view.view(cx, ids!(room_screen_wrapper)).set_visible(cx, true);
 
         // Tell the room input bar which room/thread we're now displaying.
@@ -4745,14 +5663,23 @@ impl RoomScreen {
         self.flush_read_receipts_before_hide(cx);
         self.close_room_history(cx);
         crate::memory_budget::release_tree(cx, &self.child_by_path(ids!(timeline.list)));
-        self.view.typing_notice(cx, ids!(typing_notice)).clear(cx);
+        self.clear_typing(cx);
         self.view.identity_reset_banner(cx, ids!(identity_reset_banner)).show_or_hide(cx, None);
         self.view.action_room_board(cx, ids!(actions_board)).select(cx, None);
+        self.view.pinned_messages_bar(cx, ids!(pinned_messages_bar)).clear(cx);
+        {
+            use super::room_call_banner::RoomCallBannerWidgetExt;
+            self.view.room_call_banner(cx, ids!(room_call_banner)).clear(cx);
+        }
         self.hide_timeline();
         // Dropping the loading pane state cancels any in-progress event search.
         self.loading_pane(cx, ids!(loading_pane)).hide(cx);
         self.room_name_id = None;
         self.timeline_kind = None;
+        self.notice_selected = None;
+        self.notice_session = None;
+        self.agent_status.agent_runtime_notice(cx,ids!(agent_runtime_notice)).set_active(cx,false);
+        self.agent_status.shared_permission_notice(cx,ids!(shared_permission_notice)).set_active(cx,false);
         self.pinned_events.clear();
         self.is_loaded = false;
         self.restore.clear(cx);
@@ -4984,7 +5911,7 @@ impl RoomScreen {
                     enqueue_popup_notification(crate::i18n::tr("This message can no longer be sent again."), PopupKind::Error, Some(5.0));
                 }
                 // The notice at the end of the timeline offers the same message.
-                cx.action(crate::hagency::resend_offers::ResendOffersChanged);
+                cx.action(crate::hagency::resend_offers::ResendOffersChanged(crate::hagency::CardChange::message(&room, event_id.as_str(), "")));
             }
             tl.content_drawn_since_last_update.remove(details.item_id .. details.item_id + 1);
             self.view.portal_list(cx, ids!(timeline.list)).redraw(cx);
@@ -5004,7 +5931,7 @@ impl RoomScreen {
             };
             if crate::hagency::pending_approvals::decide(&pending.row, decision) {
                 // The notice at the end of the timeline shows the same request.
-                cx.action(crate::hagency::pending_approvals::PendingApprovalsChanged);
+                cx.action(crate::hagency::pending_approvals::PendingApprovalsChanged(crate::hagency::pending_approvals::approval_change(&pending.row)));
             }
             tl.content_drawn_since_last_update.remove(details.item_id .. details.item_id + 1);
             self.view.portal_list(cx, ids!(timeline.list)).redraw(cx);
@@ -5115,6 +6042,48 @@ impl RoomScreen {
 }
 
 impl RoomScreenRef {
+    pub(super) fn needs_dock_initialization(&self) -> bool {
+        self.borrow().is_some_and(|screen| screen.room_name_id.is_none())
+    }
+
+    pub(super) fn set_dock_visibility(&self, cx: &mut Cx, visible: bool, now: std::time::Instant) {
+        let Some(mut screen) = self.borrow_mut() else { return };
+        let Some(kind) = screen.tl_state.as_ref().map(|tl| tl.kind.clone()) else { return };
+        if visible {
+            if screen.dock_hidden_since.take().is_some() {
+                submit_async_request(MatrixRequest::GetRoomMembers {
+                    timeline_kind: kind, memberships: matrix_sdk::RoomMemberships::ACTIVE, local_only: true,
+                });
+                screen.redraw(cx);
+            }
+            return;
+        }
+        let input = screen.view.room_input_bar(cx, ids!(room_input_bar));
+        let Some(since) = screen.dock_hidden_since else {
+            screen.dock_hidden_since = Some(now);
+            screen.typing_enabled = false;
+            screen.clear_typing(cx);
+            screen.tl_state.as_mut().unwrap().shed_previews();
+            input.set_room_context(cx, screen.widget_uid(), kind, None);
+            crate::memory_budget::release_tree(cx, &screen.child_by_path(ids!(timeline.list)));
+            return;
+        };
+        if now.saturating_duration_since(since) < std::time::Duration::from_secs(300)
+            || !matches!(kind, TimelineKind::MainRoom { .. }) || !screen.is_loaded
+            || input.has_pending_work() || screen.pending_history_jump.is_some()
+            || screen.pending_read_receipt_jump.is_some() || screen.matrix_link_ticket.is_some()
+            || screen.read_receipt_state.has_pending_send() { return; }
+        let tl = screen.tl_state.as_ref().unwrap();
+        if tl.is_paginating || !tl.pending_downloads.is_empty() || !tl.pending_thread_summary_fetches.is_empty()
+            || !tl.update_receiver.is_empty() || !tl.request_sender.borrow().backwards_paginate.is_empty()
+            || tl.items.iter().any(|item| item.as_event().is_some_and(|event| event.send_state().is_some()))
+            || crate::sliding_sync::room_has_open_thread(kind.room_id()) { return; }
+        // Keep the dock tab and the parked draft. Normal tab activation will
+        // initialize the room again, just as for a restored, deferred tab.
+        screen.hide_displayed_room(cx);
+    }
+
+
     #[cfg(test)]
     pub(crate) fn assert_matrix_link_target(&self, cx: &Cx, navigation: &crate::matrix_links::Navigation) {
         let inner=self.borrow().expect("linked native RoomScreen");
@@ -5151,6 +6120,16 @@ impl RoomScreenRef {
             SignalToUI::set_ui_signal();
         }
     }
+    pub fn open_room_settings(&self, cx: &mut Cx) {
+        let Some(mut inner) = self.borrow_mut() else { return };
+        inner.open_room_settings(cx);
+    }
+
+    pub fn set_desktop_chat_info_visible(&self, cx: &mut Cx, visible: bool) {
+        let Some(mut inner) = self.borrow_mut() else { return };
+        inner.set_desktop_chat_info_visible(cx, visible);
+    }
+
     /// See [`RoomScreen::set_displayed_room()`].
     pub fn set_displayed_room(
         &self,
@@ -5313,8 +6292,8 @@ pub enum TimelineUpdate {
     IdentityResets(Vec<IdentityReset>),
     /// A notice that one or more members of this room are currently typing.
     TypingUsers {
-        /// The list of users (their displayable name) who are currently typing in this room.
-        users: Vec<String>,
+        /// Keep MXIDs to merge Matrix typing and Agent run status reliably.
+        users: Vec<(String, String)>,
     },
     /// The result of a pin/unpin request ([`MatrixRequest::PinEvent`]).
     PinResult {
@@ -5428,13 +6407,57 @@ mod timeline_state_store {
         Missing,
     }
 
+    use std::collections::VecDeque;
+
+    /// Keep the K most recently visited hidden rooms warm (preserving their
+    /// `media_cache`, `link_preview_cache`, and `room_members`) so rapid room
+    /// switches restore instantaneously; older parked rooms shed heavy caches
+    /// while retaining their lightweight scroll position and reading anchor.
+    const RECENT_WARM_TIMELINES: usize = 8;
+
     thread_local! {
         /// All timeline states (for timelines that have been shown),
         /// one per room/thread timeline. Only relevant from the main UI thread.
         static TIMELINE_STATES: RefCell<HashMap<TimelineKind, StateEntry>> = RefCell::new(HashMap::new());
+        /// LRU order of recently parked timelines (oldest at front, newest at back).
+        static RECENT_WARM: RefCell<VecDeque<TimelineKind>> = RefCell::new(VecDeque::new());
+    }
+
+    fn remove_from_recent_warm(kind: &TimelineKind) {
+        RECENT_WARM.with_borrow_mut(|recent| {
+            recent.retain(|k| k != kind);
+        });
+    }
+
+    fn touch_recent_warm(states: &mut HashMap<TimelineKind, StateEntry>, kind: TimelineKind) {
+        RECENT_WARM.with_borrow_mut(|recent| {
+            recent.retain(|k| k != &kind);
+            recent.push_back(kind);
+            while recent.len() > RECENT_WARM_TIMELINES {
+                if let Some(evicted) = recent.pop_front()
+                    && let Some(StateEntry::Stored(tl)) = states.get_mut(&evicted)
+                {
+                    tl.shed_previews();
+                }
+            }
+        });
+    }
+
+    pub(crate) fn trim_parked_media() {
+        blurhash_texture_cache::clear();
+        RECENT_WARM.with_borrow_mut(|recent| recent.clear());
+        TIMELINE_STATES.with(|states| {
+            let Ok(mut states) = states.try_borrow_mut() else { return };
+            for state in states.values_mut() {
+                if let StateEntry::Stored(tl) = state {
+                    tl.shed_previews();
+                }
+            }
+        });
     }
 
     pub(super) fn release_history(kind: &TimelineKind, channel: usize) {
+        remove_from_recent_warm(kind);
         TIMELINE_STATES.with_borrow_mut(|states| {
             if let Some(StateEntry::Stored(state)) = states.get_mut(kind) {
                 if state.update_receiver.identity() > channel { return; }
@@ -5457,6 +6480,7 @@ mod timeline_state_store {
 
     /// Attempts to take ownership of the saved UI state for `kind`.
     pub(super) fn take(_cx: &mut Cx, kind: &TimelineKind, owner: WidgetUid) -> TakeResult {
+        remove_from_recent_warm(kind);
         TIMELINE_STATES.with_borrow_mut(|states| {
             match states.remove(kind) {
                 Some(StateEntry::Stored(state)) => {
@@ -5477,6 +6501,7 @@ mod timeline_state_store {
     /// This is only supposed to be used when a new timeline is created by taking
     /// the backend timeline endpoints.
     pub(super) fn mark_taken(_cx: &mut Cx, kind: &TimelineKind, owner: WidgetUid) {
+        remove_from_recent_warm(kind);
         TIMELINE_STATES.with_borrow_mut(|states| {
             match states.insert(kind.clone(), StateEntry::Taken { owner, invalidated: false }) {
                 Some(StateEntry::Stored(_)) => {
@@ -5508,12 +6533,14 @@ mod timeline_state_store {
                 Some(StateEntry::Taken { owner: current, invalidated }) if *current == owner => {
                     if *invalidated {
                         states.remove(&kind);
+                        remove_from_recent_warm(&kind);
                         return;
                     }
                 }
                 _ => return,
             }
-            states.insert(kind, StateEntry::Stored(state));
+            states.insert(kind.clone(), StateEntry::Stored(state));
+            touch_recent_warm(states, kind);
         });
     }
 
@@ -5522,6 +6549,7 @@ mod timeline_state_store {
     /// This is used when all timeline UI state is being reset globally, such as
     /// during logout or session teardown.
     pub(super) fn clear_all(_cx: &mut Cx) {
+        RECENT_WARM.with_borrow_mut(|recent| recent.clear());
         TIMELINE_STATES.with_borrow_mut(|states| {
             states.clear();
         });
@@ -5533,6 +6561,7 @@ mod timeline_state_store {
     /// This ensures that a new timeline (and async sync task) will be re-created for it
     /// the next time that we want to show it.
     pub(super) fn invalidate(_cx: &mut Cx, kind: &TimelineKind) {
+        remove_from_recent_warm(kind);
         TIMELINE_STATES.with_borrow_mut(|states| {
             if let Some(StateEntry::Taken { invalidated, .. }) = states.get_mut(kind) {
                 // If this timeline is currently being shown (it was `Taken`), just set the flag
@@ -5549,6 +6578,9 @@ mod timeline_state_store {
     /// Invalidates the states of a room's main timeline and all of its thread timelines,
     /// e.g., for when that room has been left or banned.
     pub(super) fn invalidate_entire_room(_cx: &mut Cx, room_id: &RoomId) {
+        RECENT_WARM.with_borrow_mut(|recent| {
+            recent.retain(|kind| kind.room_id() != room_id);
+        });
         TIMELINE_STATES.with_borrow_mut(|states| {
             states.retain(|kind, entry| {
                 if kind.room_id() != room_id {
@@ -5564,6 +6596,16 @@ mod timeline_state_store {
                 }
             });
         });
+    }
+
+    #[cfg(test)]
+    pub(super) fn warm_len() -> usize {
+        RECENT_WARM.with_borrow(|recent| recent.len())
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_warm(kind: &TimelineKind) -> bool {
+        RECENT_WARM.with_borrow(|recent| recent.iter().any(|k| k == kind))
     }
 
     /// Clears `content_drawn_since_last_update` on every cached timeline state so image/media
@@ -5663,6 +6705,7 @@ struct TimelineUiState {
 
     /// Cache for link preview data indexed by URL to avoid redundant network requests.
     link_preview_cache: LinkPreviewCache,
+    parsed_cards: ParsedCards<TimelineItem>,
     /// MXC URIs the user explicitly clicked to load in-place during this session.
     explicitly_requested_images: HashSet<OwnedMxcUri>,
     /// Cached fetched thread-summary details, keyed by thread-root event ID.
@@ -5727,7 +6770,39 @@ struct TimelineUiState {
     agent_chat_expiry_deadline_millis: Option<u64>,
 }
 
+// With stable indices, a replacement cannot split, join or rename a group
+// unless either the previous or the new row is a groupable system event.
+fn can_keep_system_groups(
+    old_len: usize, new_len: usize, mut changed: Range<usize>, touches_system: impl FnMut(usize) -> bool,
+) -> bool {
+    let stable = old_len == new_len || (old_len < new_len && changed.start <= old_len && changed.end == new_len);
+    stable && changed.end <= new_len && !changed.any(touches_system)
+}
+
+#[cfg(test)]
+#[test]
+fn system_group_cache_only_checks_the_edited_rows_and_rejects_shifts() {
+    let mut checked = Vec::new();
+    assert!(can_keep_system_groups(5000, 5000, 4321..4323, |i| { checked.push(i); false }));
+    assert_eq!(checked, [4321, 4322]);
+    assert!(!can_keep_system_groups(8, 8, 2..6, |i| i == 4));
+    assert!(can_keep_system_groups(8, 10, 8..10, |_| false));
+    assert!(!can_keep_system_groups(8, 10, 8..10, |i| i == 9));
+    assert!(!can_keep_system_groups(8, 9, 3..4, |_| false));
+    assert!(!can_keep_system_groups(8, 7, 3..4, |_| false));
+    assert!(!can_keep_system_groups(8, 8, 3..usize::MAX, |_| false));
+}
+
 impl TimelineUiState {
+    fn shed_previews(&mut self) {
+        self.media_cache.clear();
+        self.link_preview_cache.clear();
+        self.room_members = None;
+        self.content_drawn_since_last_update.clear();
+        self.profile_drawn_since_last_update.clear();
+    }
+
+
     fn replace_items(&mut self, items: Vector<Arc<TimelineItem>>) {
         self.items = items;
         self.system_update_groups = None;
@@ -5891,6 +6966,267 @@ fn own_send_indices(
     (None, first_failed)
 }
 
+#[derive(Clone)]
+enum ParsedCard {
+    Forward(Option<Arc<ForwardBundle>>),
+    App(Option<Arc<SharedMiniApp>>),
+    Text,
+}
+
+const PARSED_CARDS_CAPACITY: usize = 256;
+
+struct ParsedCardEntry<T, V> {
+    version: std::sync::Weak<T>,
+    locale: crate::i18n::Language,
+    value: V,
+    last_used: u64,
+}
+
+/// Bounded 256-slot pointer-keyed LRU cache of parsed per-event UI metadata.
+///
+/// Keying by `Arc::as_ptr(item) as usize` (with `Weak::strong_count() > 0`
+/// guarding against ABA pointer reuse) instead of `index % 64` eliminates
+/// index-modulo collisions and preserves 100% cache hits across back-pagination
+/// index shifts when older items are prepended at index 0.
+struct ParsedCards<T, V = MessageUi> {
+    entries: HashMap<usize, ParsedCardEntry<T, V>>,
+    clock: u64,
+}
+
+impl<T, V> Default for ParsedCards<T, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T, V> ParsedCards<T, V> {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            clock: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn get_or_parse(&mut self, item: &Arc<T>, parse: impl FnOnce() -> V) -> (V, bool)
+    where
+        V: Clone,
+    {
+        let ptr = Arc::as_ptr(item) as usize;
+        let language = crate::i18n::language();
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        if let Some(entry) = self.entries.get_mut(&ptr)
+            && entry.locale == language
+            && entry.version.strong_count() > 0
+            && entry.version.as_ptr() == Arc::as_ptr(item)
+        {
+            entry.last_used = tick;
+            return (entry.value.clone(), true);
+        }
+        let value = parse();
+        if !self.entries.contains_key(&ptr) && self.entries.len() >= PARSED_CARDS_CAPACITY {
+            // Reclaim any entries whose underlying Arc<T> has already been dropped
+            // before evicting a live least-recently-used entry.
+            self.entries.retain(|_, entry| entry.version.strong_count() > 0);
+            if self.entries.len() >= PARSED_CARDS_CAPACITY
+                && let Some(&lru_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(key, _)| key)
+            {
+                self.entries.remove(&lru_key);
+            }
+        }
+        self.entries.insert(
+            ptr,
+            ParsedCardEntry {
+                version: Arc::downgrade(item),
+                locale: language,
+                value: value.clone(),
+                last_used: tick,
+            },
+        );
+        (value, false)
+    }
+}
+
+#[derive(Clone)]
+struct MessageUi {
+    card: ParsedCard,
+    proposal_candidate: bool,
+    // A byte boundary into the immutable body and the localized usage label.
+    // Never retain a second copy of the answer.
+    usage: Option<(usize, Arc<str>)>,
+    /// Static fast-path eligibility: true when this event is a plain-text
+    /// `m.text` message with no HTML body, no links, no `@room` mention, no
+    /// reply quote, no usage footer, no proposal candidate, and no static
+    /// special cards (Octos, Gitfab, issue handoff, waiting_for_owner).
+    plain_template_eligible: bool,
+}
+
+fn body_has_links(body: &str) -> bool {
+    linkify::LinkFinder::new().links(body).next().is_some()
+}
+
+impl MessageUi {
+    fn parse(event: &EventTimelineItem, content: &MsgLikeContent, room: &matrix_sdk::ruma::RoomId) -> Self {
+        let sender = event.sender();
+        let orig_json = event.original_json().map(|raw| raw.json().get());
+        let proposal_candidate = orig_json.is_some_and(|json| {
+            super::room_memory::model::may_carry_proposal(json, sender.as_str(), room.as_str())
+                || super::room_skills::model::may_carry_proposal(json, sender.as_str(), room.as_str())
+        });
+        let mut usage = None;
+        let card = match &content.kind {
+            MsgLikeKind::Message(msg) => match msg.msgtype() {
+                MessageType::Text(text) => {
+                    usage = crate::shared::agent_usage::parse_usage(sender.localpart(), &text.body, text.formatted.is_some())
+                        .map(|u| (u.answer.len(), Arc::from(u.details())));
+                    let article = event.latest_json().and_then(|raw| crate::article_app::backend::ArticleContent::from_event_json(raw.json().get()));
+                    match (article, event.event_id()) {
+                        (Some(article), Some(id)) => ParsedCard::App(Some(Arc::new(SharedMiniApp::published_article(
+                            article, room.to_owned(), id.to_owned(),
+                        )))),
+                        _ => ParsedCard::Text,
+                    }
+                }
+                message if message.msgtype() == crate::forwarding::MSGTYPE =>
+                    ParsedCard::Forward(ForwardBundle::from_message(message).map(Arc::new)),
+                message if matches!(message.msgtype(), crate::mini_app::MSGTYPE | crate::article_app::MSGTYPE) =>
+                    ParsedCard::App(SharedMiniApp::from_message(message).ok().map(Arc::new)),
+                _ => ParsedCard::Text,
+            },
+            _ => ParsedCard::Text,
+        };
+        let plain_template_eligible = matches!(card, ParsedCard::Text)
+            && usage.is_none()
+            && !proposal_candidate
+            && content.in_reply_to.is_none()
+            && match &content.kind {
+                MsgLikeKind::Message(msg) => match msg.msgtype() {
+                    MessageType::Text(text) => {
+                        let has_html = text
+                            .formatted
+                            .as_ref()
+                            .is_some_and(|f| f.format == MessageFormat::Html);
+                        let has_room_mention = msg.mentions().is_some_and(|m| m.room);
+                        let has_octos = orig_json.is_some_and(|j| j.contains("org.octos."))
+                            || event
+                                .latest_edit_json()
+                                .is_some_and(|r| r.json().get().contains("org.octos."));
+                        let has_waiting_for_owner =
+                            orig_json.is_some_and(|j| j.contains("waiting_for_owner"));
+                        let is_hagency_service = sender.localpart() == "_hagency_service";
+                        !has_html
+                            && !has_room_mention
+                            && !has_octos
+                            && !has_waiting_for_owner
+                            && !is_hagency_service
+                            && crate::hagency::issue_watch::notice::of_event(event).is_none()
+                            && !body_has_links(&text.body)
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+        Self { card, proposal_candidate, usage, plain_template_eligible }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PlainMessageRoutingInput {
+    mobile: bool,
+    own_on_right: bool,
+    is_own: bool,
+    use_compact_view: bool,
+    static_plain_eligible: bool,
+    agent_reply: bool,
+    has_dynamic_card: bool,
+}
+
+impl PlainMessageRoutingInput {
+    fn use_plain_template(self) -> bool {
+        self.static_plain_eligible && !self.agent_reply && !self.has_dynamic_card
+    }
+}
+
+fn select_text_message_template(input: PlainMessageRoutingInput) -> LiveId {
+    let use_plain = input.use_plain_template();
+    if input.mobile {
+        match (input.is_own, use_plain) {
+            (true, true) => id!(MobileOwnPlainMessage),
+            (true, false) => id!(MobileOwnMessage),
+            (false, true) => id!(MobilePlainMessage),
+            (false, false) => id!(MobileMessage),
+        }
+    } else if input.own_on_right {
+        if use_plain { id!(OwnPlainMessage) } else { id!(OwnMessage) }
+    } else if input.use_compact_view {
+        if use_plain { id!(CondensedPlainMessage) } else { id!(CondensedMessage) }
+    } else if use_plain {
+        id!(PlainMessage)
+    } else {
+        id!(Message)
+    }
+}
+
+fn has_dynamic_message_card(
+    event_tl_item: &EventTimelineItem,
+    timeline_kind: &TimelineKind,
+) -> bool {
+    let Some(event_id) = event_tl_item.event_id() else {
+        return false;
+    };
+    let room = timeline_kind.room_id();
+    let in_room_timeline = matches!(timeline_kind, TimelineKind::MainRoom { .. });
+    if !crate::hagency::run_controls::shown_for_event(
+        room,
+        event_id.as_str(),
+        in_room_timeline,
+        |ev| crate::hagency::resend_offers::shown_rows(room.as_str(), ev),
+    )
+    .is_empty()
+    {
+        return true;
+    }
+    #[cfg(feature = "agent_chat")]
+    {
+        if crate::hagency::pending_approvals::for_event(room, event_id.as_str(), in_room_timeline)
+            .is_some()
+        {
+            return true;
+        }
+        if !crate::hagency::pending_questions::for_event(room, event_id.as_str(), in_room_timeline)
+            .is_empty()
+        {
+            return true;
+        }
+        let offer = crate::hagency::resend_offers::for_event(room.as_str(), event_id.as_str());
+        let rows = crate::hagency::resend_offers::shown_rows(room.as_str(), event_id.as_str());
+        if super::shared_permission_notice::message_card(&rows, offer.as_ref(), event_tl_item.is_own())
+            .is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn cached_card<T, V: Clone>(
+    cards: &mut ParsedCards<T, V>,
+    _index: usize,
+    item: &Arc<T>,
+    parse: impl FnOnce() -> V,
+) -> (V, bool) {
+    cards.get_or_parse(item, parse)
+}
+
 /// Creates, populates, and adds a Message liveview widget to the given `PortalList`
 /// with the given `item_id`.
 ///
@@ -5906,6 +7242,8 @@ fn populate_message_view(
     prev_event: Option<&Arc<TimelineItem>>,
     media_cache: &mut MediaCache,
     link_preview_cache: &mut LinkPreviewCache,
+    timeline_item: &Arc<TimelineItem>,
+    parsed_cards: &mut ParsedCards<TimelineItem>,
     fetched_thread_summaries: &HashMap<OwnedEventId, FetchedThreadSummary>,
     pending_thread_summary_fetches: &mut HashSet<OwnedEventId>,
     user_power_levels: &UserPowerLevels,
@@ -5962,6 +7300,45 @@ fn populate_message_view(
     #[cfg(feature = "agent_chat")]
     let mut agent_presentation = AgentMessagePresentation::for_sender_in_room(event_tl_item.sender(), timeline_kind.room_id());
 
+    let room = timeline_kind.room_id();
+    let (derived, same_version) = cached_card(parsed_cards, item_id, timeline_item, ||
+        MessageUi::parse(event_tl_item, msg_like_content, room));
+    // Only the candidate bit belongs to an immutable event. Device trust and
+    // room encryption can change independently and must always be rechecked.
+    let memory = derived.proposal_candidate.then(|| super::room_memory::proposal_of(event_tl_item, room)).flatten();
+    let skill = derived.proposal_candidate.then(|| super::room_skills::proposal_of(event_tl_item, room)).flatten();
+    let proposal_intro = || {
+        if memory.is_some() {
+            Some(super::room_memory::proposal_intro(&super::room_memory::sender_name(event_tl_item)))
+        } else {
+            skill.as_ref().map(|_| super::room_skills::proposal_intro(&super::room_memory::sender_name(event_tl_item)))
+        }
+    };
+
+    // Decide whether an agent's text/notice renders in `content.agent_reply`
+    // *before* populating `content.message`, so agent replies do not parse and
+    // sanitize Markdown/HTML twice on every room open, scroll, or live edit.
+    #[cfg(feature = "agent_chat")]
+    let agent_text = match &msg_like_content.kind {
+        MsgLikeKind::Message(msg) => match msg.msgtype() {
+            MessageType::Text(text) => Some((&text.body, text.formatted.as_ref())),
+            MessageType::Notice(text) => Some((&text.body, text.formatted.as_ref())),
+            _ => None,
+        },
+        _ => None,
+    };
+    #[cfg(feature = "agent_chat")]
+    let agent_text = agent_reply_text(agent_text, memory.is_some() || skill.is_some());
+    #[cfg(feature = "agent_chat")]
+    let agent_reply = renders_as_agent_reply(
+        agent_text.is_some(),
+        event_tl_item.event_id().is_some(),
+        agent_presentation.is_some(),
+    );
+    #[cfg(not(feature = "agent_chat"))]
+    let agent_reply = false;
+
+    let mut using_plain_template = false;
     let (item, used_cached_item) = match &msg_like_content.kind {
         MsgLikeKind::Message(msg) => {
             let room_mention_room_id = if msg.mentions().is_some_and(|m| m.room) {
@@ -5970,76 +7347,81 @@ fn populate_message_view(
             } else {
                 None
             };
-            // Only a text message can be an article; checked before its JSON is read.
-            let article = matches!(msg.msgtype(), MessageType::Text(_))
-                .then(|| event_tl_item.latest_json())
-                .flatten()
-                .and_then(|raw| crate::article_app::backend::ArticleContent::from_event_json(raw.json().get()));
-            match msg.msgtype() {
-                MessageType::Text(_) if article.is_some() && event_tl_item.event_id().is_some() => {
+            let message = msg.msgtype();
+            let card = derived.card;
+            match message {
+                _ if !matches!(card, ParsedCard::Text) => {
                     has_html_body = false;
                     let template = if mobile {
                         if event_tl_item.is_own() { id!(MobileOwnMiniAppMessage) } else { id!(MobileMiniAppMessage) }
                     } else if own_on_right { id!(OwnMiniAppMessage) } else { id!(MiniAppMessage) };
-                    let (item, _) = list.item_with_existed(cx, item_id, template);
-                    item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
-                    web_mini_app = Some(SharedMiniApp::published_article(
-                        article.unwrap(),
-                        timeline_kind.room_id().to_owned(),
-                        event_tl_item.event_id().unwrap().to_owned(),
-                    ));
-                    new_drawn_status.content_drawn = true;
-                    (item, false)
-                }
-                message if message.msgtype() == crate::forwarding::MSGTYPE => {
-                    has_html_body = false;
-                    let template = if mobile {
-                        if event_tl_item.is_own() { id!(MobileOwnMiniAppMessage) } else { id!(MobileMiniAppMessage) }
-                    } else if own_on_right { id!(OwnMiniAppMessage) } else { id!(MiniAppMessage) };
-                    let (item, _) = list.item_with_existed(cx, item_id, template);
-                    item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
-                    forward_bundle = ForwardBundle::from_message(message);
-                    if forward_bundle.is_none() {
-                        let content = item.html_or_plaintext(cx, ids!(content.message));
-                        populate_text_message_content(cx, &content, message.body(), None, None, None, None, None);
-                    }
-                    new_drawn_status.content_drawn = true;
-                    (item, false)
-                }
-                message if matches!(message.msgtype(), crate::mini_app::MSGTYPE | crate::article_app::MSGTYPE) => {
-                    has_html_body = false;
-                    let template = if mobile {
-                        if event_tl_item.is_own() { id!(MobileOwnMiniAppMessage) } else { id!(MobileMiniAppMessage) }
-                    } else if own_on_right { id!(OwnMiniAppMessage) } else { id!(MiniAppMessage) };
-                    let (item, _) = list.item_with_existed(cx, item_id, template);
-                    item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
-                    match SharedMiniApp::from_message(message) {
-                        Ok(app) => { web_mini_app = Some(app); }
-                        Err(_) => {
+                    let (item, existed) = list.item_with_existed(cx, item_id, template);
+                    let cached = same_version && existed && item_drawn_status.content_drawn;
+                    let fallback = match card {
+                        ParsedCard::Forward(bundle) => {
+                            forward_bundle = bundle;
+                            forward_bundle.is_none().then(|| message.body())
+                        }
+                        ParsedCard::App(app) => {
+                            web_mini_app = app;
+                            web_mini_app.is_none().then(|| crate::i18n::tr("This mini-app card is unsupported or invalid."))
+                        }
+                        ParsedCard::Text => unreachable!(),
+                    };
+                    if !cached {
+                        item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
+                        if let Some(body) = fallback {
                             let content = item.html_or_plaintext(cx, ids!(content.message));
-                            populate_text_message_content(cx, &content, crate::i18n::tr("This mini-app card is unsupported or invalid."), None, None, None, None, None);
+                            populate_text_message_content(cx, &content, body, None, None, None, None, None);
                         }
                     }
                     new_drawn_status.content_drawn = true;
-                    (item, false)
+                    (item, cached)
                 }
                 MessageType::Text(TextMessageEventContent { body, formatted, .. }) => {
                     has_html_body = formatted.as_ref().is_some_and(|f| f.format == MessageFormat::Html);
-                    let template = if mobile {
-                        if event_tl_item.is_own() { id!(MobileOwnMessage) } else { id!(MobileMessage) }
-                    } else if own_on_right {
-                        id!(OwnMessage)
-                    } else if use_compact_view {
-                        id!(CondensedMessage)
-                    } else {
-                        id!(Message)
+                    let has_dynamic_card = derived.plain_template_eligible
+                        && !agent_reply
+                        && has_dynamic_message_card(event_tl_item, timeline_kind);
+                    let routing = PlainMessageRoutingInput {
+                        mobile,
+                        own_on_right,
+                        is_own: event_tl_item.is_own(),
+                        use_compact_view,
+                        static_plain_eligible: derived.plain_template_eligible,
+                        agent_reply,
+                        has_dynamic_card,
                     };
+                    using_plain_template = routing.use_plain_template();
+                    let template = select_text_message_template(routing);
                     let (item, existed) = list.item_with_existed(cx, item_id, template);
                     if existed && item_drawn_status.content_drawn {
                         (item, true)
+                    } else if agent_reply {
+                        item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
+                        new_drawn_status.content_drawn = true;
+                        (item, false)
+                    } else if using_plain_template {
+                        let html_or_plaintext_ref =
+                            item.html_or_plaintext(cx, ids!(content.message));
+                        if existed && item.as_message().event_id_differs(&event_tl_item.identifier()) {
+                            html_or_plaintext_ref.reset_for_recycle(cx);
+                        }
+                        let (body, _) = present_message_body(
+                            #[cfg(feature = "agent_chat")]
+                            &mut agent_presentation,
+                            body,
+                            None,
+                        );
+                        html_or_plaintext_ref.show_plaintext(cx, &body);
+                        new_drawn_status.content_drawn = true;
+                        (item, false)
                     } else {
                         let html_or_plaintext_ref =
                             item.html_or_plaintext(cx, ids!(content.message));
+                        if existed && item.as_message().event_id_differs(&event_tl_item.identifier()) {
+                            html_or_plaintext_ref.reset_for_recycle(cx);
+                        }
                         let mut link_preview_ref =
                             item.link_preview(cx, ids!(content.link_preview_view));
                         let (body, formatted) = present_message_body(
@@ -6061,7 +7443,7 @@ fn populate_message_view(
                             link_preview_ref.populate_below_message(cx, &[], media_cache, link_preview_cache, &populate_image_message_content);
                         }
                         // A memory proposal sent as text gives way to its intro too (the card shows it).
-                        let (body, formatted) = match proposal_card_intro(event_tl_item, timeline_kind.room_id()) {
+                        let (body, formatted) = match proposal_intro() {
                             Some(intro) => (Cow::Owned(intro), None),
                             None => (body, formatted),
                         };
@@ -6095,6 +7477,10 @@ fn populate_message_view(
                     let (item, existed) = list.item_with_existed(cx, item_id, template);
                     if existed && item_drawn_status.content_drawn {
                         (item, true)
+                    } else if agent_reply {
+                        item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
+                        new_drawn_status.content_drawn = true;
+                        (item, false)
                     } else {
                         let html_or_plaintext_ref = item.html_or_plaintext(cx, ids!(content.message));
                         // Apply gray color to all text styles for notice messages.
@@ -6123,7 +7509,7 @@ fn populate_message_view(
                             formatted.as_ref(),
                         );
                         // A memory proposal shows as a card; its notice body gives way to one intro line.
-                        let memory_intro = proposal_card_intro(event_tl_item, timeline_kind.room_id());
+                        let memory_intro = proposal_intro();
                         let (body, formatted) = match memory_intro.as_deref() {
                             Some(intro) => (Cow::Borrowed(intro), None),
                             None => (body, formatted),
@@ -6304,6 +7690,10 @@ fn populate_message_view(
                     let (item, existed) = list.item_with_existed(cx, item_id, template);
                     if existed && item_drawn_status.content_drawn {
                         (item, true)
+                    } else if agent_reply {
+                        item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
+                        new_drawn_status.content_drawn = true;
+                        (item, false)
                     } else {
                         let html_or_plaintext_ref =
                             item.html_or_plaintext(cx, ids!(content.message));
@@ -6435,14 +7825,19 @@ fn populate_message_view(
                     let (item, existed) = list.item_with_existed(cx, item_id, template);
                     if existed && item_drawn_status.content_drawn {
                         (item, true)
+                    } else if agent_reply {
+                        item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
+                        new_drawn_status.content_drawn = true;
+                        (item, false)
                     } else {
                         let html_or_plaintext_ref =
                             item.html_or_plaintext(cx, ids!(content.message));
                         item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
-                        new_drawn_status.content_drawn = populate_audio_message_content(
+                        new_drawn_status.content_drawn = populate_audio_message_content_with_event(
                             cx,
                             &html_or_plaintext_ref,
                             audio,
+                            Some(event_tl_item),
                         );
                         (item, false)
                     }
@@ -6455,28 +7850,69 @@ fn populate_message_view(
                         size: video.info.as_ref().and_then(|i| i.size).map(u64::from),
                         kind: DownloadKind::Video,
                     });
-                    let template = if mobile {
-                        if event_tl_item.is_own() { id!(MobileOwnMessage) } else { id!(MobileMessage) }
-                    } else if own_on_right {
-                        id!(OwnMessage)
-                    } else if use_compact_view {
-                        id!(CondensedMessage)
+                    let has_preview = !agent_reply
+                        && video.info.as_ref().is_some_and(|info| {
+                            info.thumbnail_source.is_some()
+                                || (info.blurhash.is_some()
+                                    && info.width.is_some()
+                                    && info.height.is_some())
+                        });
+                    if has_preview {
+                        let template = if mobile {
+                            if event_tl_item.is_own() { id!(MobileOwnImageMessage) } else { id!(MobileImageMessage) }
+                        } else if own_on_right {
+                            id!(OwnImageMessage)
+                        } else if use_compact_view {
+                            id!(CondensedImageMessage)
+                        } else {
+                            id!(ImageMessage)
+                        };
+                        let (item, existed) = list.item_with_existed(cx, item_id, template);
+                        if existed && item_drawn_status.content_drawn {
+                            (item, true)
+                        } else {
+                            let text_or_image_ref = item.text_or_image(cx, ids!(content.message.image));
+                            let thumb_drawn = populate_video_thumbnail_content(
+                                cx,
+                                &text_or_image_ref,
+                                video,
+                                media_cache,
+                            );
+                            let caption_view = item.view(cx, ids!(content.message.caption_view));
+                            let caption_ref = item.html_or_plaintext(cx, ids!(content.message.caption_view.caption));
+                            caption_ref.show_html(cx, format_video_metadata_html(video, false));
+                            caption_view.set_visible(cx, true);
+                            new_drawn_status.content_drawn = thumb_drawn;
+                            (item, false)
+                        }
                     } else {
-                        id!(Message)
-                    };
-                    let (item, existed) = list.item_with_existed(cx, item_id, template);
-                    if existed && item_drawn_status.content_drawn {
-                        (item, true)
-                    } else {
-                        let html_or_plaintext_ref =
-                            item.html_or_plaintext(cx, ids!(content.message));
-                        item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
-                        new_drawn_status.content_drawn = populate_video_message_content(
-                            cx,
-                            &html_or_plaintext_ref,
-                            video,
-                        );
-                        (item, false)
+                        let template = if mobile {
+                            if event_tl_item.is_own() { id!(MobileOwnMessage) } else { id!(MobileMessage) }
+                        } else if own_on_right {
+                            id!(OwnMessage)
+                        } else if use_compact_view {
+                            id!(CondensedMessage)
+                        } else {
+                            id!(Message)
+                        };
+                        let (item, existed) = list.item_with_existed(cx, item_id, template);
+                        if existed && item_drawn_status.content_drawn {
+                            (item, true)
+                        } else if agent_reply {
+                            item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
+                            new_drawn_status.content_drawn = true;
+                            (item, false)
+                        } else {
+                            let html_or_plaintext_ref =
+                                item.html_or_plaintext(cx, ids!(content.message));
+                            item.link_preview(cx, ids!(content.link_preview_view)).clear(cx);
+                            new_drawn_status.content_drawn = populate_video_message_content(
+                                cx,
+                                &html_or_plaintext_ref,
+                                video,
+                            );
+                            (item, false)
+                        }
                     }
                 }
                 MessageType::VerificationRequest(verification) => {
@@ -6662,41 +8098,21 @@ fn populate_message_view(
         }
     };
 
-    // An agent's text reply renders in `content.agent_reply` (below), not in
-    // `content.message`. Give `content.message` its final visibility once:
-    // showing it here and hiding it again below changed it twice per draw, and
-    // each change redrew the timeline, so an agent reply on screen redrew the
-    // window every frame.
-    #[cfg(feature = "agent_chat")]
-    let agent_text = match &msg_like_content.kind {
-        MsgLikeKind::Message(msg) => match msg.msgtype() {
-            MessageType::Text(text) => Some((&text.body, text.formatted.as_ref())),
-            MessageType::Notice(text) => Some((&text.body, text.formatted.as_ref())),
-            _ => None,
-        },
-        _ => None,
-    };
-    // A proposal shows only its card and the intro line in `content.message`: the
-    // Agent reply renderer would draw the raw proposal body again below the card.
-    #[cfg(feature = "agent_chat")]
-    let agent_text = agent_reply_text(agent_text, proposal_card_intro(event_tl_item, timeline_kind.room_id()).is_some());
-    #[cfg(feature = "agent_chat")]
-    let agent_reply = renders_as_agent_reply(
-        agent_text.is_some(),
-        event_tl_item.event_id().is_some(),
-        agent_presentation.is_some(),
-    );
-    #[cfg(not(feature = "agent_chat"))]
-    let agent_reply = false;
     // Alternative card renderers can source their body from another event.
     #[cfg(feature = "tsp")]
     let tsp_body_visible = web_mini_app.is_none() && forward_bundle.is_none() && !agent_reply;
-    item.widget(cx, ids!(content.message)).set_visible(cx, web_mini_app.is_none() && forward_bundle.is_none() && !agent_reply);
-    item.forward_card(cx, ids!(content.forward_card)).set_bundle(cx, forward_bundle);
-    new_drawn_status.content_drawn &= item.mini_app_card(cx, ids!(content.mini_app_card)).set_app(
-        cx, web_mini_app, timeline_kind,
-        |source| media_cache.try_get_media_or_fetch(source, MediaFormat::File).0,
-    );
+    if !used_cached_item && !using_plain_template {
+        item.widget(cx, ids!(content.message)).set_visible(cx, web_mini_app.is_none() && forward_bundle.is_none() && !agent_reply);
+        if let Some(card) = message_card_slot(cx, &item, ids!(content.forward_card), forward_bundle.is_some()) {
+            card.as_forward_card().set_bundle(cx, forward_bundle);
+        }
+        if let Some(card) = message_card_slot(cx, &item, ids!(content.mini_app_card), web_mini_app.is_some()) {
+            new_drawn_status.content_drawn &= card.as_mini_app_card().set_app(
+                cx, web_mini_app, timeline_kind,
+                |source| media_cache.try_get_media_or_fetch(source, MediaFormat::File).0,
+            );
+        }
+    }
 
     let timeline_event_id = event_tl_item.identifier();
 
@@ -6723,15 +8139,27 @@ fn populate_message_view(
             item_id,
         );
         populate_read_receipts(&item, cx, timeline_kind, event_tl_item);
-        let mobile_reply = item.widget(cx, ids!(mobile_reply_preview));
-        let reply = if mobile_reply.is_empty() { item.widget(cx, ids!(replied_to_message)) } else { mobile_reply };
-        let is_reply_fully_drawn = draw_replied_to_message(
-            cx,
-            &reply,
-            timeline_kind,
-            msg_like_content.in_reply_to.as_ref(),
-            event_tl_item.event_id(),
-        );
+        let is_reply_fully_drawn = if using_plain_template {
+            true
+        } else {
+            let mobile_reply = item.lazy_view(cx, ids!(mobile_reply_preview));
+            let in_reply_to = msg_like_content.in_reply_to.as_ref();
+            let reply = if mobile_reply.is_empty() {
+                message_card_slot(cx, &item, ids!(quote_slot), in_reply_to.is_some())
+            } else {
+                mobile_reply.set_visible(cx, in_reply_to.is_some());
+                in_reply_to.is_some().then(|| mobile_reply.content())
+            };
+            reply.is_none_or(|reply| {
+                draw_replied_to_message(
+                    cx,
+                    &reply,
+                    timeline_kind,
+                    in_reply_to,
+                    event_tl_item.event_id(),
+                )
+            })
+        };
         let is_thread_summary_fully_drawn = populate_thread_root_summary(
             cx,
             &item,
@@ -6769,6 +8197,7 @@ fn populate_message_view(
             pinned_events,
             has_html_body,
             timeline_kind.thread_root_event_id().is_some(),
+            agent_reply,
         ),
         should_be_highlighted: event_tl_item.is_highlighted() || has_room_mention,
         selected_text: None,
@@ -6782,7 +8211,15 @@ fn populate_message_view(
         })
         .unwrap_or_default();
     let is_reply_expanded = expanded_reply_previews.contains(&message_details.timeline_event_id);
-    let usage_identity = format!("{}|{}|{:?}", crate::sliding_sync::current_user_id().map(|id|id.to_string()).unwrap_or_default(), timeline_kind.room_id(), message_details.timeline_event_id);
+    let usage = derived.usage.as_ref().map(|(_, details)| details.as_ref());
+    let usage_identity = (!used_cached_item && usage.is_some()).then(|| {
+        format!(
+            "{}|{}|{:?}",
+            crate::sliding_sync::current_user_id().map(|id| id.to_string()).unwrap_or_default(),
+            timeline_kind.room_id(),
+            message_details.timeline_event_id,
+        )
+    });
     item.as_message().set_data(
         cx,
         message_details,
@@ -6794,77 +8231,90 @@ fn populate_message_view(
         is_blocked_by_failed_send,
         is_room_encrypted,
     );
+    if !used_cached_item {
+        item.as_message().mark_bubble_layout_dirty();
+    }
 
-    let usage = match &msg_like_content.kind {
-        MsgLikeKind::Message(msg) => match msg.msgtype() {
-            MessageType::Text(text) => crate::shared::agent_usage::parse_usage(event_tl_item.sender().localpart(), &text.body, text.formatted.is_some()),
+    if !using_plain_template {
+        let answer = match (&msg_like_content.kind, &derived.usage) {
+            (MsgLikeKind::Message(msg), Some((end, _))) => msg.msgtype().body().get(..*end),
             _ => None,
-        },
-        _ => None,
-    };
-    {
-        use crate::shared::agent_usage::AgentUsageWidgetRefExt;
-        item.agent_usage(cx,ids!(content.agent_usage)).populate(cx,usage_identity.clone(),usage.as_ref());
-        // Both placements share the same event key; only the name row has a button.
-        item.agent_usage(cx,ids!(content.username_view.agent_usage_toggle)).populate(cx,usage_identity,usage.as_ref());
-        if !mobile && use_compact_view {
-            item.view(cx,ids!(content.username_view)).set_visible(cx,usage.is_some());
-            if usage.is_some() {
-                let username=get_profile_display_name(event_tl_item).unwrap_or_else(||event_tl_item.sender().localpart().to_owned());
-                item.label(cx,ids!(content.username)).set_text(cx,&username);
+        };
+        {
+            if !used_cached_item {
+                populate_usage_cards(cx, &item, usage_identity.unwrap_or_default(), usage);
+            } else if usage.is_some() {
+                // The name row and footer share the expanded state.
+                use crate::shared::agent_usage::AgentUsageWidgetRefExt;
+                item.agent_usage(cx, ids!(content.agent_usage.card)).refresh_expansion(cx);
+                item.agent_usage(cx, ids!(content.username_view.agent_usage_toggle.card)).refresh_expansion(cx);
+            }
+            if !mobile && use_compact_view {
+                item.view(cx,ids!(content.username_view)).set_visible(cx,usage.is_some());
+                if usage.is_some() {
+                    let username=get_profile_display_name(event_tl_item).unwrap_or_else(||event_tl_item.sender().localpart().to_owned());
+                    item.label(cx,ids!(content.username)).set_text(cx,&username);
+                }
+            }
+            if let Some(answer)=answer && !used_cached_item && !agent_reply {
+                let content=item.html_or_plaintext(cx,ids!(content.message));
+                populate_text_message_content(cx,&content,answer,None,has_room_mention.then(||timeline_kind.room_id()),None,None,None);
             }
         }
-        if let Some(usage)=&usage && !used_cached_item {
-            let content=item.html_or_plaintext(cx,ids!(content.message));
-            populate_text_message_content(cx,&content,usage.answer,None,has_room_mention.then(||timeline_kind.room_id()),None,None,None);
-        }
-    }
-    #[cfg(feature = "agent_chat")]
-    if !used_cached_item {
-        use crate::agent_chat::reply::AgentReplyWidgetRefExt;
-        let reply = item.agent_reply(cx, ids!(content.agent_reply));
-        if let (Some((body, formatted)), Some(mut presentation), Some(event_id)) =
-            (agent_text, agent_presentation.clone(), event_tl_item.event_id())
+        #[cfg(feature = "agent_chat")]
+        if !used_cached_item
+            && let Some(card) = message_card_slot(cx, &item, ids!(content.agent_reply), agent_reply)
         {
-            let (body, formatted) = presentation.present(usage.as_ref().map_or(body.as_str(),|u|u.answer), formatted);
-            let identity = format!("{}|{}|{}", crate::sliding_sync::current_user_id().map(|id| id.to_string()).unwrap_or_default(), timeline_kind.room_id(), event_id);
-            let fresh = crate::agent_chat::reply::event_is_fresh(event_tl_item);
-            reply.populate(cx, identity, &body, formatted.as_deref(), crate::agent_chat::reply::event_is_live(event_tl_item), fresh);
-        } else {
-            reply.hide(cx);
+            use crate::agent_chat::reply::AgentReplyWidgetRefExt;
+            let reply = card.as_agent_reply();
+            if let (Some((body, formatted)), Some(presentation), Some(event_id)) =
+                (agent_text, agent_presentation.as_mut(), event_tl_item.event_id())
+            {
+                let (body, formatted) = presentation.present(answer.unwrap_or(body.as_str()), formatted);
+                let identity = format!("{}|{}|{}", crate::sliding_sync::current_user_id().map(|id| id.to_string()).unwrap_or_default(), timeline_kind.room_id(), event_id);
+                let fresh = crate::agent_chat::reply::event_is_fresh(event_tl_item);
+                reply.populate(cx, identity, &body, formatted.as_deref(), crate::agent_chat::reply::event_is_live(event_tl_item), fresh);
+            } else {
+                reply.hide(cx);
+            }
         }
-    }
 
-    // The approval card must be (re)set on every non-cached populate: a recycled
-    // Message widget may have shown a card for a different message before.
-    #[cfg(feature = "agent_chat")]
-    if !used_cached_item {
-        use crate::agent_chat::octos_card::OctosActionCardWidgetRefExt;
-        item.octos_action_card(cx, ids!(content.octos_action_card)).populate(cx, timeline_kind.room_id(), event_tl_item);
-        {
-            use crate::agent_chat::gitfab_card::GitfabStageCardWidgetRefExt;
-            item.gitfab_stage_card(cx, ids!(content.gitfab_stage_card)).populate(cx, event_tl_item);
+        // The approval card must be (re)set on every non-cached populate: a recycled
+        // Message widget may have shown a card for a different message before.
+        #[cfg(feature = "agent_chat")]
+        if !used_cached_item {
+            use crate::agent_chat::octos_card::OctosActionCardWidgetRefExt;
+            item.octos_action_card(cx, ids!(content.octos_action_card)).populate(cx, timeline_kind.room_id(), event_tl_item);
+            {
+                use crate::agent_chat::gitfab_card::{GitfabStageCardWidgetRefExt, line_for_event};
+                let line = line_for_event(event_tl_item);
+                if let Some(card) = message_card_slot(cx, &item, ids!(content.gitfab_stage_card), line.is_some()) {
+                    card.as_gitfab_stage_card().show_line(cx, line);
+                }
+            }
+            populate_agent_chat_approval_card(
+                cx,
+                &item,
+                event_tl_item,
+                timeline_kind.room_id(),
+                agent_chat_message.as_ref(),
+                agent_chat_approvals,
+            );
+            if agent_chat_message.is_none() && !populate_shared_permission_card(cx, &item, event_tl_item, timeline_kind) {
+                populate_resend_card(cx, &item, event_tl_item, timeline_kind);
+            }
+            populate_agent_question_card(cx, &item, event_tl_item, timeline_kind);
         }
-        populate_agent_chat_approval_card(
-            cx,
-            &item,
-            event_tl_item,
-            timeline_kind.room_id(),
-            agent_chat_message.as_ref(),
-            agent_chat_approvals,
-        );
-        if agent_chat_message.is_none() && !populate_shared_permission_card(cx, &item, event_tl_item, timeline_kind) {
-            populate_resend_card(cx, &item, event_tl_item, timeline_kind);
+        if !used_cached_item {
+            populate_agent_run_cards(cx, &item, event_tl_item, timeline_kind);
+            // TODO(R4): this file is over budget; split message-card population into its own module.
+            if let Some(card) = message_card_slot(cx, &item, ids!(content.memory_proposal_card), memory.is_some()) {
+                card.as_memory_proposal_card().show(cx, timeline_kind.room_id(), memory);
+            }
+            if let Some(card) = message_card_slot(cx, &item, ids!(content.skill_proposal_card), skill.is_some()) {
+                card.as_skill_proposal_card().show(cx, timeline_kind.room_id(), skill);
+            }
         }
-        populate_agent_question_card(cx, &item, event_tl_item, timeline_kind);
-    }
-    if !used_cached_item {
-        populate_agent_run_cards(cx, &item, event_tl_item, timeline_kind);
-        // TODO(R4): this file is over budget; split message-card population into its own module.
-        item.memory_proposal_card(cx, ids!(content.memory_proposal_card))
-            .show(cx, timeline_kind.room_id(), super::room_memory::proposal_of(event_tl_item, timeline_kind.room_id()));
-        item.skill_proposal_card(cx, ids!(content.skill_proposal_card))
-            .show(cx, timeline_kind.room_id(), super::room_skills::proposal_of(event_tl_item, timeline_kind.room_id()));
     }
 
     // If `used_cached_item` is false, we should always redraw the profile, even if profile_drawn is true.
@@ -6899,14 +8349,39 @@ fn populate_message_view(
             #[cfg(feature = "agent_chat")]
             {
                 let mut badge = item.widget(cx, ids!(content.username_view.agent_badge));
-                match agent_presentation.as_ref() {
+                let target_style = match agent_presentation.as_ref() {
                     Some(presentation) => {
                         badge.set_visible(cx, true);
-                        let mut label = item.label(cx, ids!(content.username_view.agent_badge.agent_badge_label));
+                        let label = item.label(cx, ids!(content.username_view.agent_badge.agent_badge_label));
                         label.set_text(cx, &presentation.badge_text());
                         // Workflow roles get the accent pair; a plain agent the neutral one.
-                        // Widgets are recycled, so both branches must set both colours.
-                        if presentation.role.is_some() {
+                        if presentation.role.is_some() { 1u8 } else { 2u8 }
+                    }
+                    None => {
+                        let framework = crate::agent_access::framework_label(event_tl_item.sender());
+                        badge.set_visible(cx, framework.is_some());
+                        if let Some(framework) = framework {
+                            let label = item.label(cx, ids!(content.username_view.agent_badge.agent_badge_label));
+                            label.set_text(cx, framework);
+                            2u8
+                        } else {
+                            0u8
+                        }
+                    },
+                };
+                if target_style != 0 {
+                    let needs_style = item.as_message().borrow_mut().is_none_or(|mut msg| {
+                        let key = (msg.appearance.revision, target_style);
+                        if msg.applied_badge_style == Some(key) {
+                            false
+                        } else {
+                            msg.applied_badge_style = Some(key);
+                            true
+                        }
+                    });
+                    if needs_style {
+                        let mut label = item.label(cx, ids!(content.username_view.agent_badge.agent_badge_label));
+                        if target_style == 1 {
                             script_apply_eval!(cx, badge, { draw_bg +: { color: (mod.widgets.RBX_ACCENT_SOFT) } });
                             script_apply_eval!(cx, label, { draw_text +: { color: (mod.widgets.RBX_ACCENT) } });
                         } else {
@@ -6914,16 +8389,6 @@ fn populate_message_view(
                             script_apply_eval!(cx, label, { draw_text +: { color: (mod.widgets.RBX_NEUTRAL_FG) } });
                         }
                     }
-                    None => {
-                        let framework = crate::agent_access::framework_label(event_tl_item.sender());
-                        badge.set_visible(cx, framework.is_some());
-                        if let Some(framework) = framework {
-                            let mut label = item.label(cx, ids!(content.username_view.agent_badge.agent_badge_label));
-                            label.set_text(cx, framework);
-                            script_apply_eval!(cx, badge, {draw_bg +: {color: (mod.widgets.RBX_NEUTRAL_BG)}});
-                            script_apply_eval!(cx, label, {draw_text +: {color: (mod.widgets.RBX_NEUTRAL_FG)}});
-                        }
-                    },
                 }
             }
             new_drawn_status.profile_drawn = profile_drawn;
@@ -6958,7 +8423,7 @@ fn populate_message_view(
 
     // Set the "edited" indicator if this message was edited, otherwise hide it
     // (this widget may be reused for a non-edited message at the same row).
-    let edited_indicator = item.edited_indicator(cx, ids!(edited_indicator));
+    let edited_indicator = item.lazy_view(cx, ids!(edited_indicator));
     if msg_like_content.as_message().is_some_and(|m| m.is_edited()) {
         #[cfg(feature = "agent_chat")]
         let streaming = crate::agent_chat::reply::event_is_live(event_tl_item)
@@ -6966,19 +8431,28 @@ fn populate_message_view(
             && crate::agent_chat::agents::is_agent_localpart(event_tl_item.sender().localpart());
         #[cfg(not(feature = "agent_chat"))]
         let streaming = false;
-        if streaming { edited_indicator.hide(cx); }
-        else { edited_indicator.set_latest_edit(cx, event_tl_item); }
-    } else {
-        edited_indicator.hide(cx);
+        if streaming {
+            if edited_indicator.visible() {
+                edited_indicator.content().as_edited_indicator().hide(cx);
+                edited_indicator.set_visible(cx, false);
+            }
+        } else {
+            edited_indicator.set_visible(cx, true);
+            edited_indicator.content().as_edited_indicator().set_latest_edit(cx, timeline_kind.room_id(), event_tl_item);
+        }
+    } else if edited_indicator.visible() {
+        edited_indicator.content().as_edited_indicator().hide(cx);
+        edited_indicator.set_visible(cx, false);
     }
 
     #[cfg(feature = "tsp")] {
         use crate::tsp::{message_signature::timeline_signature, tsp_sign_indicator::TspSignIndicatorWidgetRefExt};
-        let indicator = item.tsp_sign_indicator(cx, ids!(profile.tsp_sign_indicator));
+        let indicator = item.lazy_view(cx, ids!(profile.tsp_sign_indicator));
         if let Some(state) = tsp_body_visible.then(|| timeline_signature(event_tl_item, msg_like_content)).flatten() {
-            indicator.show_with_state(cx, state);
+            indicator.set_visible(cx, true);
+            indicator.content().as_tsp_sign_indicator().show_with_state(cx, state);
         } else {
-            indicator.hide(cx);
+            indicator.set_visible(cx, false);
         }
     }
 
@@ -7020,15 +8494,15 @@ fn populate_agent_chat_approval_card(
     message: Option<&ApprovalMessage>,
     approvals: &mut ApprovalUiState,
 ) {
-    let card = item.agent_approval_card(cx, ids!(content.agent_approval_card));
     let (Some(ApprovalMessage::Request(request)), Some(event_id)) = (message, event_tl_item.event_id()) else {
-        card.set_state(cx, None);
-        if event_tl_item.event_id().is_some()
+        let pending = event_tl_item.event_id().is_some()
             && event_tl_item.original_json()
+                .filter(|raw| raw.json().get().contains("waiting_for_owner"))
                 .and_then(|raw| raw.get_field::<serde_json::Value>("content").ok()).flatten()
-                .is_some_and(|content| crate::agent_chat::approval::public_approval_notice_agent(&content).is_some())
-        {
-            card.show_pending(cx, room_id);
+                .is_some_and(|content| crate::agent_chat::approval::public_approval_notice_agent(&content).is_some());
+        if let Some(card) = message_card_slot(cx, item, ids!(content.agent_approval_card), pending) {
+            let card = card.as_agent_approval_card();
+            if pending { card.show_pending(cx, room_id); } else { card.set_state(cx, None); }
         }
         return;
     };
@@ -7038,7 +8512,14 @@ fn populate_agent_chat_approval_card(
     } else {
         approvals.untrack_live(event_id);
     }
-    card.set_state(cx, Some(&ApprovalCardState::new(request, decision)));
+    show_message_approval(cx, item, &ApprovalCardState::new(request, decision));
+}
+
+#[cfg(feature = "agent_chat")]
+fn show_message_approval(cx: &mut Cx, item: &WidgetRef, state: &ApprovalCardState) {
+    if let Some(card) = message_card_slot(cx, item, ids!(content.agent_approval_card), true) {
+        card.as_agent_approval_card().set_state(cx, Some(state));
+    }
 }
 
 /// Shows a pending shared-execution permission request on the message that
@@ -7055,7 +8536,6 @@ fn populate_shared_permission_card(
 ) -> bool {
     use crate::agent_chat::approval::{ActionStyle, ApprovalAction, ApprovalDecisionState};
     use crate::hagency::pending_approvals::{self, LocalDecision};
-    let card = item.agent_approval_card(cx, ids!(content.agent_approval_card));
     let Some(event_id) = event_tl_item.event_id() else { return false };
     let in_room_timeline = matches!(timeline_kind, TimelineKind::MainRoom { .. });
     let Some(pending) = pending_approvals::for_event(timeline_kind.room_id(), event_id.as_str(), in_room_timeline) else {
@@ -7075,15 +8555,13 @@ fn populate_shared_permission_card(
     let decision = match &pending.local {
         LocalDecision::Sending(d) => ApprovalDecisionState::Sending(chosen(d)),
         LocalDecision::Sent(d) => ApprovalDecisionState::Confirmed(pending_approvals::sent_status(d).into()),
+        _ if pending.local.timed_out() || pending.expires_at_ms().is_some_and(|t| t <= now) => ApprovalDecisionState::Confirmed("Approval timed out".into()),
         LocalDecision::Failed(..) => ApprovalDecisionState::Pending,
-        LocalDecision::None if pending.expires_at_ms().is_some_and(|t| t <= now) => ApprovalDecisionState::Expired,
         LocalDecision::None if pending.row["encryptedPending"] == true => ApprovalDecisionState::Confirmed("Approval becomes available after the encrypted details arrive.".into()),
         LocalDecision::None if !pending.can_decide() => ApprovalDecisionState::Confirmed(crate::i18n::format("Waiting for resource owner {owner}", &[("owner", pending.owner_mxid().to_owned())])),
         LocalDecision::None => ApprovalDecisionState::Pending,
     };
-    card.set_state(cx, Some(&crate::agent_chat::approval_card::ApprovalCardState { title, summary, decision, actions,
-        }),
-    );
+    show_message_approval(cx, item, &ApprovalCardState { title, summary, decision, actions });
     true
 }
 
@@ -7115,7 +8593,34 @@ fn populate_resend_card(
         .and_then(|id| crate::profile::user_profile_cache::get_user_display_name_for_room(cx, id, Some(room), true).into_option())
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| agent.to_owned()));
-    item.agent_approval_card(cx, ids!(content.agent_approval_card)).set_state(cx, Some(&state));
+    show_message_approval(cx, item, &state);
+}
+
+/// The name-row toggle and the details below the answer share an event key.
+fn populate_usage_cards(
+    cx: &mut Cx,
+    item: &WidgetRef,
+    identity: String,
+    usage: Option<&str>,
+) {
+    use crate::shared::agent_usage::AgentUsageWidgetRefExt;
+    let show = usage.is_some();
+    if let Some(card) = message_card_slot(cx, item, ids!(content.agent_usage), show) {
+        card.as_agent_usage().populate_details(cx, identity.clone(), usage);
+    }
+    if let Some(card) = message_card_slot(cx, item, ids!(content.username_view.agent_usage_toggle), show) {
+        card.as_agent_usage().populate_details(cx, identity, usage);
+    }
+}
+
+/// Skip empty slots on ordinary messages. Return an already-built card once
+/// when hiding it, so it can clear its old event, draft and preview state.
+fn message_card_slot(cx: &mut Cx, item: &WidgetRef, path: &[LiveId], show: bool) -> Option<WidgetRef> {
+    let slot = item.page_flip(cx, path);
+    if slot.is_empty() || (!show && !slot.visible()) { return None; }
+    let card = slot.page(cx, id!(card))?;
+    slot.set_visible(cx, show);
+    Some(card)
 }
 
 /// A valid Agent run status event (`im.hagency.agent_run`); the run card
@@ -7163,8 +8668,10 @@ fn populate_agent_run_cards(
     .into_iter()
     .enumerate()
     {
-        item.agent_run_card(cx, path)
-            .set_entry(cx, entries.get(index));
+        let entry = entries.get(index);
+        if let Some(card) = message_card_slot(cx, item, path, entry.is_some()) {
+            card.as_agent_run_card().set_entry(cx, entry);
+        }
     }
 }
 
@@ -7188,7 +8695,9 @@ fn populate_agent_question_card(
     debug_assert_eq!(paths.len(), crate::hagency::pending_questions::MAX_CARDS_PER_MESSAGE);
     for (index, path) in paths.into_iter().enumerate() {
         let view = shown.get(index).map(|q| crate::hagency::pending_questions::view(q, current_unix_time_millis()));
-        item.agent_question_card(cx, path).set_view(cx, view.as_ref());
+        if let Some(card) = message_card_slot(cx, item, path, view.is_some()) {
+            card.as_agent_question_card().set_view(cx, view.as_ref());
+        }
     }
 }
 
@@ -7294,6 +8803,114 @@ fn populate_media_caption(
     caption_view.set_visible(cx, should_show);
 }
 
+fn blurhash_dimensions(width: u32, height: u32) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let aspect_ratio: f32 = width as f32 / height as f32;
+    let (mut capped_width, mut capped_height) = (width, height);
+    if capped_height > BLURHASH_IMAGE_MAX_SIZE {
+        capped_height = BLURHASH_IMAGE_MAX_SIZE;
+        capped_width = (capped_height as f32 * aspect_ratio).floor().max(1.0) as u32;
+    }
+    if capped_width > BLURHASH_IMAGE_MAX_SIZE {
+        capped_width = BLURHASH_IMAGE_MAX_SIZE;
+        capped_height = (capped_width as f32 / aspect_ratio).floor().max(1.0) as u32;
+    }
+    Some((capped_width.max(1), capped_height.max(1)))
+}
+
+/// Bounded UI-thread LRU cache of decoded 32px blurhash GPU textures so repeated
+/// draws and row recycling bind an existing `Texture` in O(1) without re-running
+/// cosine decoding or allocating duplicate GPU textures.
+mod blurhash_texture_cache {
+    use super::*;
+    use std::collections::VecDeque;
+
+    pub(super) const MAX_CACHED_TEXTURES: usize = 128;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    struct Key {
+        blurhash: String,
+        width: u32,
+        height: u32,
+    }
+
+    #[derive(Default)]
+    struct Cache {
+        entries: HashMap<Key, Texture>,
+        lru: VecDeque<Key>,
+    }
+
+    impl Cache {
+        fn get(&mut self, key: &Key) -> Option<Texture> {
+            let texture = self.entries.get(key)?.clone();
+            if let Some(pos) = self.lru.iter().position(|k| k == key) {
+                self.lru.remove(pos);
+            }
+            self.lru.push_back(key.clone());
+            Some(texture)
+        }
+
+        fn insert(&mut self, key: Key, texture: Texture) {
+            if let Some(pos) = self.lru.iter().position(|k| k == &key) {
+                self.lru.remove(pos);
+            }
+            self.entries.insert(key.clone(), texture);
+            self.lru.push_back(key);
+            while self.entries.len() > MAX_CACHED_TEXTURES {
+                if let Some(oldest) = self.lru.pop_front() {
+                    self.entries.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        fn clear(&mut self) {
+            self.entries.clear();
+            self.lru.clear();
+        }
+    }
+
+    thread_local! {
+        static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
+    }
+
+    pub(super) fn get_or_decode(
+        cx: &mut Cx,
+        blurhash: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<Texture, image_cache::ImageError> {
+        let key = Key {
+            blurhash: blurhash.to_owned(),
+            width,
+            height,
+        };
+        if let Some(texture) = CACHE.with_borrow_mut(|cache| cache.get(&key)) {
+            return Ok(texture);
+        }
+        let data = blurhash::decode(blurhash, width, height, 1.0).map_err(|e| {
+            error!("Failed to decode blurhash {e:?}");
+            image_cache::ImageError::EmptyData
+        })?;
+        let img_buff = ImageBuffer::new(&data, width as usize, height as usize)?;
+        let texture = img_buff.into_new_texture(cx);
+        CACHE.with_borrow_mut(|cache| cache.insert(key, texture.clone()));
+        Ok(texture)
+    }
+
+    pub(super) fn clear() {
+        CACHE.with_borrow_mut(Cache::clear);
+    }
+
+    #[cfg(test)]
+    pub(super) fn len() -> usize {
+        CACHE.with_borrow(|cache| cache.entries.len())
+    }
+}
+
 fn decode_blurhash_into_image(
     cx: &mut Cx,
     image_info: Option<&ImageInfo>,
@@ -7312,33 +8929,15 @@ fn decode_blurhash_into_image(
     let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
         return Err(image_cache::ImageError::EmptyData);
     };
-    if width == 0 || height == 0 {
+    // Cap the blurhash to a max size of 32 pixels in each dimension; GPU linear
+    // filtering upscales the low-frequency gradient smoothly with 244x less work.
+    let Some((capped_width, capped_height)) = blurhash_dimensions(width, height) else {
         warning!("Image had an invalid aspect ratio (width or height of 0).");
         return Err(image_cache::ImageError::EmptyData);
-    }
-    let aspect_ratio: f32 = width as f32 / height as f32;
-    // Cap the blurhash to a max size of 500 pixels in each dimension
-    // because the `blurhash::decode()` function can be rather expensive.
-    let (mut capped_width, mut capped_height) = (width, height);
-    if capped_height > BLURHASH_IMAGE_MAX_SIZE {
-        capped_height = BLURHASH_IMAGE_MAX_SIZE;
-        capped_width = (capped_height as f32 * aspect_ratio).floor().max(1.0) as u32;
-    }
-    if capped_width > BLURHASH_IMAGE_MAX_SIZE {
-        capped_width = BLURHASH_IMAGE_MAX_SIZE;
-        capped_height = (capped_width as f32 / aspect_ratio).floor().max(1.0) as u32;
-    }
-    match blurhash::decode(blurhash, capped_width, capped_height, 1.0) {
-        Ok(data) => ImageBuffer::new(&data, capped_width as usize, capped_height as usize).map(|img_buff| {
-            let texture = Some(img_buff.into_new_texture(cx));
-            img.set_texture(cx, texture);
-            img.size_in_pixels(cx).unwrap_or_default()
-        }),
-        Err(e) => {
-            error!("Failed to decode blurhash {e:?}");
-            Err(image_cache::ImageError::EmptyData)
-        }
-    }
+    };
+    let texture = blurhash_texture_cache::get_or_decode(cx, blurhash, capped_width, capped_height)?;
+    img.set_texture(cx, Some(texture));
+    Ok(img.size_in_pixels(cx).unwrap_or_default())
 }
 
 fn show_loaded_timeline_image(
@@ -7498,7 +9097,7 @@ fn populate_timeline_image_content(
             }
             MediaCacheEntry::Requested => {
                 show_card(cx, true);
-                (false, None)
+                (media_cache.rows.row.is_some(), None)
             }
             MediaCacheEntry::NotCached | MediaCacheEntry::Failed(_) => {
                 show_card(cx, false);
@@ -7537,7 +9136,7 @@ fn populate_timeline_image_content(
             }
             (MediaCacheEntry::Requested, _) => {
                 show_card(cx, true);
-                (false, None)
+                (media_cache.rows.row.is_some(), None)
             }
             (MediaCacheEntry::NotCached | MediaCacheEntry::Failed(_), _) => {
                 show_card(cx, false);
@@ -7575,7 +9174,7 @@ fn populate_timeline_image_content(
             } else {
                 show_card(cx, true);
             }
-            (false, None)
+            (media_cache.rows.row.is_some(), None)
         }
         MediaCacheEntry::NotCached => {
             show_card(cx, false);
@@ -7611,7 +9210,7 @@ fn populate_timeline_image_content(
                     }
                     (MediaCacheEntry::Requested, _) => {
                         show_card(cx, true);
-                        (false, None)
+                        (media_cache.rows.row.is_some(), None)
                     }
                     (MediaCacheEntry::NotCached | MediaCacheEntry::Failed(_), _) => {
                         show_card(cx, false);
@@ -7638,7 +9237,7 @@ fn populate_timeline_image_content(
                 }
                 (MediaCacheEntry::Requested, _) => {
                     show_card(cx, true);
-                    (false, None)
+                    (media_cache.rows.row.is_some(), None)
                 }
                 (MediaCacheEntry::NotCached, _) => {
                     show_card(cx, false);
@@ -7756,46 +9355,278 @@ fn populate_file_message_content(
     true
 }
 
-/// Draws an audio message's content into the given `message_content_widget`.
-///
-/// Returns whether the audio message content was fully drawn.
+/// Formats a media duration in milliseconds as `mm:ss` (or `h:mm:ss` for >= 1 hour).
+fn format_media_duration(duration_ms: u64) -> String {
+    let total_secs = (duration_ms + 500) / 1000;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins:02}:{secs:02}")
+    }
+}
+
+/// Extracts MSC3245 voice marker and MSC1767 audio metadata (`duration` ms and `waveform` samples)
+/// from raw Matrix event JSON (checking `m.new_content` for edited events first).
+fn extract_msc1767_voice_and_waveform(raw_json: Option<&serde_json::Value>) -> (bool, Option<u64>, Vec<u64>) {
+    let Some(content) = raw_json.and_then(|v| v.get("content")) else {
+        return (false, None, Vec::new());
+    };
+    let effective = content.get("m.new_content").unwrap_or(content);
+    let is_voice = effective.get("org.matrix.msc3245.voice").is_some()
+        || content.get("org.matrix.msc3245.voice").is_some();
+    let audio_ext = effective
+        .get("org.matrix.msc1767.audio")
+        .or_else(|| content.get("org.matrix.msc1767.audio"));
+    let duration_ms = audio_ext
+        .and_then(|a| a.get("duration"))
+        .and_then(|d| d.as_u64());
+    let waveform = audio_ext
+        .and_then(|a| a.get("waveform"))
+        .and_then(|w| w.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_u64()).collect())
+        .unwrap_or_default();
+    (is_voice, duration_ms, waveform)
+}
+
+/// Renders MSC1767 waveform amplitude samples (`0..=1024`) as a compact Unicode bar strip.
+fn render_audio_waveform(samples: &[u64], bars: usize) -> String {
+    const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    if samples.is_empty() || bars == 0 {
+        return String::new();
+    }
+    let max_sample = samples.iter().copied().max().unwrap_or(0).max(1);
+    let mut out = String::with_capacity(bars * 3);
+    for i in 0..bars {
+        let start = i * samples.len() / bars;
+        let end = ((i + 1) * samples.len() / bars).max(start + 1).min(samples.len());
+        let slice = &samples[start..end];
+        let peak = slice.iter().copied().max().unwrap_or(0);
+        let level = ((peak.saturating_mul(7) + max_sample / 2) / max_sample).min(7) as usize;
+        out.push(LEVELS[level]);
+    }
+    out
+}
+
+fn format_audio_metadata_html(
+    audio: &AudioMessageEventContent,
+    raw_json: Option<&serde_json::Value>,
+) -> String {
+    let (is_voice, ext_duration_ms, waveform) = extract_msc1767_voice_and_waveform(raw_json);
+    let duration_ms = ext_duration_ms.or_else(|| {
+        audio
+            .info
+            .as_ref()
+            .and_then(|info| info.duration)
+            .map(|d| d.as_millis() as u64)
+    });
+    let duration_badge = duration_ms
+        .map(|ms| format!("  <code>{}</code>", format_media_duration(ms)))
+        .unwrap_or_default();
+    let size = audio
+        .info
+        .as_ref()
+        .and_then(|info| info.size)
+        .map(|bytes| format!("  ({})", utils::format_decimal_file_size(bytes.into())))
+        .unwrap_or_default();
+    let mime = audio
+        .info
+        .as_ref()
+        .and_then(|info| info.mimetype.as_ref())
+        .map(|m| format!("  {}", htmlize::escape_text(m)))
+        .unwrap_or_default();
+    let filename = htmlize::escape_text(audio.filename());
+    let caption = audio
+        .formatted_caption()
+        .filter(|fb| fb.format == MessageFormat::Html)
+        .map(|fb| format!("{}<br>", fb.body))
+        .or_else(|| {
+            audio
+                .caption()
+                .map(|c| format!("{}<br>", utils::escape_text_and_line_breaks(c)))
+        })
+        .unwrap_or_default();
+
+    let waveform_bar = if !waveform.is_empty() {
+        render_audio_waveform(&waveform, 24)
+    } else if is_voice {
+        "▁▃▅▆▄▂▅▇▅▃▂▄▆▅▃▁".to_owned()
+    } else {
+        String::new()
+    };
+    let play_hint = crate::i18n::tr("Use Save and play to open the system player.");
+
+    if is_voice {
+        let label = crate::i18n::tr("Voice message");
+        format!(
+            "<b>▶ {label}</b>{duration_badge}{size}<br><code>{waveform_bar}</code><br>{caption}<i>{play_hint}</i>"
+        )
+    } else {
+        let label = crate::i18n::tr("Audio");
+        let wave_line = if waveform_bar.is_empty() {
+            String::new()
+        } else {
+            format!("<code>{waveform_bar}</code><br>")
+        };
+        format!(
+            "<b>▶ {label}</b>  <i>{filename}</i>{duration_badge}{size}{mime}<br>{wave_line}{caption}<i>{play_hint}</i>"
+        )
+    }
+}
+
+#[cfg(test)]
 fn populate_audio_message_content(
     cx: &mut Cx,
     message_content_widget: &HtmlOrPlaintextRef,
     audio: &AudioMessageEventContent,
 ) -> bool {
-    let filename = htmlize::escape_text(audio.filename());
-    let (duration, mime, size) = audio
-        .info
-        .as_ref()
-        .map(|info| (
-            info.duration
-                .map(|d| crate::i18n::format(",  {0} sec", &[("0", format!("{:.2}", d.as_secs_f64()))]))
-                .unwrap_or_default(),
-            info.mimetype
-                .as_ref()
-                .map(|m| format!("  {},", htmlize::escape_text(m)))
-                .unwrap_or_default(),
-            info.size
-                .map(|bytes| format!("  ({})", utils::format_decimal_file_size(bytes.into())))
-                .unwrap_or_default(),
-        ))
-        .unwrap_or_default();
-    let caption = audio.formatted_caption()
-        .filter(|fb| fb.format == MessageFormat::Html)
-        .map(|fb| format!("{}<br>", fb.body))
-        .or_else(|| audio.caption().map(|c| format!("{}<br>", utils::escape_text_and_line_breaks(c))))
-        .unwrap_or_default();
+    populate_audio_message_content_with_event(cx, message_content_widget, audio, None)
+}
 
-    // Audio uses the verified file-backed Save and play action.
-
-    message_content_widget.show_html(
-        cx,
-        crate::i18n::format("<b>Audio: </b>{caption}File: <i>{filename}</i>{size}{mime}{duration}<br> → <i>Use Save and play to open the system player.</i>", &[("caption", (caption).to_string()), ("filename", (filename).to_string()), ("size", (size).to_string()), ("mime", (mime).to_string()), ("duration", (duration).to_string())]),
-    );
+/// Draws an audio/voice message's content into the given `message_content_widget`.
+///
+/// Returns whether the audio message content was fully drawn.
+fn populate_audio_message_content_with_event(
+    cx: &mut Cx,
+    message_content_widget: &HtmlOrPlaintextRef,
+    audio: &AudioMessageEventContent,
+    event_tl_item: Option<&EventTimelineItem>,
+) -> bool {
+    let raw_json = event_tl_item
+        .and_then(|item| item.latest_json())
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.json().get()).ok());
+    let html = format_audio_metadata_html(audio, raw_json.as_ref());
+    message_content_widget.show_html(cx, html);
     true
 }
 
+fn format_video_resolution_badge(width: u64, height: u64) -> String {
+    let tier = match width.min(height) {
+        h if h >= 2160 => " 4K",
+        h if h >= 1440 => " 1440p",
+        h if h >= 1080 => " 1080p",
+        h if h >= 720 => " 720p",
+        _ => "",
+    };
+    format!("{width}×{height}{tier}")
+}
+
+fn format_video_metadata_html(video: &VideoMessageEventContent, include_play_hint: bool) -> String {
+    let filename = htmlize::escape_text(video.filename());
+    let (duration_badge, resolution_badge, size, mime) = video
+        .info
+        .as_ref()
+        .map(|info| {
+            let duration = info
+                .duration
+                .map(|d| format!("  <code>{}</code>", format_media_duration(d.as_millis() as u64)))
+                .unwrap_or_default();
+            let resolution = info
+                .width
+                .zip(info.height)
+                .map(|(w, h)| format!("  <code>{}</code>", format_video_resolution_badge(u64::from(w), u64::from(h))))
+                .unwrap_or_default();
+            let size = info
+                .size
+                .map(|bytes| format!("  ({})", utils::format_decimal_file_size(bytes.into())))
+                .unwrap_or_default();
+            let mime = info
+                .mimetype
+                .as_ref()
+                .map(|m| format!("  {}", htmlize::escape_text(m)))
+                .unwrap_or_default();
+            (duration, resolution, size, mime)
+        })
+        .unwrap_or_default();
+    let caption = video
+        .formatted_caption()
+        .filter(|fb| fb.format == MessageFormat::Html)
+        .map(|fb| format!("{}<br>", fb.body))
+        .or_else(|| {
+            video
+                .caption()
+                .map(|c| format!("{}<br>", utils::escape_text_and_line_breaks(c)))
+        })
+        .unwrap_or_default();
+    let label = crate::i18n::tr("Video");
+    if include_play_hint {
+        let play_hint = crate::i18n::tr("Use Save and play to open the system player.");
+        format!(
+            "<b>▶ {label}</b>  <i>{filename}</i>{duration_badge}{resolution_badge}{size}{mime}<br>{caption}<i>{play_hint}</i>"
+        )
+    } else {
+        format!(
+            "<b>▶ {label}</b>  <i>{filename}</i>{duration_badge}{resolution_badge}{size}{mime}{}{caption}",
+            if caption.is_empty() { "" } else { "<br>" }
+        )
+    }
+}
+
+/// Renders a video message's thumbnail (or 32px cached blurhash fallback) into an
+/// `ImageMessage`'s `TextOrImage` slot without ever sending the video binary itself
+/// to an image decoder.
+fn populate_video_thumbnail_content(
+    cx: &mut Cx,
+    text_or_image_ref: &TextOrImageRef,
+    video: &VideoMessageEventContent,
+    media_cache: &mut MediaCache,
+) -> bool {
+    let Some(info) = video.info.as_deref() else {
+        return true;
+    };
+    let mut preview_info = ImageInfo::new();
+    preview_info.blurhash = info.blurhash.clone();
+    preview_info.width = info
+        .thumbnail_info
+        .as_deref()
+        .and_then(|t| t.width)
+        .or(info.width);
+    preview_info.height = info
+        .thumbnail_info
+        .as_deref()
+        .and_then(|t| t.height)
+        .or(info.height);
+    preview_info.mimetype = info
+        .thumbnail_info
+        .as_deref()
+        .and_then(|t| t.mimetype.clone());
+
+    if let Some(thumb_source) = info.thumbnail_source.as_ref() {
+        let (entry, _) = media_cache.try_get_media_or_fetch(thumb_source, MediaFormat::File);
+        match entry {
+            MediaCacheEntry::Loaded(data) => {
+                return show_loaded_timeline_image(
+                    cx,
+                    text_or_image_ref,
+                    thumb_source.clone(),
+                    thumb_source,
+                    &data,
+                    &MediaFormat::File,
+                    video.filename(),
+                );
+            }
+            MediaCacheEntry::Requested => {
+                let _ = text_or_image_ref.show_image(cx, None, |cx, img| {
+                    decode_blurhash_into_image(cx, Some(&preview_info), img)
+                });
+                return false;
+            }
+            MediaCacheEntry::Failed(_) | MediaCacheEntry::NotCached => {
+                let _ = text_or_image_ref.show_image(cx, None, |cx, img| {
+                    decode_blurhash_into_image(cx, Some(&preview_info), img)
+                });
+                return true;
+            }
+        }
+    }
+
+    let _ = text_or_image_ref.show_image(cx, None, |cx, img| {
+        decode_blurhash_into_image(cx, Some(&preview_info), img)
+    });
+    true
+}
 
 /// Draws a video message's content into the given `message_content_widget`.
 ///
@@ -7805,38 +9636,7 @@ fn populate_video_message_content(
     message_content_widget: &HtmlOrPlaintextRef,
     video: &VideoMessageEventContent,
 ) -> bool {
-    let filename = htmlize::escape_text(video.filename());
-    let (duration, mime, size, dimensions) = video
-        .info
-        .as_ref()
-        .map(|info| (
-            info.duration
-                .map(|d| crate::i18n::format(",  {0} sec", &[("0", format!("{:.2}", d.as_secs_f64()))]))
-                .unwrap_or_default(),
-            info.mimetype
-                .as_ref()
-                .map(|m| format!(",  {}", htmlize::escape_text(m)))
-                .unwrap_or_default(),
-            info.size
-                .map(|bytes| format!("  ({})", utils::format_decimal_file_size(bytes.into())))
-                .unwrap_or_default(),
-            info.width.and_then(|width|
-                info.height.map(|height| format!(",  {width}x{height}"))
-            ).unwrap_or_default(),
-        ))
-        .unwrap_or_default();
-    let caption = video.formatted_caption()
-        .filter(|fb| fb.format == MessageFormat::Html)
-        .map(|fb| format!("{}<br>", fb.body))
-        .or_else(|| video.caption().map(|c| format!("{}<br>", utils::escape_text_and_line_breaks(c))))
-        .unwrap_or_default();
-
-    // Video opens a user-owned verified file in the system player.
-
-    message_content_widget.show_html(
-        cx,
-        crate::i18n::format("<b>Video: </b>{caption}File: <i>{filename}</i>{size}{mime}{duration}{dimensions}<br> → <i>Use Save and play to open the system player.</i>", &[("caption", (caption).to_string()), ("filename", (filename).to_string()), ("size", (size).to_string()), ("mime", (mime).to_string()), ("duration", (duration).to_string()), ("dimensions", (dimensions).to_string())]),
-    );
+    message_content_widget.show_html(cx, format_video_metadata_html(video, true));
     true
 }
 
@@ -8060,7 +9860,7 @@ fn populate_thread_root_summary(
     fetched_thread_summaries: &HashMap<OwnedEventId, FetchedThreadSummary>,
     pending_thread_summary_fetches: &mut HashSet<OwnedEventId>,
 ) -> bool {
-    let thread_summary_view = item.view(cx, ids!(thread_root_summary));
+    let thread_summary_view = item.lazy_view(cx, ids!(thread_root_summary));
     thread_summary_view.set_visible(cx, false); // hide by default
     let fully_drawn: bool;
 
@@ -8143,11 +9943,49 @@ fn populate_thread_root_summary(
         1 => Cow::Borrowed(crate::i18n::tr("1 reply")),
         n => Cow::Owned(crate::i18n::format("{n} replies", &[("n", (n).to_string())]))
     };
-    item.label(cx, ids!(thread_summary_count))
+    let plain_preview = plain_text_from_thread_preview_html(&latest_preview);
+    let has_preview = !plain_preview.is_empty();
+    let summary_content = thread_summary_view.content();
+    summary_content
+        .label(cx, ids!(thread_summary_count))
         .set_text(cx, &replies_count_text);
-    item.html(cx, ids!(thread_summary_latest))
-        .set_text(cx, &latest_preview);
+    summary_content
+        .label(cx, ids!(thread_summary_sep))
+        .set_visible(cx, has_preview);
+    let latest_label = summary_content.label(cx, ids!(thread_summary_latest));
+    latest_label.set_visible(cx, has_preview);
+    latest_label.set_text(cx, &plain_preview);
     fully_drawn
+}
+
+/// Converts a single-line HTML preview snippet (e.g. `<b>sender</b>: message`)
+/// into clean single-line plain text for the compact thread reply pill.
+fn plain_text_from_thread_preview_html(html: &str) -> String {
+    let mut stripped = String::with_capacity(html.len());
+    let mut chars = html.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '<' {
+            let mut tag = String::new();
+            for tc in chars.by_ref() {
+                if tc == '>' {
+                    break;
+                }
+                tag.push(tc);
+            }
+            let tag_name = tag
+                .trim_start_matches('/')
+                .split_whitespace()
+                .next()
+                .unwrap_or("");
+            if matches!(tag_name, "br" | "br/" | "p" | "div" | "li") {
+                stripped.push(' ');
+            }
+        } else {
+            stripped.push(ch);
+        }
+    }
+    let unescaped = htmlize::unescape(&stripped);
+    unescaped.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Generates a rich HTML text preview of the given `timeline_item_content`
@@ -8285,29 +10123,6 @@ impl SmallStateEventContent for OtherMessageLike {
     }
 }
 
-// TODO: once we properly display polls, we should remove this,
-//       because Polls shouldn't be displayed using the SmallStateEvent widget.
-impl SmallStateEventContent for PollState {
-    fn populate_item_content(
-        &self,
-        cx: &mut Cx,
-        _list: &mut PortalList,
-        _item_id: usize,
-        item: WidgetRef,
-        _event_tl_item: &EventTimelineItem,
-        _username: &str,
-        _item_drawn_status: ItemDrawnStatus,
-        mut new_drawn_status: ItemDrawnStatus,
-    ) -> (WidgetRef, ItemDrawnStatus) {
-        item.label(cx, ids!(content)).set_text(
-            cx,
-            &format!("{}\n{}",self.fallback_text().unwrap_or_else(|| self.results().question),crate::i18n::tr("Poll voting is not supported in this client yet. Use another Matrix client to vote.")),
-        );
-        new_drawn_status.content_drawn = true;
-        (item, new_drawn_status)
-    }
-}
-
 impl SmallStateEventContent for timeline::OtherState {
     fn populate_item_content(
         &self,
@@ -8380,6 +10195,131 @@ impl SmallStateEventContent for RoomMembershipChange {
     }
 }
 
+fn format_actor_clause_zh(names: &[String], verb: &str) -> Option<String> {
+    match names {
+        [] => None,
+        [a] => Some(format!("{a} {verb}")),
+        [a, b] => Some(format!("{a} 和 {b} {verb}")),
+        [a, rest @ ..] => Some(format!("{a} 等 {} 人{verb}", 1 + rest.len())),
+    }
+}
+
+fn format_actor_clause_en(names: &[String], singular: &str, plural: &str) -> Option<String> {
+    match names {
+        [] => None,
+        [a] => Some(format!("{a} {singular}")),
+        [a, _] => Some(format!("{a} and one other {plural}")),
+        [a, rest @ ..] => Some(format!("{a} and {} others {plural}", rest.len())),
+    }
+}
+
+fn push_unique_name(target: &mut Vec<String>, name: String) {
+    if !name.is_empty() && !target.contains(&name) {
+        target.push(name);
+    }
+}
+
+fn resolve_update_actor_name(
+    cx: &mut Cx,
+    timeline_kind: &TimelineKind,
+    event: &EventTimelineItem,
+    user_id: &OwnedUserId,
+) -> String {
+    if event.sender() == user_id
+        && let Some(name) = get_profile_display_name(event)
+        && !name.trim().is_empty()
+    {
+        return name;
+    }
+    crate::profile::user_profile_cache::get_user_display_name_for_room(cx, user_id.clone(), Some(timeline_kind.room_id()), false)
+        .into_option()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| user_id.localpart().to_owned())
+}
+
+fn build_system_update_group_presentation(
+    cx: &mut Cx,
+    timeline_kind: &TimelineKind,
+    items: &Vector<Arc<TimelineItem>>,
+    range: Range<usize>,
+    expanded: bool,
+) -> (String, Vec<OwnedUserId>) {
+    let count = range.len();
+    if expanded {
+        return (String::new(), Vec::new());
+    }
+    let mut actors: Vec<OwnedUserId> = Vec::new();
+    let mut joined = Vec::new();
+    let mut left = Vec::new();
+    let mut banned = Vec::new();
+    let mut invited = Vec::new();
+    let mut profile = Vec::new();
+    let mut settings_count = 0usize;
+
+    for idx in range {
+        let Some(event) = items.get(idx).and_then(|item| item.as_event()) else {
+            continue;
+        };
+        let target_uid = match event.content() {
+            TimelineItemContent::MembershipChange(change) => change.user_id().to_owned(),
+            _ => event.sender().to_owned(),
+        };
+        if !actors.contains(&target_uid) && actors.len() < 12 {
+            actors.push(target_uid.clone());
+        }
+        let actor_name = resolve_update_actor_name(cx, timeline_kind, event, &target_uid);
+        match event.content() {
+            TimelineItemContent::MembershipChange(change) => match change.content() {
+                StateEventContentChange::Original { content, .. } => match content.membership {
+                    MembershipState::Join => push_unique_name(&mut joined, actor_name),
+                    MembershipState::Leave => push_unique_name(&mut left, actor_name),
+                    MembershipState::Ban => push_unique_name(&mut banned, actor_name),
+                    MembershipState::Invite => push_unique_name(&mut invited, actor_name),
+                    _ => settings_count += 1,
+                },
+                _ => settings_count += 1,
+            },
+            TimelineItemContent::ProfileChange(_) => push_unique_name(&mut profile, actor_name),
+            _ => settings_count += 1,
+        }
+    }
+
+    let zh = crate::i18n::language() == crate::i18n::Language::Chinese;
+    let mut clauses = Vec::new();
+    if zh {
+        if let Some(c) = format_actor_clause_zh(&joined, "加入了房间") { clauses.push(c); }
+        if let Some(c) = format_actor_clause_zh(&invited, "获邀加入") { clauses.push(c); }
+        if let Some(c) = format_actor_clause_zh(&left, "离开了房间") { clauses.push(c); }
+        if let Some(c) = format_actor_clause_zh(&banned, "被封禁") { clauses.push(c); }
+        if let Some(c) = format_actor_clause_zh(&profile, "更新了个人资料") { clauses.push(c); }
+        if settings_count > 0 {
+            clauses.push(format!("变更了 {settings_count} 项房间设置"));
+        }
+    } else {
+        if let Some(c) = format_actor_clause_en(&joined, "joined", "joined") { clauses.push(c); }
+        if let Some(c) = format_actor_clause_en(&invited, "was invited", "were invited") { clauses.push(c); }
+        if let Some(c) = format_actor_clause_en(&left, "left", "left") { clauses.push(c); }
+        if let Some(c) = format_actor_clause_en(&banned, "was banned", "were banned") { clauses.push(c); }
+        if let Some(c) = format_actor_clause_en(&profile, "updated their profile", "updated their profile") { clauses.push(c); }
+        if settings_count > 0 {
+            clauses.push(if settings_count == 1 {
+                "1 room setting changed".to_owned()
+            } else {
+                format!("{settings_count} room settings changed")
+            });
+        }
+    }
+
+    let summary = if clauses.is_empty() {
+        crate::i18n::format("Show {count} room updates", &[("count", count.to_string())])
+    } else if zh {
+        clauses.join("，")
+    } else {
+        clauses.join(", ")
+    };
+    (summary, actors)
+}
+
 /// Creates, populates, and adds a SmallStateEvent liveview widget to the given `PortalList`
 /// with the given `item_id`.
 ///
@@ -8394,12 +10334,18 @@ fn populate_small_state_event(
     event_content: &impl SmallStateEventContent,
     item_drawn_status: ItemDrawnStatus,
     group_header: Option<(usize, bool)>,
+    group_summary_label: Option<&str>,
     can_invite: bool,
 ) -> (WidgetRef, ItemDrawnStatus) {
     let mut new_drawn_status = item_drawn_status;
     let template = if super::home_screen::effective_is_desktop(cx) { id!(SmallStateEvent) } else { id!(MobileStateEvent) };
     let (item, existed) = list.item_with_existed(cx, item_id, template);
-    present_system_update_group(cx, &item, group_header);
+    present_system_update_group_with_label(cx, &item, group_header, group_summary_label);
+    // When this row is the collapsed header of a folded group, its `body` is hidden:
+    // skip profile/avatar/content work until the user expands the group.
+    if group_header.is_some_and(|(_, open)| !open) {
+        return (item, ItemDrawnStatus::default());
+    }
     // The content of a small state event view may depend on the profile info,
     // so we can only mark the content as drawn after the profile has been fully drawn and cached.
     let skip_redrawing_profile = existed && item_drawn_status.profile_drawn;
@@ -8479,13 +10425,6 @@ mod proposal_body_tests {
         let ordinary = super::agent_reply_text(Some("Done."), false);
         assert!(super::renders_as_agent_reply(ordinary.is_some(), true, true), "an ordinary Agent reply still renders there");
     }
-}
-
-/// The one line that replaces a proposal's body above its card.
-fn proposal_card_intro(event: &EventTimelineItem, room: &matrix_sdk::ruma::RoomId) -> Option<String> {
-    super::room_memory::proposal_intro_of(event, room).or_else(|| {
-        super::room_skills::proposal_of(event, room).map(|_| super::room_skills::proposal_intro(&super::room_memory::sender_name(event)))
-    })
 }
 
 /// Returns the display name of the sender of the given `event_tl_item`, if available.
@@ -8653,11 +10592,15 @@ pub struct Message {
     view: View,
     #[apply_default]
     animator: Animator,
-    /// The floating hover toolbar; not part of `view`'s flow.
-    #[live] hover_toolbar: WidgetRef,
+    /// The floating hover toolbar template; built lazily on first hover so non-hovered rows pay zero widget cost.
+    #[live] hover_toolbar: Option<crate::LivePtr>,
+    #[rust] hover_toolbar_widget: WidgetRef,
 
     #[rust]
     details: Option<MessageDetails>,
+    #[rust] applied_highlight: bool,
+    #[cfg(feature = "agent_chat")]
+    #[rust] applied_badge_style: Option<(u64, u8)>,
     #[rust]
     is_own: bool,
     /// `True` while a context menu that we opened is being shown.
@@ -8674,19 +10617,76 @@ pub struct Message {
     #[rust] pressed_touch_uid: Option<u64>,
     /// `True` while the mouse hovers this message and its toolbar is drawn.
     #[rust] is_toolbar_shown: bool,
+    /// `True` while the thread-root summary chip has hover styling applied.
+    #[rust] summary_hovered: bool,
+    /// Cached natural bubble width for desktop `OwnMessage` and mobile bubbles,
+    /// avoiding HarfBuzz shaping every frame while invalidating on content revision,
+    /// HTML doc identity, font size/scale, or edited-indicator changes.
+    #[rust] cached_bubble_width: Option<CachedBubbleWidth>,
+    /// Incremented whenever message content or template state is populated/rebound,
+    /// letting `Message::draw_walk` verify cache validity in O(1) without cloning
+    /// or hashing full message text every frame.
+    #[rust] bubble_layout_revision: u64,
+    /// Cached child widget handles used by the `mobile_bubble` layout pass so
+    /// 120Hz redraws avoid repeating 25+ `ids!(...)` path lookups per frame.
+    #[rust] bubble_refs: Option<BubbleLayoutRefs>,
+    #[cfg(test)]
+    #[rust] bubble_measure_count: usize,
 
     // Belowhere: cached references to child widgets, for efficiency.
     #[rust] replied_to_message_view: Option<CollapsiblePreviewRef>,
-    #[rust] thread_root_summary_view: Option<ViewRef>,
+    #[rust] thread_root_summary_view: Option<LazyViewRef>,
     #[rust] send_status_indicator: Option<SendStatusIndicatorRef>,
 }
 
+struct BubbleLayoutRefs {
+    pt_label: LabelRef,
+    plaintext_view: WidgetRef,
+    html_view: WidgetRef,
+    html: HtmlRef,
+    body_content: ViewRef,
+    body_bubble: ViewRef,
+    mini_app_card: WidgetRef,
+    forward_card: WidgetRef,
+    link_preview: LinkPreviewRef,
+    agent_usage: WidgetRef,
+    edited_indicator: LazyViewRef,
+    mobile_reply_preview: WidgetRef,
+    reaction_list: ReactionListRef,
+    thread_root_summary: WidgetRef,
+    cards: [WidgetRef; 13],
+}
+
 impl ScriptHook for Message {
-    fn on_after_apply(&mut self, vm: &mut ScriptVm, _: &Apply, _: &mut Scope, _: ScriptValue) {
+    fn on_after_apply(&mut self, vm: &mut ScriptVm, apply: &Apply, scope: &mut Scope, _: ScriptValue) {
         self.appearance = crate::theme::snapshot_for_vm(vm);
+        self.cached_bubble_width = None;
+        self.bubble_layout_revision = self.bubble_layout_revision.wrapping_add(1);
+        if apply.is_reload()
+            && !self.hover_toolbar_widget.is_empty()
+            && let Some(template) = self.hover_toolbar
+        {
+            self.hover_toolbar_widget.script_apply(vm, apply, scope, template);
+        }
     }
 
     fn on_after_reload(&mut self, _vm: &mut ScriptVm) {
+        self.details = None;
+        self.is_own = false;
+        self.is_context_menu_open = false;
+        self.download_info = None;
+        self.download_state = DownloadDisplayState::default();
+        self.pressed_touch_uid = None;
+        self.is_toolbar_shown = false;
+        self.applied_highlight = false;
+        self.cached_bubble_width = None;
+        self.bubble_refs = None;
+        self.bubble_layout_revision = self.bubble_layout_revision.wrapping_add(1);
+        self.summary_hovered = false;
+        #[cfg(feature = "agent_chat")]
+        {
+            self.applied_badge_style = None;
+        }
         // A script reload changes the Message's children; invalidate the ones we cached.
         self.replied_to_message_view = None;
         self.thread_root_summary_view = None;
@@ -8710,7 +10710,7 @@ impl Widget for Message {
         let claim_before = event.pointer_claimed_area();
         self.track_toolbar_hover(cx, event, claim_before);
         if self.is_toolbar_shown {
-            self.hover_toolbar.handle_event(cx, event, scope);
+            self.hover_toolbar_widget.handle_event(cx, event, scope);
         }
 
         let Some(d) = self.details.as_ref() else { return };
@@ -8799,29 +10799,35 @@ impl Widget for Message {
             match summary_hit {
                 Hit::FingerDown(_) => {
                     self.animator_play(cx, ids!(bg_hover.on));
+                    self.summary_hovered = true;
                     apply_hover(cx, self.appearance.hover);
                 }
                 Hit::FingerHoverIn(_) => {
                     self.animator_play(cx, ids!(bg_hover.on));
+                    self.summary_hovered = true;
                     apply_hover(cx, self.appearance.hover);
                 }
                 Hit::FingerHoverOut(_) => {
-                    apply_hover(cx, self.appearance.field);
+                    self.summary_hovered = false;
+                    apply_hover(cx, self.appearance.surface);
                 }
                 Hit::FingerMove(fe) if !fe.is_over => {
-                    apply_hover(cx, self.appearance.field);
+                    self.summary_hovered = false;
+                    apply_hover(cx, self.appearance.surface);
                 }
                 Hit::FingerLongPress(_) => {
+                    self.summary_hovered = true;
                     apply_hover(cx, self.appearance.hover);
                 }
                 Hit::FingerUp(fe) => {
                     let still_hovered = fe.device.has_hovers() && fe.is_over;
+                    self.summary_hovered = still_hovered;
                     apply_hover(
                         cx,
                         if still_hovered {
                             self.appearance.hover
                         } else {
-                            self.appearance.field
+                            self.appearance.surface
                         },
                     );
                     // Same as the reply preview: this press never reaches the body's
@@ -8882,10 +10888,11 @@ impl Widget for Message {
         }
 
         // TODO: use regular animator states for the thread root summary hover too.
-        if let Event::ClearHover = event && thread_root_event_id.is_some() {
+        if let Event::ClearHover = event && self.summary_hovered && thread_root_event_id.is_some() {
+            self.summary_hovered = false;
             let mut summary = self.thread_root_summary_view(cx);
             script_apply_eval!(cx, summary, {
-                draw_bg.color: #(self.appearance.field)
+                draw_bg.color: #(self.appearance.surface)
             });
         }
 
@@ -8906,14 +10913,16 @@ impl Widget for Message {
                 }
             }
 
-            if let Some((button, rect)) = self.hover_toolbar.as_message_hover_toolbar().clicked(cx, actions) {
+            if self.is_toolbar_shown
+                && let Some((button, rect)) = self.hover_toolbar_widget.as_message_hover_toolbar().clicked(cx, actions)
+            {
                 self.on_toolbar_click(cx, button, rect);
             }
 
             #[cfg(feature = "agent_chat")]
             if let Some(action) = {
                 use crate::agent_chat::reply::AgentReplyWidgetExt;
-                self.view.agent_reply(cx, ids!(content.agent_reply)).clicked_action(cx, actions)
+                self.view.agent_reply(cx, ids!(content.agent_reply.card)).clicked_action(cx, actions)
             } {
                 use crate::agent_chat::reply::AnswerAction;
                 let details = self.details.clone().unwrap();
@@ -8929,7 +10938,7 @@ impl Widget for Message {
             // Handle clicks on an agent-chat approval card's decision buttons.
             #[cfg(feature = "agent_chat")]
             if let Some(action) = self.view
-                .widget(cx, ids!(content.agent_approval_card))
+                .widget(cx, ids!(content.agent_approval_card.card))
                 .as_agent_approval_card()
                 .clicked_action(cx, actions)
             {
@@ -8962,7 +10971,7 @@ impl Widget for Message {
                 if (info.kind.can_preview() || info.kind.can_play())
                     && self
                         .view
-                        .button(cx, ids!(content.download_section.open_attachment_button))
+                        .button(cx, ids!(content.download_section.card.open_attachment_button))
                         .clicked(actions)
                 {
                     cx.widget_action(
@@ -8970,19 +10979,19 @@ impl Widget for Message {
                         MessageAction::PreviewAttachment(info.clone()),
                     );
                 }
-                if self.view.button(cx, ids!(content.download_section.download_button)).clicked(actions) {
+                if self.view.button(cx, ids!(content.download_section.card.download_button)).clicked(actions) {
                     cx.widget_action(
                         room_screen_widget_uid,
                         MessageAction::DownloadAttachment(info.clone()),
                     );
                 }
-                if self.view.button(cx, ids!(content.download_section.share_button)).clicked(actions) {
+                if self.view.button(cx, ids!(content.download_section.card.share_button)).clicked(actions) {
                     cx.widget_action(
                         room_screen_widget_uid,
                         MessageAction::ShareAttachment(info.clone()),
                     );
                 }
-                if self.view.button(cx, ids!(content.download_section.downloading_view.cancel_button)).clicked(actions) {
+                if self.view.button(cx, ids!(content.download_section.card.downloading_view.cancel_button)).clicked(actions) {
                     cx.widget_action(
                         room_screen_widget_uid,
                         MessageAction::CancelDownload(media_source_mxc(&info.media_source).clone()),
@@ -9020,54 +11029,204 @@ impl Widget for Message {
         if self.mobile_bubble {
             let available = cx.turtle().rect().size.x;
             let max_width = (available - 100.0).min(available * 0.72).clamp(44.0, 640.0);
-            let plaintext = self.view.view(cx, ids!(content.message.plaintext_view));
-            let label = self.view.label(cx, ids!(content.message.plaintext_view.pt_label));
-            let text = label.text();
-            let mini_app = self.view.widget(cx, ids!(content.mini_app_card)).visible()
-                || self.view.widget(cx, ids!(content.forward_card)).visible();
-            // A card under the text (a run, an approval, a question, usage, a download) needs
-            // room of its own: a bubble shrunk to a two-letter message squeezed it into a strip.
-            let card = [
-                ids!(content.agent_run_card).as_slice(),
-                ids!(content.agent_run_card_1).as_slice(),
-                ids!(content.agent_run_card_2).as_slice(),
-                ids!(content.agent_approval_card).as_slice(),
-                ids!(content.agent_question_card).as_slice(),
-                ids!(content.agent_question_card_1).as_slice(),
-                ids!(content.agent_question_card_2).as_slice(),
-                ids!(content.octos_action_card).as_slice(),
-                ids!(content.memory_proposal_card).as_slice(),
-                ids!(content.skill_proposal_card).as_slice(),
-                ids!(content.agent_reply).as_slice(),
-                ids!(content.agent_usage).as_slice(),
-                ids!(content.download_section).as_slice(),
-            ].into_iter().any(|path| self.view.widget(cx, path).visible());
-            let natural_width = if mini_app { max_width.min(280.0) } else if card { max_width } else if plaintext.visible() {
-                label.borrow().map(|label| {
-                    label.draw_text.layout(cx, 0.0, 0.0, None, false, Align::default(), &text)
-                        .rows.iter().map(|row| (row.width_in_lpxs * label.draw_text.font_scale) as f64)
-                        .fold(0.0, f64::max).ceil() + 22.0
+            let refs = self.bubble_refs.get_or_insert_with(|| BubbleLayoutRefs {
+                pt_label: self.view.label(cx, ids!(content.message.plaintext_view.pt_label)),
+                plaintext_view: self.view.widget(cx, ids!(content.message.plaintext_view)),
+                html_view: self.view.widget(cx, ids!(content.message.html_view)),
+                html: self.view.html(cx, ids!(content.message.html_view.html)),
+                body_content: self.view.view(cx, ids!(body.content)),
+                body_bubble: self.view.view(cx, ids!(body.content.bubble)),
+                mini_app_card: self.view.widget(cx, ids!(content.mini_app_card)),
+                forward_card: self.view.widget(cx, ids!(content.forward_card)),
+                link_preview: self.view.widget(cx, ids!(content.link_preview_view)).as_link_preview(),
+                agent_usage: self.view.widget(cx, ids!(content.agent_usage)),
+                edited_indicator: self.view.lazy_view(cx, ids!(content.edited_indicator)),
+                mobile_reply_preview: self.view.widget(cx, ids!(mobile_reply_preview)),
+                reaction_list: self.view.reaction_list(cx, ids!(content.reaction_list)),
+                thread_root_summary: self.view.widget(cx, ids!(content.thread_root_summary)),
+                cards: [
+                    self.view.widget(cx, ids!(content.agent_run_card)),
+                    self.view.widget(cx, ids!(content.agent_run_card_1)),
+                    self.view.widget(cx, ids!(content.agent_run_card_2)),
+                    self.view.widget(cx, ids!(content.agent_approval_card)),
+                    self.view.widget(cx, ids!(content.agent_question_card)),
+                    self.view.widget(cx, ids!(content.agent_question_card_1)),
+                    self.view.widget(cx, ids!(content.agent_question_card_2)),
+                    self.view.widget(cx, ids!(content.octos_action_card)),
+                    self.view.widget(cx, ids!(content.memory_proposal_card)),
+                    self.view.widget(cx, ids!(content.skill_proposal_card)),
+                    self.view.widget(cx, ids!(content.gitfab_stage_card)),
+                    self.view.widget(cx, ids!(content.agent_reply)),
+                    self.view.widget(cx, ids!(content.download_section)),
+                ],
+            });
+            let mini_app = is_widget_shown(&refs.mini_app_card) || is_widget_shown(&refs.forward_card);
+            let has_link_preview = refs.link_preview.has_visible_previews();
+            let agent_usage_expanded = is_widget_shown(&refs.agent_usage)
+                && is_widget_shown(&self.view.widget(cx, ids!(content.agent_usage.card)));
+            // A card under the text (a run, an approval, a question, expanded usage, link preview,
+            // a download) needs room of its own: a bubble shrunk to a two-letter message squeezed it
+            // into a strip. Never call `.visible()` on an uninstantiated lazy widget directly,
+            // because `WidgetRef::empty().visible()` returns `true` in Makepad.
+            let card = has_link_preview
+                || agent_usage_expanded
+                || refs.cards.iter().any(is_widget_shown);
+            let edited_shown = !refs.edited_indicator.is_empty() && refs.edited_indicator.visible();
+            let edited_label_ref = edited_shown
+                .then(|| refs.edited_indicator.content().label(cx, ids!(edit_label)));
+            let edited_font_size_bits = edited_label_ref
+                .as_ref()
+                .and_then(|el| el.borrow().map(|l| l.draw_text.text_style.font_size.to_bits()))
+                .unwrap_or(0);
+            let show_plaintext = is_widget_shown(&refs.plaintext_view);
+            let show_html = is_widget_shown(&refs.html_view);
+            // Quoted reply previews take the full column width; compact reaction/thread pills
+            // allow the footer row up to 420px while keeping the message bubble itself compact.
+            let has_quote = is_widget_shown(&refs.mobile_reply_preview);
+            let has_footer_pills =
+                refs.reaction_list.has_reactions() || is_widget_shown(&refs.thread_root_summary);
+            let pt_label = refs.pt_label.clone();
+            let html_ref = refs.html.clone();
+            let body_content = refs.body_content.clone();
+            let body_bubble = refs.body_bubble.clone();
+            let layout_rev = self.bubble_layout_revision;
+            let has_details = self.details.is_some();
+            let natural_width = if mini_app {
+                max_width.min(280.0)
+            } else if card {
+                max_width
+            } else if show_plaintext {
+                pt_label.borrow().map(|label| {
+                    let font_size_bits = label.draw_text.text_style.font_size.to_bits();
+                    let scale_bits = label.draw_text.font_scale.to_bits();
+                    // In production (`has_details`), all message text updates go through
+                    // `populate_message_view` and bump `bubble_layout_revision`, so steady-state
+                    // frames verify cache hits in O(1) with zero String clones or hashing.
+                    if has_details
+                        && let Some(cached) = self.cached_bubble_width
+                        && cached.layout_revision == layout_rev
+                        && !cached.is_html
+                        && cached.font_size_bits == font_size_bits
+                        && cached.font_scale_bits == scale_bits
+                        && cached.edited_shown == edited_shown
+                        && cached.edited_font_size_bits == edited_font_size_bits
+                    {
+                        return cached.natural_width;
+                    }
+                    let text = label.text();
+                    let (key_a, key_b) = if has_details {
+                        (0, 0)
+                    } else {
+                        (hash_str(&text) as usize, text.len())
+                    };
+                    if !has_details
+                        && let Some(cached) = self.cached_bubble_width
+                        && cached.layout_revision == layout_rev
+                        && !cached.is_html
+                        && cached.content_key_a == key_a
+                        && cached.content_key_b == key_b
+                        && cached.font_size_bits == font_size_bits
+                        && cached.font_scale_bits == scale_bits
+                        && cached.edited_shown == edited_shown
+                        && cached.edited_font_size_bits == edited_font_size_bits
+                    {
+                        return cached.natural_width;
+                    }
+                    #[cfg(test)]
+                    {
+                        self.bubble_measure_count += 1;
+                    }
+                    let mut measured = measure_label_text_width(cx, &label.draw_text, &text) + 22.0;
+                    if let Some(el_ref) = &edited_label_ref
+                        && let Some(el) = el_ref.borrow()
+                    {
+                        let edit_text = el.text();
+                        measured = measured.max(measure_label_text_width(cx, &el.draw_text, &edit_text) + 22.0);
+                    }
+                    self.cached_bubble_width = Some(CachedBubbleWidth {
+                        layout_revision: layout_rev,
+                        is_html: false,
+                        content_key_a: key_a,
+                        content_key_b: key_b,
+                        font_size_bits,
+                        font_scale_bits: scale_bits,
+                        edited_shown,
+                        edited_font_size_bits,
+                        natural_width: measured,
+                    });
+                    measured
                 }).unwrap_or(max_width)
-            } else { max_width };
+            } else if show_html {
+                if let (Some(html), Some(label)) = (html_ref.borrow(), pt_label.borrow()) {
+                    let doc_ptr = std::rc::Rc::as_ptr(&html.doc) as usize;
+                    let html_body: &str = html.body.as_ref();
+                    let body_len = html_body.len();
+                    let font_size_bits = label.draw_text.text_style.font_size.to_bits();
+                    let scale_bits = label.draw_text.font_scale.to_bits();
+                    if let Some(cached) = self.cached_bubble_width
+                        && cached.layout_revision == layout_rev
+                        && cached.is_html
+                        && cached.content_key_a == doc_ptr
+                        && cached.content_key_b == body_len
+                        && cached.font_size_bits == font_size_bits
+                        && cached.font_scale_bits == scale_bits
+                        && cached.edited_shown == edited_shown
+                        && cached.edited_font_size_bits == edited_font_size_bits
+                    {
+                        cached.natural_width
+                    } else {
+                        #[cfg(test)]
+                        {
+                            self.bubble_measure_count += 1;
+                        }
+                        let measured = if let Some(compact) = extract_compact_html_text(html_body) {
+                            let base_w = measure_label_text_width(cx, &label.draw_text, &compact.text);
+                            let mut w = (base_w * compact.width_multiplier + compact.extra_padding).ceil() + 22.0;
+                            if let Some(el_ref) = &edited_label_ref
+                                && let Some(el) = el_ref.borrow()
+                            {
+                                let edit_text = el.text();
+                                w = w.max(measure_label_text_width(cx, &el.draw_text, &edit_text) + 22.0);
+                            }
+                            w
+                        } else {
+                            f64::INFINITY
+                        };
+                        self.cached_bubble_width = Some(CachedBubbleWidth {
+                            layout_revision: layout_rev,
+                            is_html: true,
+                            content_key_a: doc_ptr,
+                            content_key_b: body_len,
+                            font_size_bits,
+                            font_scale_bits: scale_bits,
+                            edited_shown,
+                            edited_font_size_bits,
+                            natural_width: measured,
+                        });
+                        measured
+                    }
+                } else {
+                    max_width
+                }
+            } else {
+                max_width
+            };
             let bubble_width = natural_width.clamp(44.0, max_width);
-            // a quoted message and a thread's summary take the full width, not the bubble's
-            let has_quote = self.view.widget(cx, ids!(mobile_reply_preview)).visible()
-                || self.view.widget(cx, ids!(content.thread_root_summary)).visible();
-            if let Some(mut content) = self.view.view(cx, ids!(body.content)).borrow_mut() {
-                content.walk.width = Size::Fixed(if has_quote { max_width } else { bubble_width });
+            let content_width = if has_quote {
+                max_width
+            } else if has_footer_pills {
+                bubble_width.max(max_width.min(420.0))
+            } else {
+                bubble_width
+            };
+            if let Some(mut content) = body_content.borrow_mut() {
+                content.walk.width = Size::Fixed(content_width);
             }
-            if let Some(mut bubble) = self.view.view(cx, ids!(body.content.bubble)).borrow_mut() {
+            if let Some(mut bubble) = body_bubble.borrow_mut() {
                 bubble.walk.width = Size::Fixed(bubble_width);
             }
         }
-        if self.details.as_ref().is_some_and(|d| d.should_be_highlighted) {
-            script_apply_eval!(cx, self, {
-                draw_bg +: {
-                    color: mod.widgets.RINX_MENTION,
-                    mentions_bar_color: mod.widgets.RINX_ACCENT
-                }
-            });
-        }
+        self.apply_mention(cx, self.details.as_ref().is_some_and(|d| d.should_be_highlighted));
 
         let show_bg = self.view.show_bg;
         let previous_area = self.view.area();
@@ -9080,14 +11239,24 @@ impl Widget for Message {
         cx.update_area_refs(previous_area, self.view.area());
         if self.is_toolbar_shown && step.is_done() {
             let message_rect = self.view.area().rect(cx);
-            self.hover_toolbar.as_message_hover_toolbar().draw_over(cx, scope, message_rect);
+            self.hover_toolbar_widget.as_message_hover_toolbar().draw_over(cx, scope, message_rect);
         }
         step
     }
 }
 
 impl Message {
+    fn apply_mention(&mut self, cx: &Cx, highlighted: bool) -> bool {
+        if highlighted == self.applied_highlight { return false; }
+        if !self.view.draw_bg.draw_vars.set_dyn_instance(cx, id!(mentioned), &[if highlighted { 1.0 } else { 0.0 }]) {
+            return false;
+        }
+        self.applied_highlight = highlighted;
+        true
+    }
+
     fn background_matches_page(&self, cx: &mut Cx) -> bool {
+        if self.applied_highlight { return false; }
         let page = self.appearance.page;
         if page.w != 1.0 {
             return false;
@@ -9110,14 +11279,17 @@ impl Message {
     }
 
     fn replied_to_message_view(&mut self, cx: &mut Cx) -> CollapsiblePreviewRef {
+        if self.details.as_ref().is_none_or(|d| d.related_event_id.is_none()) {
+            return CollapsiblePreviewRef::default();
+        }
         if let Some(reply) = &self.replied_to_message_view {
             return reply.clone();
         }
-        let mobile_reply = self.view.widget(cx, ids!(mobile_reply_preview));
+        let mobile_reply = self.view.lazy_view(cx, ids!(mobile_reply_preview));
         let reply = if mobile_reply.is_empty() {
-            self.view.widget(cx, ids!(replied_to_message))
-        } else { mobile_reply }.as_collapsible_preview();
-        self.replied_to_message_view = Some(reply.clone());
+            self.view.widget(cx, ids!(quote_slot.card))
+        } else { mobile_reply.content() }.as_collapsible_preview();
+        if !reply.is_empty() { self.replied_to_message_view = Some(reply.clone()); }
         reply
     }
 
@@ -9126,40 +11298,29 @@ impl Message {
     /// This currently includes: reactions, download/share buttons, the read receipts row.
     /// On long-presses specifically, it also excludes timestamps, edited indicators, and TSP sign indicators.
     fn is_within_excluded_child(&self, cx: &mut Cx, abs: DVec2, is_long_press: bool) -> bool {
-        #[cfg(feature = "agent_chat")]
-        let in_approval_card = self.view.widget(cx, ids!(content.agent_approval_card))
-            .area().clipped_rect(cx).contains(abs)
-            || self.view.widget(cx, ids!(content.agent_question_card)).area().clipped_rect(cx).contains(abs)
-            || self.view.widget(cx, ids!(content.agent_question_card_1)).area().clipped_rect(cx).contains(abs)
-            || self.view.widget(cx, ids!(content.agent_question_card_2)).area().clipped_rect(cx).contains(abs)
-            || self.view.widget(cx, ids!(content.octos_action_card)).area().clipped_rect(cx).contains(abs)
-            || self.view.widget(cx, ids!(content.memory_proposal_card)).area().clipped_rect(cx).contains(abs)
-            || self.view.widget(cx, ids!(content.skill_proposal_card)).area().clipped_rect(cx).contains(abs);
-        #[cfg(not(feature = "agent_chat"))]
-        let in_approval_card = false;
-        in_approval_card
-            || (self.is_toolbar_shown && self.hover_toolbar.as_message_hover_toolbar().contains(cx, abs))
-            || self.view.widget(cx, ids!(content.agent_run_card))
-                .area()
-                .clipped_rect(cx)
-                .contains(abs)
-            || self
-                .view
-                .widget(cx, ids!(content.agent_run_card_1))
-                .area()
-                .clipped_rect(cx)
-                .contains(abs)
-            || self
-                .view
-                .widget(cx, ids!(content.agent_run_card_2))
-                .area()
-                .clipped_rect(cx)
-                .contains(abs)
+        // A recycled row can still have the last drawn area of a now-hidden card.
+        let in_card = [
+            ids!(content.download_section),
+            ids!(content.agent_approval_card),
+            ids!(content.agent_question_card),
+            ids!(content.agent_question_card_1),
+            ids!(content.agent_question_card_2),
+            ids!(content.octos_action_card),
+            ids!(content.memory_proposal_card),
+            ids!(content.skill_proposal_card),
+            ids!(content.agent_run_card),
+            ids!(content.agent_run_card_1),
+            ids!(content.agent_run_card_2),
+        ].into_iter().any(|path| {
+            let card = self.view.widget(cx, path);
+            is_widget_shown(&card) && card.area().clipped_rect(cx).contains(abs)
+        });
+        in_card
+            || (self.is_toolbar_shown && self.hover_toolbar_widget.as_message_hover_toolbar().contains(cx, abs))
             || self
                 .view
                 .widget(cx, ids!(reaction_list)).as_reaction_list().contains_button(cx, abs)
             || self.view.widget(cx, ids!(avatar_row)).area().clipped_rect(cx).contains(abs)
-            || self.view.widget(cx, ids!(content.download_section)).area().clipped_rect(cx).contains(abs)
             || (is_long_press && (
                 Inset::rect_contains_with_inset(
                     abs,
@@ -9173,8 +11334,8 @@ impl Message {
     }
 
     fn open_context_menu(&mut self, cx: &mut Cx, room_screen_widget_uid: WidgetUid, mut details: MessageDetails, abs_pos: DVec2) {
-        let selected = if self.view.widget(cx, ids!(content.agent_reply)).visible() {
-            self.view.html_or_plaintext(cx, ids!(content.agent_reply.agent_reply_body)).selected_text(cx)
+        let selected = if is_widget_shown(&self.view.widget(cx, ids!(content.agent_reply))) {
+            self.view.html_or_plaintext(cx, ids!(content.agent_reply.card.agent_reply_body)).selected_text(cx)
         } else {
             let body = self.view.html_or_plaintext(cx, ids!(content.message));
             let caption = self.view.html_or_plaintext(cx, ids!(content.message.caption_view.caption));
@@ -9209,11 +11370,13 @@ impl Message {
 
     fn set_toolbar_shown(&mut self, cx: &mut Cx, shown: bool, abilities: MessageAbilities) {
         if shown == self.is_toolbar_shown { return; }
-        let toolbar = self.hover_toolbar.as_message_hover_toolbar();
         if shown {
-            toolbar.apply_abilities(cx, abilities);
-        } else {
-            toolbar.clear_tooltips(cx);
+            if self.hover_toolbar_widget.is_empty() {
+                self.hover_toolbar_widget = crate::widget_ref_from_live_ptr(cx, self.hover_toolbar);
+            }
+            self.hover_toolbar_widget.as_message_hover_toolbar().apply_abilities(cx, abilities);
+        } else if !self.hover_toolbar_widget.is_empty() {
+            self.hover_toolbar_widget.as_message_hover_toolbar().clear_tooltips(cx);
         }
         self.is_toolbar_shown = shown;
         self.redraw(cx);
@@ -9235,11 +11398,11 @@ impl Message {
 
     fn thread_root_summary_view(&mut self, cx: &mut Cx) -> ViewRef {
         if let Some(view) = &self.thread_root_summary_view {
-            return view.clone();
+            return view.content().as_view();
         }
-        let view = self.view(cx, ids!(thread_root_summary));
+        let view = self.lazy_view(cx, ids!(thread_root_summary));
         self.thread_root_summary_view = Some(view.clone());
-        view
+        view.content().as_view()
     }
 
     fn send_status_indicator(&mut self, cx: &mut Cx) -> SendStatusIndicatorRef {
@@ -9265,66 +11428,57 @@ impl Message {
         is_blocked_by_failed_send: bool,
         is_room_encrypted: bool,
     ) {
-        let prev_section_visible = self.download_info.is_some();
-        let prev_state = self.download_state;
-
         // If the message details changed, reset any UI state that belongs to the old message.
         if self.details.as_ref().is_none_or(|d| d.timeline_event_id != details.timeline_event_id) {
+            self.cached_bubble_width = None;
+            self.bubble_layout_revision = self.bubble_layout_revision.wrapping_add(1);
             self.is_context_menu_open = false;
             self.pressed_touch_uid = None;
             self.set_toolbar_shown(cx, false, MessageAbilities::empty());
             self.view.html_or_plaintext(cx, ids!(content.message)).clear_selection(cx);
             self.view.html_or_plaintext(cx, ids!(content.message.caption_view.caption)).clear_selection(cx);
-            self.view.html_or_plaintext(cx, ids!(content.agent_reply.agent_reply_body)).clear_selection(cx);
+            self.view.html_or_plaintext(cx, ids!(content.agent_reply.card.agent_reply_body)).clear_selection(cx);
             self.animator_cut(cx, ids!(bg_hover.off));
         }
 
         // Abilities can change in place, e.g., when a local echo is sent.
-        if self.is_toolbar_shown {
-            self.hover_toolbar.as_message_hover_toolbar().apply_abilities(cx, details.abilities);
+        if self.is_toolbar_shown && !self.hover_toolbar_widget.is_empty() {
+            self.hover_toolbar_widget.as_message_hover_toolbar().apply_abilities(cx, details.abilities);
         }
         self.details = Some(details);
         self.is_own = event_tl_item.is_own();
-        self.download_info = download_info;
         self.send_status_indicator(cx).set_from_event(cx, event_tl_item, is_newest_sent, is_blocked_by_failed_send, is_room_encrypted);
 
         // Re-apply this every time to ensure a re-used portallist item is still correctly expanded.
         self.replied_to_message_view(cx).set_expanded(is_reply_expanded);
+        self.set_download_controls(cx, download_info, download_state);
+    }
 
+    fn set_download_controls(
+        &mut self,
+        cx: &mut Cx,
+        download_info: Option<DownloadableAttachment>,
+        download_state: DownloadDisplayState,
+    ) {
+        let prev_section_visible = self.download_info.is_some();
+        let prev_state = self.download_state;
+        self.download_info = download_info;
         let section_visible = self.download_info.is_some();
-        self.view.view(cx, ids!(content.download_section)).set_visible(cx, section_visible);
-        if section_visible {
-            self.view
-                .button(cx, ids!(content.download_section.open_attachment_button))
-                .set_visible(
-                    cx,
-                    matches!(download_state, DownloadDisplayState::Idle)
-                        && self.download_info.as_ref().is_some_and(|info| {
-                            info.kind.can_preview() || info.kind.can_play()
-                        }),
-                );
-            self.view.button(cx,ids!(content.download_section.open_attachment_button)).set_text(cx,
-                crate::i18n::tr(if self.download_info.as_ref().is_some_and(|info|info.kind.can_play()){"Save and play"}else{"Open"}));
-            let download_button = self
-                .view
-                .button(cx, ids!(content.download_section.download_button));
-            let share_button = self
-                .view
-                .button(cx, ids!(content.download_section.share_button));
-            let downloading_view = self
-                .view
-                .view(cx, ids!(content.download_section.downloading_view));
-            let cancel_button = self.view.button(
-                cx,
-                ids!(content.download_section.downloading_view.cancel_button),
-            );
-            let success_button = self
-                .view
-                .button(cx, ids!(content.download_section.success_button));
-            let failure_button = self
-                .view
-                .button(cx, ids!(content.download_section.failure_button));
+        let slot = self.view.page_flip(cx, ids!(content.download_section));
+        slot.set_visible(cx, section_visible);
+        if let Some(info) = &self.download_info
+            && let Some(section) = slot.page(cx, id!(card))
+        {
             let is_idle = matches!(download_state, DownloadDisplayState::Idle);
+            let open = section.button(cx, ids!(open_attachment_button));
+            open.set_visible(cx, is_idle && (info.kind.can_preview() || info.kind.can_play()));
+            open.set_text(cx, crate::i18n::tr(if info.kind.can_play() { "Save and play" } else { "Open" }));
+            let download_button = section.button(cx, ids!(download_button));
+            let share_button = section.button(cx, ids!(share_button));
+            let downloading_view = section.view(cx, ids!(downloading_view));
+            let cancel_button = section.button(cx, ids!(downloading_view.cancel_button));
+            let success_button = section.button(cx, ids!(success_button));
+            let failure_button = section.button(cx, ids!(failure_button));
             download_button.set_visible(cx, is_idle);
             share_button.set_visible(cx, is_idle);
             downloading_view.set_visible(cx, matches!(download_state, DownloadDisplayState::InProgress));
@@ -9356,6 +11510,17 @@ impl Message {
 }
 
 impl MessageRef {
+    fn event_id_differs(&self, id: &TimelineEventItemId) -> bool {
+        self.borrow()
+            .is_some_and(|inner| inner.details.as_ref().is_some_and(|d| &d.timeline_event_id != id))
+    }
+
+    fn mark_bubble_layout_dirty(&self) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.bubble_layout_revision = inner.bubble_layout_revision.wrapping_add(1);
+        }
+    }
+
     fn set_data(
         &self,
         cx: &mut Cx,
@@ -9378,6 +11543,7 @@ impl MessageRef {
 /// Takes `&mut Cx` (unused) to enforce that it's only called from the main UI thread.
 pub fn clear_timeline_states(cx: &mut Cx) {
     crate::sliding_sync::clear_timeline_interest();
+    blurhash_texture_cache::clear();
     timeline_state_store::clear_all(cx);
     input_bar_focus::clear(cx);
 }
@@ -9442,6 +11608,53 @@ mod desktop_information_columns_tests {
     use makepad_widgets::makepad_draw::cx_draw::CxDraw;
 
     #[test]
+    fn parsed_cards_keep_invalid_results_but_never_reuse_an_edit_or_another_row() {
+        let mut cards = ParsedCards::new();
+        let original = Arc::new("v1");
+        assert!(!cached_card(&mut cards, 0, &original, || ParsedCard::Forward(None)).1);
+        assert!(matches!(cached_card(&mut cards, 0, &original, || panic!()), (ParsedCard::Forward(None), true)));
+        let edit = Arc::new("v2");
+        assert!(!cached_card(&mut cards, 0, &edit, || ParsedCard::App(None)).1);
+        assert!(matches!(cached_card(&mut cards, 0, &edit, || panic!()), (ParsedCard::App(None), true)));
+        let live: Vec<_> = (0..300).map(|_| Arc::new("other")).collect();
+        for (row, item) in live.iter().enumerate() {
+            assert!(!cached_card(&mut cards, row + 1, item, || ParsedCard::Text).1);
+        }
+        assert_eq!(cards.len(), PARSED_CARDS_CAPACITY);
+    }
+
+    #[test]
+    fn card_changes_target_the_trigger_and_root_only_in_their_room() {
+        let room = matrix_sdk::ruma::room_id!("!room:test");
+        let mut drawn = RangeSet::new();
+        drawn.insert(0..4);
+        let change = crate::hagency::CardChange::message(room.as_str(), "$event", "$root");
+        assert!(!invalidate_cards(&change, matrix_sdk::ruma::room_id!("!other:test"), &mut drawn, |_| panic!()));
+        assert!(invalidate_cards(&change, room, &mut drawn, |id| Some(if id == "$event" { 1 } else { 3 })));
+        assert!(drawn.contains(&0) && drawn.contains(&2));
+        assert!(!drawn.contains(&1) && !drawn.contains(&3));
+        assert!(invalidate_cards(&Default::default(), room, &mut drawn, |_| panic!()));
+        assert!(drawn.is_empty());
+    }
+
+    #[test]
+    fn mention_instance_changes_only_on_transitions_and_resets_on_reuse() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut message = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, { mod.widgets.MobileMessage {} });
+            Message::script_from_value(vm, value)
+        });
+        assert!(!message.apply_mention(&cx, false));
+        assert!(message.apply_mention(&cx, true));
+        assert!(!message.apply_mention(&cx, true));
+        assert!(!message.background_matches_page(&mut cx));
+        assert!(message.apply_mention(&cx, false));
+        assert!(message.background_matches_page(&mut cx));
+    }
+
+    #[test]
     fn message_background_elision_respects_marker_animation_and_page_opacity() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut message = cx.with_vm(|vm| {
@@ -9491,7 +11704,7 @@ mod desktop_information_columns_tests {
         let overlay = Overlay {draw_list: DrawList::new(&mut cx)};
         let mut render = |cx: &mut Cx, screen: &mut RoomScreen| {
             cx.redraw_all();
-            let event = DrawEvent::default();let mut draw = CxDraw::new(cx, &event);let mut cx = Cx2d::new(&mut draw);
+            let event = std::mem::take(&mut cx.new_draw_event);let mut draw = CxDraw::new(cx, &event);let mut cx = Cx2d::new(&mut draw);
             cx.begin_pass(&pass, None);list.begin_always(&mut cx);overlay.begin(&mut cx);
             cx.begin_root_turtle(dvec2(1280.0,900.0), Layout::flow_overlay());
             screen.view.draw_walk_all(&mut cx, &mut Scope::empty(), Walk {
@@ -9569,7 +11782,7 @@ mod desktop_information_columns_tests {
                 message
             });
             message.widget(&mut cx, ids!(content.message)).set_visible(&mut cx, false);
-            message.agent_reply(&mut cx, ids!(content.agent_reply))
+            message_card_slot(&mut cx, &message, ids!(content.agent_reply), true).unwrap().as_agent_reply()
                 .populate(&mut cx, "width-fixture".into(), &body, rich.as_ref(), false, false);
             let mut heights = Vec::new();
             for width in [520.0, 1400.0, 520.0] {
@@ -9592,7 +11805,7 @@ mod desktop_information_columns_tests {
                     cx2d.end_pass(&pass);
                 }
                 let content = message.widget(&mut cx, ids!(body.content)).area().rect(&cx);
-                let text = message.widget(&mut cx, ids!(content.agent_reply.agent_reply_body)).area().rect(&cx);
+                let text = message.widget(&mut cx, ids!(content.agent_reply.card.agent_reply_body)).area().rect(&cx);
                 assert!((text.pos.x + text.size.x - content.pos.x - content.size.x).abs() < 1.0,
                     "Agent text must reach the content edge after its leading inset: {width} {text:?} {content:?}");
                 assert!(text.pos.x + text.size.x <= width && text.size.y > 0.0);
@@ -9649,12 +11862,13 @@ mod desktop_information_columns_tests {
         (cx, screen)
     }
     fn draw(cx: &mut Cx, screen: &mut RoomScreen, width: f64) {
-        cx.redraw_all();
         screen.layout_desktop_chat_info(cx, width);
         let pass = DrawPass::new(cx); pass.set_size(cx, dvec2(1280.0, 900.0));
         let mut list = DrawList2d::new(cx);
         let overlay = Overlay {draw_list: DrawList::new(cx)};
-        let event = DrawEvent::default();
+        // Deliver the actual invalidations, including the history overlay's
+        // request to redraw its owning list at unchanged window dimensions.
+        let event = std::mem::take(&mut cx.new_draw_event);
         let mut draw = CxDraw::new(cx, &event); let mut cx2d = Cx2d::new(&mut draw);
         cx2d.begin_pass(&pass, None); list.begin_always(&mut cx2d); overlay.begin(&mut cx2d);
         cx2d.begin_root_turtle(dvec2(1280.0, 900.0), Layout::flow_overlay());
@@ -9662,6 +11876,44 @@ mod desktop_information_columns_tests {
             Walk {width: Size::Fixed(width), height: Size::Fixed(760.0), ..Walk::default()});
         overlay.end(&mut cx2d); cx2d.end_pass_sized_turtle(); list.end(&mut cx2d); cx2d.end_pass(&pass);
     }
+    #[test]
+    fn agent_typing_reaches_only_the_originating_screen_and_clears_on_failure_or_hide() {
+        use crate::home::agent_typing::{Queued, Sent};
+        let (mut cx, mut screen) = screen();
+        let room_id = matrix_sdk::ruma::room_id!("!typing:server").to_owned();
+        screen.room_name_id = Some(RoomNameId::empty(room_id.clone()));
+        let kind = TimelineKind::MainRoom {room_id: room_id.clone()};
+        screen.timeline_kind = Some(kind.clone());
+        let sent = Sent {
+            id: uuid::Uuid::new_v4(), screen: screen.widget_uid(), kind,
+            epoch: crate::account_session::epoch(),
+            agents: vec![("@_hagency_agt_al:server".into(), "Al".into())],
+        };
+        let label = screen.view.label(&mut cx, ids!(typing_notice.typing_label));
+        for other in [
+            Sent {epoch: sent.epoch.wrapping_add(1), ..sent.clone()},
+            Sent {screen: WidgetUid(sent.screen.0.wrapping_add(1)), ..sent.clone()},
+            Sent {kind: TimelineKind::Thread{room_id,thread_root_event_id:matrix_sdk::ruma::event_id!("$root").to_owned()}, ..sent.clone()},
+        ] {
+            let actions = cx.capture_actions(|cx| cx.action(other));
+            screen.handle_event(&mut cx, &Event::Actions(actions), &mut Scope::empty());
+            assert!(label.text().is_empty());
+        }
+        for failed in [true, false] {
+            let actions = cx.capture_actions(|cx| cx.action(sent.clone()));
+            screen.handle_event(&mut cx, &Event::Actions(actions), &mut Scope::empty());
+            assert!(label.text().contains("Al"));
+            assert!(!screen.typing_timer.is_empty());
+            if failed {
+                let actions = cx.capture_actions(|cx| cx.action(Queued {id:sent.id,transaction:None}));
+                screen.handle_event(&mut cx, &Event::Actions(actions), &mut Scope::empty());
+            } else {
+                screen.hide_displayed_room(&mut cx);
+            }
+            assert!(label.text().is_empty() && screen.typing_timer.is_empty());
+        }
+    }
+
     #[test]
     fn thread_header_back_button_is_only_visible_for_a_thread() {
         let (mut cx,mut screen)=screen();
@@ -9675,6 +11927,91 @@ mod desktop_information_columns_tests {
         assert!(!screen.view.navigation_bar_button(&mut cx,ids!(desktop_thread_back)).visible());
         screen.room_name_id=None;screen.update_desktop_chat_header(&mut cx);
         assert!(!screen.view.navigation_bar_button(&mut cx,ids!(desktop_thread_back)).visible());
+    }
+    #[test]
+    fn ordinary_chat_draws_skip_unopened_panels() {
+        use super::super::room_history::HistoryFilter;
+        let (mut cx, mut screen) = screen();
+        let room = RoomNameId::empty(matrix_sdk::ruma::room_id!("!current:server").to_owned());
+        screen.room_name_id = Some(room.clone());
+        for width in [840.0, 500.0, 840.0] {
+            draw(&mut cx, &mut screen, width);
+            for id in [ids!(desktop_chat_info), ids!(compact_chat_info), ids!(history_panel)] {
+                assert!(screen.view.widget(&cx, id).is_empty(), "unexpected page {id:?}");
+            }
+        }
+        screen.open_room_history(&mut cx, &room, HistoryFilter::Messages);
+        let history = screen.view.widget(&cx, ids!(history_panel));
+        assert!(!history.is_empty());
+        assert!(screen.view.widget(&cx, ids!(desktop_chat_info)).is_empty());
+        assert!(screen.view.widget(&cx, ids!(compact_chat_info)).is_empty());
+        screen.close_room_history(&mut cx);
+        screen.open_room_history(&mut cx, &room, HistoryFilter::Media);
+        assert_eq!(history.widget_uid(), screen.view.widget(&cx, ids!(history_panel)).widget_uid());
+        screen.close_room_history(&mut cx);
+        cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+    }
+    #[test]
+    fn ordinary_message_defers_optional_card_slots() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let message = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, { mod.widgets.Message {} });
+            let message = WidgetRef::script_from_value(vm, value);
+            assert!(vm.take_errors().is_empty());
+            message
+        });
+        for slot in [
+            ids!(quote_slot).as_slice(),
+            ids!(content.mini_app_card).as_slice(),
+            ids!(content.forward_card).as_slice(),
+            ids!(content.agent_approval_card).as_slice(),
+            ids!(content.agent_question_card).as_slice(),
+            ids!(content.agent_run_card).as_slice(),
+            ids!(content.gitfab_stage_card).as_slice(),
+            ids!(content.memory_proposal_card).as_slice(),
+            ids!(content.skill_proposal_card).as_slice(),
+            ids!(content.agent_reply).as_slice(),
+            ids!(content.agent_usage).as_slice(),
+            ids!(content.username_view.agent_usage_toggle).as_slice(),
+            ids!(content.download_section).as_slice(),
+        ] {
+            assert!(
+                !message.page_flip(&cx, slot).has_page(id!(card)),
+                "optional card slot {slot:?} should stay unbuilt until needed"
+            );
+            assert!(message_card_slot(&mut cx, &message, slot, false).is_none());
+            assert!(!message.page_flip(&cx, slot).has_page(id!(card)));
+        }
+        assert!(message_card_slot(&mut cx, &message, ids!(content.gitfab_stage_card), true).is_some());
+        assert!(message.page_flip(&cx, ids!(content.gitfab_stage_card)).has_page(id!(card)));
+        assert!(message_card_slot(&mut cx, &message, ids!(content.gitfab_stage_card), false).is_some());
+        assert!(message_card_slot(&mut cx, &message, ids!(content.gitfab_stage_card), false).is_none());
+
+        for lazy in [
+            ids!(edited_indicator).as_slice(),
+            ids!(profile.tsp_sign_indicator).as_slice(),
+            ids!(content.thread_root_summary).as_slice(),
+        ] {
+            let slot = message.lazy_view(&cx, lazy);
+            assert!(slot.content().is_empty(), "lazy slot {lazy:?} should stay unbuilt until shown");
+            slot.set_visible(&mut cx, false);
+            assert!(slot.content().is_empty());
+        }
+        assert!(
+            message.borrow::<Message>().unwrap().hover_toolbar_widget.is_empty(),
+            "hover_toolbar should stay unbuilt until first hover"
+        );
+        let own = cx.with_vm(|vm| {
+            let value = script_eval!(vm, { mod.widgets.OwnMessage {} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        assert!(
+            own.lazy_view(&cx, ids!(mobile_reply_preview)).content().is_empty(),
+            "mobile_reply_preview should stay unbuilt on non-reply OwnMessage"
+        );
     }
     #[test]
     fn real_desktop_room_draw_keeps_timeline_and_input_beside_information() {
@@ -9714,6 +12051,72 @@ mod desktop_information_columns_tests {
         screen.chat_info_requested = false;
         draw(&mut cx, &mut screen, 840.0);
         assert_eq!(screen.view.view(&mut cx, ids!(chat_center)).area().rect(&cx).size.x, 840.0);
+    }
+
+    #[test]
+    fn long_composer_draft_keeps_send_button_fully_inside_input_bar_and_viewport() {
+        use crate::shared::mentionable_text_input::MentionableTextInputWidgetExt;
+
+        let (mut cx, mut screen) = screen();
+        let draft: String = (0..60)
+            .map(|i| {
+                format!(
+                    "Line {i}: 目前hagency-desktop 点击注册账号时候跳转到浏览器非常的慢，这是什么情况？"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        screen
+            .view
+            .mentionable_text_input(&mut cx, ids!(room_input_bar.mentionable_text_input))
+            .set_text(&mut cx, &draft);
+
+        let assert_composer_bounds = |cx: &mut Cx, screen: &mut RoomScreen, label: &str| {
+            cx.redraw_all();
+            draw(cx, screen, 840.0);
+            let room_input_bar = screen
+                .view
+                .room_input_bar(cx, ids!(room_input_bar))
+                .area()
+                .rect(cx);
+            let input_bar = screen
+                .view
+                .view(cx, ids!(room_input_bar.input_bar))
+                .area()
+                .rect(cx);
+            let send = screen
+                .view
+                .button(cx, ids!(room_input_bar.send_message_button))
+                .area()
+                .rect(cx);
+            assert_eq!(
+                send.size,
+                dvec2(40.0, 40.0),
+                "{label}: send button must keep its 40x40 size: {send:?}"
+            );
+            assert!(
+                send.pos.y >= input_bar.pos.y
+                    && send.pos.y + send.size.y <= input_bar.pos.y + input_bar.size.y,
+                "{label}: send button must remain fully inside input_bar: send={send:?} input_bar={input_bar:?}"
+            );
+            assert!(
+                room_input_bar.pos.y + room_input_bar.size.y <= 760.0 + 0.5,
+                "{label}: room_input_bar must remain inside viewport height: {room_input_bar:?}"
+            );
+            assert!(
+                input_bar.pos.y + input_bar.size.y <= 760.0 - 7.5,
+                "{label}: input_bar must stay inside RoomInputBar bottom padding: input_bar={input_bar:?} room_input_bar={room_input_bar:?}"
+            );
+        };
+
+        assert_composer_bounds(&mut cx, &mut screen, "long draft");
+
+        screen
+            .view
+            .view(&mut cx, ids!(room_input_bar.emoji_picker_popup))
+            .set_visible(&mut cx, true);
+        assert_composer_bounds(&mut cx, &mut screen, "long draft with emoji picker");
+        cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
     }
     #[test]
     fn a_room_that_can_no_longer_be_shown_closes_its_history() {
@@ -9770,14 +12173,20 @@ mod desktop_information_columns_tests {
         assert!(overlay.visible());
         screen.close_room_history(&mut cx);
 
-        for panel in [ids!(desktop_chat_info), ids!(compact_chat_info)] {
-            let info = screen.view.widget(&mut cx, panel).widget_uid();
-            let asked = cx.capture_actions(|cx| cx.widget_action(info, request.clone()));
+        for (panel, width) in [(ids!(desktop_chat_info), 840.0), (ids!(compact_chat_info), 500.0)] {
+            screen.layout_desktop_chat_info(&mut cx, width);
+            screen.chat_info_requested = true;
+            screen.layout_desktop_chat_info(&mut cx, width);
+            let info = screen.view.widget(&mut cx, panel);
+            assert!(!info.is_empty());
+            let asked = cx.capture_actions(|cx| cx.widget_action(info.widget_uid(), request.clone()));
             assert_eq!(screen.room_history_request(&mut cx, &asked).map(|(room, filter)| (room.room_id().clone(), filter)), Some((room.room_id().clone(), HistoryFilter::Media)));
             screen.handle_desktop_chat_info(&mut cx, &Event::Actions(asked));
             assert!(overlay.visible());
             screen.close_room_history(&mut cx);
             assert!(!overlay.visible());
+            screen.chat_info_requested = false;
+            screen.layout_desktop_chat_info(&mut cx, width);
         }
 
         screen.open_room_history(&mut cx, &room, HistoryFilter::Messages);
@@ -9885,6 +12294,39 @@ mod desktop_information_columns_tests {
         }
     }
 
+    #[test]
+    fn open_room_settings_on_newly_created_undrawn_tab_expands_on_first_draw_at_wide_and_compact_widths() {
+        for width in [500.0, 840.0] {
+            let (mut cx, mut screen) = screen();
+            let room = RoomNameId::new(
+                matrix_sdk::RoomDisplayName::Named("General".into()),
+                matrix_sdk::ruma::RoomId::parse("!new-settings-tab:server").unwrap(),
+            );
+            // Simulate right-click -> Settings on an unopened room tab:
+            // `set_displayed_room` runs, then `open_room_settings` runs before the first draw (`area == 0`).
+            screen.set_displayed_room(&mut cx, &room, None);
+            assert_eq!(screen.view.area().rect(&cx).size.x, 0.0);
+            screen.open_room_settings(&mut cx);
+            assert!(screen.chat_info_requested, "request must survive zero initial width");
+
+            // Retrying initialization for the same loading conversation must not clear the request.
+            screen.set_displayed_room(&mut cx, &room, None);
+            assert!(screen.chat_info_requested, "same-room retry must preserve pending settings request");
+
+            // First draw at either wide (>= 600px) or compact (< 600px) width expands the matching panel.
+            draw(&mut cx, &mut screen, width);
+            assert!(screen.chat_info_requested, "first draw at width={width} must keep info open");
+            let inline = width >= 600.0;
+            assert_eq!(screen.view.view(&mut cx, ids!(desktop_chat_info_panel)).visible(), inline);
+            assert_eq!(screen.view.view(&mut cx, ids!(compact_chat_info_panel)).visible(), !inline);
+            let info_id = if inline { ids!(desktop_chat_info) } else { ids!(compact_chat_info) };
+            assert_eq!(
+                screen.view.mobile_chat_info(&mut cx, info_id).displayed_room_id(),
+                Some(room.room_id().clone())
+            );
+        }
+    }
+
 }
 
 #[cfg(test)]
@@ -9921,6 +12363,7 @@ pub(crate) mod crypto_recovery_resume_tests {
                     request_sender,
                     media_cache: MediaCache::new(Some(update_sender.clone())),
                     link_preview_cache: LinkPreviewCache::new(Some(update_sender)),
+                    parsed_cards: ParsedCards::new(),
                     fetched_thread_summaries: HashMap::new(),
                     pending_thread_summary_fetches: HashSet::new(),
                     saved_state: SavedState::default(),
@@ -9968,6 +12411,65 @@ pub(crate) mod crypto_recovery_resume_tests {
         }).unwrap();
     }
     #[test]
+    fn pane_redraws_are_isolated_and_rebake_keeps_queued_updates() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (mut rooms, mut screen, left, right) = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let left = script_eval!(vm, {mod.widgets.RoomsList {}});
+            let right = script_eval!(vm, {mod.widgets.RoomScreen {}});
+            let rooms = WidgetRef::script_from_value(vm, left);
+            let screen = WidgetRef::script_from_value(vm, right);
+            assert!(vm.take_errors().is_empty());
+            (rooms, screen, left, right)
+        });
+        let sender = prepare(&mut cx, &screen.as_room_screen());
+        let pass = DrawPass::new(&mut cx);
+        pass.set_size(&mut cx, dvec2(960.0, 700.0));
+        let mut root = DrawList2d::new(&mut cx);
+        let overlay = Overlay {draw_list: DrawList::new(&mut cx)};
+        let mut frame = |cx: &mut Cx, event: DrawEvent, rooms: &WidgetRef, screen: &WidgetRef| {
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, None);
+            root.begin_always(&mut cx2d);
+            overlay.begin(&mut cx2d);
+            cx2d.begin_root_turtle(dvec2(960.0, 700.0), Layout::flow_right());
+            let mut state = crate::app::AppState::default();
+            let mut scope = Scope::with_data(&mut state);
+            rooms.draw_walk_all(&mut cx2d, &mut scope, Walk {width: Size::Fixed(280.0), ..Walk::fill()});
+            screen.draw_walk_all(&mut cx2d, &mut scope, Walk::fill());
+            overlay.end(&mut cx2d);
+            cx2d.end_pass_sized_turtle();
+            root.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        };
+        frame(&mut cx, DrawEvent {redraw_all: true, ..Default::default()}, &rooms, &screen);
+        let sidebar = rooms.borrow::<crate::home::rooms_list::RoomsList>().unwrap().draw_list_id().unwrap();
+        let timeline = screen.borrow::<RoomScreen>().unwrap().view.draw_list_id().unwrap();
+        assert_ne!(sidebar, timeline);
+        for (dirty, clean) in [(sidebar, timeline), (timeline, sidebar)] {
+            let old = cx.draw_lists[clean].redraw_id;
+            let before = cx.draw_lists[dirty].redraw_id;
+            frame(&mut cx, DrawEvent {draw_lists: vec![dirty], ..Default::default()}, &rooms, &screen);
+            assert_eq!(cx.draw_lists[clean].redraw_id, old);
+            assert_ne!(cx.draw_lists[dirty].redraw_id, before);
+        }
+        queue(&sender);
+        let language = crate::i18n::language();
+        crate::i18n::set_language(&mut cx, crate::i18n::Language::Chinese).unwrap();
+        cx.with_vm(|vm| {
+            rooms.script_apply(vm, &Apply::Rebake, &mut Scope::empty(), left);
+            screen.script_apply(vm, &Apply::Rebake, &mut Scope::empty(), right);
+            assert!(vm.take_errors().is_empty());
+        });
+        frame(&mut cx, DrawEvent {redraw_all: true, ..Default::default()}, &rooms, &screen);
+        assert_updated(&screen.as_room_screen());
+        crate::i18n::set_language(&mut cx, language).unwrap();
+    }
+
+    #[test]
     fn recovery_resumed_draw_applies_queued_updates_without_signal() {
         let mut cx=Cx::new(Box::new(|_,_|{}));
         let screen=cx.with_vm(|vm| {
@@ -9978,7 +12480,7 @@ pub(crate) mod crypto_recovery_resume_tests {
         });
         let sender=prepare(&mut cx,&screen);queue(&sender);
         let pass=DrawPass::new(&mut cx);pass.set_size(&mut cx,dvec2(560.0,700.0));
-        let mut list=DrawList2d::new(&mut cx);let event=DrawEvent::default();
+        let mut list=DrawList2d::new(&mut cx);let event=std::mem::take(&mut cx.new_draw_event);
         let mut draw=CxDraw::new(&mut cx,&event);let mut cx2d=Cx2d::new(&mut draw);
         cx2d.begin_pass(&pass,None);list.begin_always(&mut cx2d);
         cx2d.begin_root_turtle(dvec2(560.0,700.0),Layout::flow_overlay());
@@ -9996,14 +12498,19 @@ pub(crate) use restore::RoomMembershipChanged;
 // (DSL block, handle_desktop_chat_info, update_desktop_chat_header) into
 // room_screen/chat_header.rs, next to call_link.rs.
 #[path = "room_screen/call_link.rs"]
-mod call_link;
-use system_updates::{SystemUpdateGroups, is_groupable_system_update, present_system_update_group};
+pub(crate) mod call_link;
+use system_updates::{
+    SystemUpdateGroups, is_groupable_system_update, present_system_update_group_with_actors,
+    present_system_update_group_with_label,
+};
 
 /// Offline layout fixture using the production disclosure presentation.
 #[cfg(feature = "onboarding-test-support")]
 pub fn review_system_update_group(cx: &mut Cx, item: &WidgetRef, group: Option<(usize, bool)>) {
-    present_system_update_group(cx, item, group);
+    system_updates::present_system_update_group(cx, item, group);
 }
+
+pub(crate) fn trim_parked_media() { timeline_state_store::trim_parked_media(); }
 
 pub(crate) fn release_cached_timeline_history(kind: &TimelineKind, channel: usize) {
     timeline_state_store::release_history(kind, channel);
@@ -10033,6 +12540,38 @@ mod retention_ui_tests {
         crypto_recovery_resume_tests::prepare(&mut cx, &new);
         old.borrow_mut().unwrap().hide_timeline();
         assert!(timeline_state_store::owns(&kind, new.widget_uid()));
+        clear_timeline_states(&mut cx);
+    }
+
+    #[test]
+    fn hidden_dock_releases_heavy_rows_without_retiring_a_visible_or_busy_room() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let screen = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm); crate::app::register_widgets(vm);
+            let value = script_eval!(vm, {mod.widgets.RoomScreen {}});
+            WidgetRef::script_from_value(vm, value).as_room_screen()
+        });
+        let _sender = crypto_recovery_resume_tests::prepare(&mut cx, &screen);
+        let now = std::time::Instant::now();
+        {
+            let mut inner = screen.borrow_mut().unwrap();
+            let tl = inner.tl_state.as_mut().unwrap();
+            tl.room_members = Some(Arc::new(Vec::new()));
+            tl.content_drawn_since_last_update.insert(0..1);
+            tl.is_paginating = true;
+        }
+        screen.set_dock_visibility(&mut cx, true, now);
+        assert!(screen.borrow().unwrap().tl_state.as_ref().unwrap().room_members.is_some());
+        screen.set_dock_visibility(&mut cx, false, now);
+        screen.set_dock_visibility(&mut cx, false, now + std::time::Duration::from_secs(301));
+        let inner = screen.borrow().unwrap();
+        let tl = inner.tl_state.as_ref().unwrap();
+        assert!(tl.room_members.is_none() && tl.content_drawn_since_last_update.is_empty());
+        assert!(tl.is_paginating);
+        drop(inner);
+        screen.borrow_mut().unwrap().tl_state.as_mut().unwrap().is_paginating = false;
+        screen.set_dock_visibility(&mut cx, false, now + std::time::Duration::from_secs(302));
+        assert!(screen.borrow().unwrap().tl_state.is_none());
         clear_timeline_states(&mut cx);
     }
 
@@ -10338,6 +12877,183 @@ mod auto_read_tests {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CachedBubbleWidth {
+    layout_revision: u64,
+    is_html: bool,
+    content_key_a: usize,
+    content_key_b: usize,
+    font_size_bits: u32,
+    font_scale_bits: u32,
+    edited_shown: bool,
+    edited_font_size_bits: u32,
+    natural_width: f64,
+}
+
+#[inline]
+fn is_widget_shown(widget: &WidgetRef) -> bool {
+    !widget.is_empty() && widget.visible()
+}
+
+fn hash_str(text: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(text, &mut hasher);
+    std::hash::Hasher::finish(&hasher)
+}
+
+fn measure_label_text_width(cx: &mut Cx, draw_text: &DrawText, text: &str) -> f64 {
+    draw_text
+        .layout(cx, 0.0, 0.0, None, false, Align::default(), text)
+        .rows
+        .iter()
+        .map(|row| (row.width_in_lpxs * draw_text.font_scale) as f64)
+        .fold(0.0, f64::max)
+        .ceil()
+}
+
+#[derive(Debug, PartialEq)]
+struct CompactHtmlBubbleText {
+    text: String,
+    width_multiplier: f64,
+    extra_padding: f64,
+}
+
+fn decode_html_entities(input: &str, out: &mut String) {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&'
+            && let Some(semi_rel) = bytes[i + 1..].iter().position(|&b| b == b';')
+        {
+            let entity = &input[i + 1..i + 1 + semi_rel];
+            let decoded_char = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16).ok().and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded_char {
+                out.push(ch);
+                i += semi_rel + 2;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+}
+
+/// Extracts visible text lines and a small formatting allowance when an HTML message
+/// contains only simple paragraph/inline formatting (`<p>`, `<br>`, `<b>`/`<strong>`,
+/// `<i>`/`<em>`, `<u>`, `<s>`/`<del>`, `<code>`, `<span>`, `<font>`, ordinary `<a>`).
+///
+/// Returns `None` for block/complex elements (`<pre>`, `<table>`, `<blockquote>`,
+/// lists, headings, images, diagrams, `<details>`, or `matrix.to` / `matrix:` pill links),
+/// signaling the bubble to expand to `max_width`.
+fn extract_compact_html_text(html: &str) -> Option<CompactHtmlBubbleText> {
+    let mut out = String::with_capacity(html.len());
+    let mut has_bold = false;
+    let mut inline_code_spans = 0usize;
+    let mut link_spans = 0usize;
+    let mut rest = html;
+
+    while !rest.is_empty() {
+        if let Some(lt) = rest.find('<') {
+            if lt > 0 {
+                decode_html_entities(&rest[..lt], &mut out);
+            }
+            let after_lt = &rest[lt + 1..];
+            if let Some(comment_rest) = after_lt.strip_prefix("!--") {
+                let end = comment_rest.find("-->")?;
+                rest = &comment_rest[end + 3..];
+                continue;
+            }
+            let gt = after_lt.find('>')?;
+            let tag_inner = after_lt[..gt].trim();
+            rest = &after_lt[gt + 1..];
+
+            if tag_inner.is_empty() {
+                return None;
+            }
+            let (is_closing, tag_body) = match tag_inner.strip_prefix('/') {
+                Some(s) => (true, s.trim_start()),
+                None => (false, tag_inner),
+            };
+            let name_end = tag_body
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                .unwrap_or(tag_body.len());
+            let tag_name = tag_body[..name_end].to_ascii_lowercase();
+            let attrs = &tag_body[name_end..];
+
+            match tag_name.as_str() {
+                "p" => {
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
+                "br" => {
+                    out.push('\n');
+                }
+                "b" | "strong" => {
+                    if !is_closing {
+                        has_bold = true;
+                    }
+                }
+                "code" => {
+                    if !is_closing {
+                        inline_code_spans += 1;
+                    }
+                }
+                "a" => {
+                    if !is_closing {
+                        let attrs_lower = attrs.to_ascii_lowercase();
+                        if attrs_lower.contains("matrix.to") || attrs_lower.contains("matrix:") {
+                            return None;
+                        }
+                        link_spans += 1;
+                    }
+                }
+                "i" | "em" | "u" | "s" | "del" | "span" | "font" => {}
+                _ => return None,
+            }
+        } else {
+            decode_html_entities(rest, &mut out);
+            break;
+        }
+    }
+
+    let trimmed = out.trim_end_matches('\n');
+    if trimmed.trim().is_empty() {
+        return None;
+    }
+    let width_multiplier = if has_bold {
+        1.08
+    } else if inline_code_spans > 0 {
+        1.06
+    } else {
+        1.0
+    };
+    let extra_padding = (inline_code_spans as f64) * 12.0
+        + (link_spans as f64) * 4.0
+        + if has_bold { 4.0 } else { 0.0 };
+
+    Some(CompactHtmlBubbleText {
+        text: trimmed.to_string(),
+        width_multiplier,
+        extra_padding,
+    })
+}
+
 #[cfg(test)]
 mod run_status_visibility_tests {
     use super::is_run_card_data;
@@ -10355,5 +13071,732 @@ mod run_status_visibility_tests {
             "roomId": "!room:test", "eventId": "$trigger", "threadRoot": "!room:test", "requester": "@requester:test",
             "owner": "@owner:test", "runtime": "codex", "state": "running", "revision": 0});
         assert!(is_run_card_data(MSGTYPE, &data(card)));
+    }
+}
+
+#[cfg(test)]
+mod compact_message_bubble_width_tests {
+    use super::*;
+    use crate::shared::agent_usage::AgentUsageWidgetRefExt;
+    use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+
+    fn make_message(cx: &mut Cx, template: &str) -> WidgetRef {
+        cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = match template {
+                "OwnMessage" => script_eval!(vm, { mod.widgets.OwnMessage {} }),
+                "MobileOwnMessage" => script_eval!(vm, { mod.widgets.MobileOwnMessage {} }),
+                other => panic!("unexpected template {other}"),
+            };
+            let widget = WidgetRef::script_from_value(vm, value);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "script errors for {template}: {errors:?}");
+            widget
+        })
+    }
+
+    fn draw_message(cx: &mut Cx, msg: &WidgetRef, width: f64) {
+        let size = dvec2(width, 600.0);
+        cx.redraw_all();
+        let pass = DrawPass::new(cx);
+        pass.set_size(cx, size);
+        let mut list = DrawList2d::new(cx);
+        let event = std::mem::take(&mut cx.new_draw_event);
+        let mut draw = CxDraw::new(cx, &event);
+        let mut cx2d = Cx2d::new(&mut draw);
+        cx2d.begin_pass(&pass, None);
+        list.begin_always(&mut cx2d);
+        cx2d.begin_root_turtle(size, Layout::flow_down());
+        msg.draw_walk_all(&mut cx2d, &mut Scope::empty(), Walk::new(Size::Fixed(width), Size::fit()));
+        cx2d.end_pass_sized_turtle();
+        list.end(&mut cx2d);
+        cx2d.end_pass(&pass);
+    }
+
+    #[test]
+    fn plaintext_short_message_bubbles_stay_compact_and_hug_own_avatar() {
+        for template in ["OwnMessage", "MobileOwnMessage"] {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            let msg = make_message(&mut cx, template);
+            msg.html_or_plaintext(&cx, ids!(content.message)).show_plaintext(&mut cx, "hello?");
+
+            draw_message(&mut cx, &msg, 1000.0);
+
+            let bubble_rect = msg.view(&cx, ids!(body.content.bubble)).area().rect(&cx);
+            assert!(
+                bubble_rect.size.x >= 44.0 && bubble_rect.size.x < 120.0,
+                "{template} short plaintext bubble must stay compact, got {:?}",
+                bubble_rect
+            );
+
+            if template == "OwnMessage" {
+                let profile_rect = msg.view(&cx, ids!(body.profile)).area().rect(&cx);
+                let gap = profile_rect.pos.x - (bubble_rect.pos.x + bubble_rect.size.x);
+                assert!(
+                    (gap - 10.0).abs() <= 1.5,
+                    "OwnMessage compact bubble must sit tightly beside right profile column (expected ~10px spacing, got {gap}, bubble={bubble_rect:?}, profile={profile_rect:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn simple_html_is_compact_while_blocks_and_cards_expand_to_max_width() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let msg = make_message(&mut cx, "OwnMessage");
+
+        for html in [
+            "<p>hello?</p>",
+            "<strong>hello?</strong>",
+            "<code>hi</code>",
+            "<p>a &amp; b<br/>ok</p>",
+        ] {
+            msg.html_or_plaintext(&cx, ids!(content.message)).show_html(&mut cx, html);
+            draw_message(&mut cx, &msg, 1000.0);
+            let bubble_rect = msg.view(&cx, ids!(body.content.bubble)).area().rect(&cx);
+            assert!(
+                bubble_rect.size.x >= 44.0 && bubble_rect.size.x < 140.0,
+                "simple HTML `{html}` must stay compact, got {:?}",
+                bubble_rect
+            );
+        }
+
+        for complex_html in [
+            "<pre><code>fn main() {}</code></pre>",
+            "<ul><li>item</li></ul>",
+            "<a href=\"https://matrix.to/#/@alice:example.org\">Alice</a>",
+        ] {
+            msg.html_or_plaintext(&cx, ids!(content.message)).show_html(&mut cx, complex_html);
+            draw_message(&mut cx, &msg, 1000.0);
+            let bubble_rect = msg.view(&cx, ids!(body.content.bubble)).area().rect(&cx);
+            assert!(
+                (bubble_rect.size.x - 640.0).abs() <= 1.0,
+                "complex HTML `{complex_html}` must expand to 640px max_width, got {:?}",
+                bubble_rect
+            );
+        }
+
+        // Back to short plaintext, with a visible card slot (gitfab_stage_card) -> expands to 640px.
+        msg.html_or_plaintext(&cx, ids!(content.message)).show_plaintext(&mut cx, "hello?");
+        let _ = message_card_slot(&mut cx, &msg, ids!(content.gitfab_stage_card), true);
+        draw_message(&mut cx, &msg, 1000.0);
+        let with_card = msg.view(&cx, ids!(body.content.bubble)).area().rect(&cx);
+        assert!(
+            (with_card.size.x - 640.0).abs() <= 1.0,
+            "visible gitfab_stage_card must expand bubble to 640px, got {:?}",
+            with_card
+        );
+        let _ = message_card_slot(&mut cx, &msg, ids!(content.gitfab_stage_card), false);
+
+        // Collapsed agent_usage (show_toggle: false, not expanded) must keep short bubble compact.
+        let usage_id = "compact-test-usage";
+        crate::shared::agent_usage::set_expanded_for_test(&mut cx, usage_id, false);
+        let usage_card = message_card_slot(&mut cx, &msg, ids!(content.agent_usage), true).unwrap();
+        usage_card
+            .as_agent_usage()
+            .populate_details(&mut cx, usage_id.to_string(), Some("3s · 50 tokens"));
+        draw_message(&mut cx, &msg, 1000.0);
+        let collapsed_usage = msg.view(&cx, ids!(body.content.bubble)).area().rect(&cx);
+        assert!(
+            collapsed_usage.size.x < 120.0,
+            "collapsed agent_usage must not stretch short message to 640px, got {:?}",
+            collapsed_usage
+        );
+
+        // Expanded agent_usage expands bubble to 640px max_width.
+        crate::shared::agent_usage::set_expanded_for_test(&mut cx, usage_id, true);
+        usage_card.as_agent_usage().refresh_expansion(&mut cx);
+        draw_message(&mut cx, &msg, 1000.0);
+        let expanded_usage = msg.view(&cx, ids!(body.content.bubble)).area().rect(&cx);
+        assert!(
+            (expanded_usage.size.x - 640.0).abs() <= 1.0,
+            "expanded agent_usage must expand bubble to 640px, got {:?}",
+            expanded_usage
+        );
+        crate::shared::agent_usage::set_expanded_for_test(&mut cx, usage_id, false);
+    }
+
+    #[test]
+    fn very_short_edited_message_fits_edited_indicator_and_stays_compact() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let msg = make_message(&mut cx, "OwnMessage");
+        msg.html_or_plaintext(&cx, ids!(content.message)).show_plaintext(&mut cx, "hi");
+
+        let edited = msg.lazy_view(&cx, ids!(content.edited_indicator));
+        edited.set_visible(&mut cx, true);
+        draw_message(&mut cx, &msg, 1000.0);
+
+        let bubble_rect = msg.view(&cx, ids!(body.content.bubble)).area().rect(&cx);
+        let edit_label = edited.content().label(&cx, ids!(edit_label));
+        let edit_label_w = {
+            let inner = edit_label.borrow().unwrap();
+            measure_label_text_width(&mut cx, &inner.draw_text, &inner.text())
+        };
+        assert!(
+            bubble_rect.size.x >= edit_label_w + 20.0,
+            "bubble ({:?}) must accommodate edit_label width ({edit_label_w})",
+            bubble_rect
+        );
+        assert!(
+            bubble_rect.size.x < 140.0,
+            "very short edited message bubble must remain compact, got {:?}",
+            bubble_rect
+        );
+
+        // Increasing font_size invalidates cached_bubble_width and widens the bubble.
+        let initial_w = bubble_rect.size.x;
+        msg.html_or_plaintext(&cx, ids!(content.message)).show_plaintext(&mut cx, "hello?");
+        draw_message(&mut cx, &msg, 1000.0);
+        let before_scale = msg.view(&cx, ids!(body.content.bubble)).area().rect(&cx).size.x;
+        assert!(before_scale >= initial_w.min(44.0));
+        {
+            let pt = msg.label(&cx, ids!(content.message.plaintext_view.pt_label));
+            let mut pt_inner = pt.borrow_mut().unwrap();
+            pt_inner.draw_text.text_style.font_size *= 1.5;
+        }
+        draw_message(&mut cx, &msg, 1000.0);
+        let after_scale = msg.view(&cx, ids!(body.content.bubble)).area().rect(&cx).size.x;
+        assert!(
+            after_scale > before_scale + 5.0,
+            "font_size increase must invalidate bubble width cache: before={before_scale}, after={after_scale}"
+        );
+    }
+
+    #[test]
+    fn extract_compact_html_text_handles_entities_line_breaks_and_rejects_blocks() {
+        let plain = extract_compact_html_text("<p>a &amp; b &lt; c &gt; d &quot;e&quot; &#39;f&#x27;&nbsp;g</p>").unwrap();
+        assert_eq!(plain.text, "a & b < c > d \"e\" 'f' g");
+        assert_eq!(plain.width_multiplier, 1.0);
+
+        let multi = extract_compact_html_text("<p>line 1</p><p>line 2<br>line 3</p>").unwrap();
+        assert_eq!(multi.text, "line 1\nline 2\nline 3");
+
+        let bold = extract_compact_html_text("<strong>hello?</strong>").unwrap();
+        assert_eq!(bold.text, "hello?");
+        assert!(bold.width_multiplier > 1.0);
+
+        let inline_code = extract_compact_html_text("<code>hi</code>").unwrap();
+        assert_eq!(inline_code.text, "hi");
+        assert!(inline_code.extra_padding >= 12.0);
+
+        for blocked in [
+            "<pre><code>x</code></pre>",
+            "<table><tr><td>x</td></tr></table>",
+            "<blockquote>quoted</blockquote>",
+            "<ul><li>one</li></ul>",
+            "<ol><li>one</li></ol>",
+            "<hr/>",
+            "<img src=\"mxc://x/y\"/>",
+            "<h1>Title</h1>",
+            "<details><summary>more</summary>x</details>",
+            "<chatdiagram>graph TD; A-->B;</chatdiagram>",
+            "<a href=\"https://matrix.to/#/@alice:example.org\">Alice</a>",
+        ] {
+            assert!(
+                extract_compact_html_text(blocked).is_none(),
+                "expected None for complex HTML: {blocked}"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_reaction_and_thread_pills_align_inline_under_own_bubble() {
+        assert_eq!(
+            plain_text_from_thread_preview_html("<b>tyreseluo-codex-astra</b>: Agent &amp; 运行记录<br/>ok"),
+            "tyreseluo-codex-astra: Agent & 运行记录 ok"
+        );
+        assert_eq!(
+            plain_text_from_thread_preview_html("<i>Loading latest reply...</i>"),
+            "Loading latest reply..."
+        );
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let msg = make_message(&mut cx, "OwnMessage");
+        msg.html_or_plaintext(&cx, ids!(content.message))
+            .show_plaintext(&mut cx, "can you hear me?");
+
+        let summary_lazy = msg.lazy_view(&cx, ids!(content.thread_root_summary));
+        summary_lazy.set_visible(&mut cx, true);
+        let summary_content = summary_lazy.content();
+        summary_content
+            .label(&cx, ids!(thread_summary_count))
+            .set_text(&mut cx, "1 条回复");
+        summary_content
+            .label(&cx, ids!(thread_summary_latest))
+            .set_text(&mut cx, "tyreseluo-codex-astra: Agent 运行记录");
+
+        draw_message(&mut cx, &msg, 1000.0);
+
+        let bubble_rect = msg.view(&cx, ids!(body.content.bubble)).area().rect(&cx);
+        let summary_rect = summary_content.area().rect(&cx);
+        assert!(
+            summary_rect.size.y > 0.0 && summary_rect.size.y <= 26.0,
+            "ThreadRootSummary pill must be a compact single-line chip (<=26pt tall), got {summary_rect:?}"
+        );
+        assert!(
+            summary_rect.size.x > 80.0 && summary_rect.size.x < 400.0,
+            "ThreadRootSummary pill must fit content instead of stretching to 640px, got {summary_rect:?}"
+        );
+        assert!(
+            ((summary_rect.pos.x + summary_rect.size.x) - (bubble_rect.pos.x + bubble_rect.size.x)).abs() <= 1.5,
+            "OwnMessage ThreadRootSummary right edge must hug outgoing bubble right edge (bubble={bubble_rect:?}, summary={summary_rect:?})"
+        );
+    }
+
+    #[test]
+    fn zero_clone_bubble_cache_avoids_remeasure_on_steady_frames_and_invalidates_on_dirty() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let msg = make_message(&mut cx, "OwnMessage");
+        let message_ref = msg.as_message();
+        // Attach synthetic MessageDetails to exercise the production O(1) fast path.
+        {
+            let mut inner = message_ref.borrow_mut().unwrap();
+            inner.details = Some(MessageDetails {
+                thread_root_event_id: None,
+                timeline_event_id: TimelineEventItemId::EventId(matrix_sdk::ruma::owned_event_id!("$evt_fast")),
+                item_id: 0,
+                related_event_id: None,
+                room_screen_widget_uid: WidgetUid(1),
+                abilities: MessageAbilities::empty(),
+                should_be_highlighted: false,
+                selected_text: None,
+            });
+        }
+
+        // Plaintext fast path: measures once, then 20 steady-state frames measure 0 times.
+        msg.html_or_plaintext(&cx, ids!(content.message)).show_plaintext(&mut cx, "hello?");
+        message_ref.mark_bubble_layout_dirty();
+        draw_message(&mut cx, &msg, 1000.0);
+        let first_count = message_ref.borrow().unwrap().bubble_measure_count;
+        assert_eq!(first_count, 1);
+        for _ in 0..20 {
+            draw_message(&mut cx, &msg, 1000.0);
+        }
+        assert_eq!(
+            message_ref.borrow().unwrap().bubble_measure_count,
+            1,
+            "steady-state plaintext redraws must not re-measure"
+        );
+
+        // Updating text + bumping layout revision re-measures exactly once.
+        msg.html_or_plaintext(&cx, ids!(content.message)).show_plaintext(&mut cx, "a slightly wider message");
+        message_ref.mark_bubble_layout_dirty();
+        draw_message(&mut cx, &msg, 1000.0);
+        assert_eq!(message_ref.borrow().unwrap().bubble_measure_count, 2);
+        for _ in 0..10 {
+            draw_message(&mut cx, &msg, 1000.0);
+        }
+        assert_eq!(message_ref.borrow().unwrap().bubble_measure_count, 2);
+
+        // HTML fast path: Rc<HtmlDoc> identity hits cache with 0 re-measures on steady frames.
+        msg.html_or_plaintext(&cx, ids!(content.message)).show_html(&mut cx, "<p>compact html</p>");
+        draw_message(&mut cx, &msg, 1000.0);
+        assert_eq!(message_ref.borrow().unwrap().bubble_measure_count, 3);
+        for _ in 0..20 {
+            draw_message(&mut cx, &msg, 1000.0);
+        }
+        assert_eq!(
+            message_ref.borrow().unwrap().bubble_measure_count,
+            3,
+            "steady-state HTML redraws must hit Rc<HtmlDoc> cache without re-measuring"
+        );
+    }
+
+    #[test]
+    fn blurhash_texture_cache_caps_at_32px_reuses_texture_and_evicts_lru() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        blurhash_texture_cache::clear();
+
+        // Aspect ratio preserved and longest edge capped at 32px.
+        assert_eq!(blurhash_dimensions(1920, 1080), Some((32, 18)));
+        assert_eq!(blurhash_dimensions(1080, 1920), Some((18, 32)));
+        assert_eq!(blurhash_dimensions(20, 10), Some((20, 10)));
+        assert_eq!(blurhash_dimensions(0, 100), None);
+
+        // Repeated decode returns the exact same GPU Texture without allocating a new one.
+        let sample = "LEHV6nWB2yk8pyo0adR*.7kCMdnj";
+        let t1 = blurhash_texture_cache::get_or_decode(&mut cx, sample, 32, 18).unwrap();
+        let t2 = blurhash_texture_cache::get_or_decode(&mut cx, sample, 32, 18).unwrap();
+        assert_eq!(t1.texture_id(), t2.texture_id(), "cache hit must reuse GPU Texture");
+        assert_eq!(blurhash_texture_cache::len(), 1);
+
+        // Exceeding MAX_CACHED_TEXTURES evicts oldest entries cleanly.
+        for w in 1..=(blurhash_texture_cache::MAX_CACHED_TEXTURES as u32 + 10) {
+            let _ = blurhash_texture_cache::get_or_decode(&mut cx, sample, (w % 32) + 1, (w / 32) + 1);
+        }
+        assert!(blurhash_texture_cache::len() <= blurhash_texture_cache::MAX_CACHED_TEXTURES);
+        blurhash_texture_cache::clear();
+        assert_eq!(blurhash_texture_cache::len(), 0);
+    }
+
+    #[test]
+    fn recent_warm_timelines_lru_retains_8_and_sheds_oldest() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        timeline_state_store::clear_all(&mut cx);
+        let owner = WidgetUid(42);
+        let mut kinds = Vec::new();
+        for i in 0..10 {
+            let room_id: OwnedRoomId = format!("!warm-{i}:example.org").try_into().unwrap();
+            let kind = TimelineKind::MainRoom { room_id };
+            let (tx, rx) = crate::timeline_updates::channel();
+            let (request_sender, _req_rx) = tokio::sync::watch::channel(
+                crate::sliding_sync::TimelineRequest {
+                    backwards_paginate: Vec::new(),
+                    is_timeline_open: true,
+                },
+            );
+            let state = TimelineUiState {
+                kind: kind.clone(),
+                user_power: UserPowerLevels::assumed_until_fetched(),
+                is_encrypted: false,
+                room_members: Some(Arc::new(Vec::new())),
+                fully_paginated: false,
+                is_paginating: false,
+                items: Vector::new(),
+                index_of_last_own_sent: None,
+                index_of_first_own_failed: None,
+                content_drawn_since_last_update: RangeSet::new(),
+                profile_drawn_since_last_update: RangeSet::new(),
+                update_receiver: rx,
+                request_sender,
+                media_cache: MediaCache::new(Some(tx.clone())),
+                link_preview_cache: LinkPreviewCache::new(Some(tx)),
+                parsed_cards: ParsedCards::new(),
+                fetched_thread_summaries: HashMap::new(),
+                pending_thread_summary_fetches: HashSet::new(),
+                saved_state: SavedState {
+                    first_index_and_scroll: Some((i, 12.5)),
+                    was_at_end: false,
+                    anchor: None,
+                    room_input_bar_state: RoomInputBarState::default(),
+                },
+                message_highlight_animation_state: MessageHighlightAnimationState::default(),
+                pending_reached_start: false,
+                num_backwards_pagination_rounds_without_progress: 0,
+                last_sent_read_receipt: None,
+                last_sent_fully_read: None,
+                tombstone_info: None,
+                pending_downloads: SmallVec::new(),
+                thread_root_reactions: None,
+                expanded_reply_previews: HashSet::new(),
+                explicitly_requested_images: HashSet::new(),
+                expanded_system_updates: HashSet::new(),
+                system_update_groups: None,
+                #[cfg(feature = "agent_chat")]
+                agent_chat_approvals: ApprovalUiState::default(),
+                #[cfg(feature = "agent_chat")]
+                agent_chat_expiry_timer: Timer::empty(),
+                #[cfg(feature = "agent_chat")]
+                agent_chat_expiry_deadline_millis: None,
+            };
+            timeline_state_store::mark_taken(&mut cx, &kind, owner);
+            timeline_state_store::put_back(owner, state);
+            kinds.push(kind);
+        }
+        assert_eq!(timeline_state_store::warm_len(), 8);
+        assert!(!timeline_state_store::is_warm(&kinds[0]));
+        assert!(!timeline_state_store::is_warm(&kinds[1]));
+        for k in &kinds[2..] {
+            assert!(timeline_state_store::is_warm(k));
+        }
+
+        // Oldest evicted room shed heavy room_members, yet kept its scroll SavedState.
+        let timeline_state_store::TakeResult::Taken(oldest) =
+            timeline_state_store::take(&mut cx, &kinds[0], owner)
+        else {
+            panic!("evicted timeline must remain stored with saved scroll state");
+        };
+        assert!(oldest.room_members.is_none());
+        assert_eq!(oldest.saved_state.first_index_and_scroll, Some((0, 12.5)));
+
+        // A warm room retains its room_members cache immediately.
+        let timeline_state_store::TakeResult::Taken(newest) =
+            timeline_state_store::take(&mut cx, &kinds[9], owner)
+        else {
+            panic!("warm timeline must be retrievable");
+        };
+        assert!(newest.room_members.is_some());
+        assert_eq!(newest.saved_state.first_index_and_scroll, Some((9, 12.5)));
+        timeline_state_store::clear_all(&mut cx);
+    }
+
+    #[test]
+    fn voice_waveform_video_badges_and_state_group_summary_format_cleanly() {
+        assert_eq!(format_media_duration(0), "00:00");
+        assert_eq!(format_media_duration(5_400), "00:05");
+        assert_eq!(format_media_duration(125_600), "02:06");
+        assert_eq!(format_media_duration(3_665_000), "1:01:05");
+
+        let raw_voice = serde_json::json!({
+            "content": {
+                "msgtype": "m.audio",
+                "body": "voice.ogg",
+                "org.matrix.msc3245.voice": {},
+                "org.matrix.msc1767.audio": {
+                    "duration": 14200,
+                    "waveform": [0, 256, 512, 1024, 768, 128]
+                }
+            }
+        });
+        let (is_voice, duration_ms, waveform) = extract_msc1767_voice_and_waveform(Some(&raw_voice));
+        assert!(is_voice);
+        assert_eq!(duration_ms, Some(14200));
+        assert_eq!(waveform, vec![0, 256, 512, 1024, 768, 128]);
+        let bars = render_audio_waveform(&waveform, 6);
+        assert_eq!(bars.chars().count(), 6);
+        assert!(bars.starts_with('▁') && bars.contains('█'));
+
+        let audio = AudioMessageEventContent::plain(
+            "voice.ogg".into(),
+            matrix_sdk::ruma::owned_mxc_uri!("mxc://example.org/voice"),
+        );
+        let voice_html = format_audio_metadata_html(&audio, Some(&raw_voice));
+        assert!(voice_html.contains("Voice message"));
+        assert!(voice_html.contains("00:14"));
+        assert!(voice_html.contains('█'));
+
+        let mut video = VideoMessageEventContent::plain(
+            "demo.mp4".into(),
+            matrix_sdk::ruma::owned_mxc_uri!("mxc://example.org/video"),
+        );
+        let mut vinfo = matrix_sdk::ruma::events::room::message::VideoInfo::new();
+        vinfo.duration = Some(std::time::Duration::from_secs(75));
+        vinfo.width = Some(uint!(1920));
+        vinfo.height = Some(uint!(1080));
+        video.info = Some(Box::new(vinfo));
+        let video_html = format_video_metadata_html(&video, false);
+        assert!(video_html.contains("Video"));
+        assert!(video_html.contains("01:15"));
+        assert!(video_html.contains("1920×1080 1080p"));
+
+        assert_eq!(
+            format_actor_clause_en(&["durim".into(), "Henry".into()], "joined", "joined").as_deref(),
+            Some("durim and one other joined")
+        );
+        assert_eq!(
+            format_actor_clause_zh(
+                &["Tyrese".into(), "Alice".into(), "Bob".into()],
+                "加入了房间",
+            )
+            .as_deref(),
+            Some("Tyrese 等 3 人加入了房间")
+        );
+    }
+
+    #[test]
+    fn cached_card_preserves_100_percent_hit_rate_across_back_pagination_index_shift() {
+        let mut cards: ParsedCards<&str, usize> = ParsedCards::new();
+        let items: Vec<Arc<&str>> = (0..64).map(|_| Arc::new("msg")).collect();
+
+        // Populate 64 messages at timeline indices 0..64.
+        let mut parse_calls = 0usize;
+        for (idx, item) in items.iter().enumerate() {
+            let (val, hit) = cached_card(&mut cards, idx, item, || {
+                parse_calls += 1;
+                idx
+            });
+            assert!(!hit);
+            assert_eq!(val, idx);
+        }
+        assert_eq!(parse_calls, 64);
+
+        // Simulate back-pagination prepending 15 older messages at index 0:
+        // every existing item shifts by +15 (indices 15..79).
+        let shift = 15usize;
+        let mut shifted_hits = 0usize;
+        for (orig_idx, item) in items.iter().enumerate() {
+            let (val, hit) = cached_card(&mut cards, orig_idx + shift, item, || {
+                panic!("pointer-keyed cache must not miss after +{shift} index shift")
+            });
+            assert!(hit);
+            assert_eq!(val, orig_idx);
+            shifted_hits += 1;
+        }
+        assert_eq!(shifted_hits, items.len(), "expected 100% cache hit rate after +{shift} shift");
+
+        // Verify 256-slot capacity and LRU eviction: touch items[0] so it stays warm,
+        // then insert 256 additional live items; items[0] must survive while older ones evict.
+        let (_, hit) = cached_card(&mut cards, shift, &items[0], || panic!());
+        assert!(hit);
+        let extra: Vec<Arc<&str>> = (0..PARSED_CARDS_CAPACITY).map(|_| Arc::new("extra")).collect();
+        for (i, item) in extra.iter().enumerate() {
+            let (_, hit) = cached_card(&mut cards, i, item, || 1000 + i);
+            assert!(!hit);
+        }
+        assert_eq!(cards.len(), PARSED_CARDS_CAPACITY);
+    }
+
+    #[test]
+    fn plain_message_fast_path_template_routing_and_rendering() {
+        // 1. Verify routing matrix across desktop/mobile/own/condensed and card flags.
+        let plain_base = PlainMessageRoutingInput {
+            mobile: false,
+            own_on_right: false,
+            is_own: false,
+            use_compact_view: false,
+            static_plain_eligible: true,
+            agent_reply: false,
+            has_dynamic_card: false,
+        };
+        assert_eq!(select_text_message_template(plain_base), id!(PlainMessage));
+        assert_eq!(
+            select_text_message_template(PlainMessageRoutingInput {
+                use_compact_view: true,
+                ..plain_base
+            }),
+            id!(CondensedPlainMessage)
+        );
+        assert_eq!(
+            select_text_message_template(PlainMessageRoutingInput {
+                own_on_right: true,
+                is_own: true,
+                ..plain_base
+            }),
+            id!(OwnPlainMessage)
+        );
+        assert_eq!(
+            select_text_message_template(PlainMessageRoutingInput {
+                mobile: true,
+                ..plain_base
+            }),
+            id!(MobilePlainMessage)
+        );
+        assert_eq!(
+            select_text_message_template(PlainMessageRoutingInput {
+                mobile: true,
+                is_own: true,
+                ..plain_base
+            }),
+            id!(MobileOwnPlainMessage)
+        );
+
+        // Rich / HTML / card / reply / agent_reply messages must route to full Message templates.
+        for rich_override in [
+            PlainMessageRoutingInput { static_plain_eligible: false, ..plain_base },
+            PlainMessageRoutingInput { agent_reply: true, ..plain_base },
+            PlainMessageRoutingInput { has_dynamic_card: true, ..plain_base },
+        ] {
+            assert_eq!(select_text_message_template(rich_override), id!(Message));
+            assert_eq!(
+                select_text_message_template(PlainMessageRoutingInput {
+                    use_compact_view: true,
+                    ..rich_override
+                }),
+                id!(CondensedMessage)
+            );
+            assert_eq!(
+                select_text_message_template(PlainMessageRoutingInput {
+                    own_on_right: true,
+                    is_own: true,
+                    ..rich_override
+                }),
+                id!(OwnMessage)
+            );
+            assert_eq!(
+                select_text_message_template(PlainMessageRoutingInput {
+                    mobile: true,
+                    ..rich_override
+                }),
+                id!(MobileMessage)
+            );
+            assert_eq!(
+                select_text_message_template(PlainMessageRoutingInput {
+                    mobile: true,
+                    is_own: true,
+                    ..rich_override
+                }),
+                id!(MobileOwnMessage)
+            );
+        }
+
+        // URL detection routes link-bearing text to full Message (for LinkPreview).
+        assert!(!body_has_links("Hello world, just plain text 123!"));
+        assert!(body_has_links("Check https://example.org/docs for details"));
+
+        // 2. Instantiate and draw all 5 Plain* templates, verifying zero script errors,
+        //    omitted heavy card slots, and identical compact bubble sizing.
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (plain_msg, own_plain, condensed_plain, mobile_plain, mobile_own_plain, own_full) =
+            cx.with_vm(|vm| {
+                makepad_widgets::script_mod(vm);
+                crate::app::register_widgets(vm);
+                vm.bx.captured_errors = Some(Vec::new());
+                let plain_v = script_eval!(vm, { mod.widgets.PlainMessage {} });
+                let plain = WidgetRef::script_from_value(vm, plain_v);
+                let own_p_v = script_eval!(vm, { mod.widgets.OwnPlainMessage {} });
+                let own_p = WidgetRef::script_from_value(vm, own_p_v);
+                let cond_p_v = script_eval!(vm, { mod.widgets.CondensedPlainMessage {} });
+                let cond_p = WidgetRef::script_from_value(vm, cond_p_v);
+                let mob_p_v = script_eval!(vm, { mod.widgets.MobilePlainMessage {} });
+                let mob_p = WidgetRef::script_from_value(vm, mob_p_v);
+                let mob_own_p_v = script_eval!(vm, { mod.widgets.MobileOwnPlainMessage {} });
+                let mob_own_p = WidgetRef::script_from_value(vm, mob_own_p_v);
+                let own_f_v = script_eval!(vm, { mod.widgets.OwnMessage {} });
+                let own_f = WidgetRef::script_from_value(vm, own_f_v);
+                let errors = vm.take_errors();
+                assert!(errors.is_empty(), "Plain* template script errors: {errors:?}");
+                (plain, own_p, cond_p, mob_p, mob_own_p, own_f)
+            });
+
+        let mut own_plain_bubble = Rect::default();
+        for (idx, w) in [&plain_msg, &own_plain, &condensed_plain, &mobile_plain, &mobile_own_plain]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(w.widget(&cx, ids!(content.octos_action_card)).is_empty());
+            assert!(w.widget(&cx, ids!(content.link_preview_view)).is_empty());
+            assert!(w.widget(&cx, ids!(content.agent_approval_card)).is_empty());
+            assert!(w.widget(&cx, ids!(quote_slot)).is_empty());
+            assert!(!w.widget(&cx, ids!(content.message)).is_empty());
+            w.html_or_plaintext(&cx, ids!(content.message))
+                .show_plaintext(&mut cx, "hello?");
+            draw_message(&mut cx, w, 1000.0);
+            if idx == 1 {
+                own_plain_bubble = w.view(&cx, ids!(body.content.bubble)).area().rect(&cx);
+            }
+        }
+
+        own_full
+            .html_or_plaintext(&cx, ids!(content.message))
+            .show_plaintext(&mut cx, "hello?");
+        draw_message(&mut cx, &own_full, 1000.0);
+        let full_bubble = own_full.view(&cx, ids!(body.content.bubble)).area().rect(&cx);
+        assert!(
+            own_plain_bubble.size.x >= 44.0 && (full_bubble.size.x - own_plain_bubble.size.x).abs() <= 1.0,
+            "OwnPlainMessage bubble width must match OwnMessage: full={full_bubble:?}, plain={own_plain_bubble:?}"
+        );
+
+        // 3. Micro-benchmark: Full Message vs PlainMessage instantiation cost.
+        let iters = 25usize;
+        let (full_us, plain_us, own_full_us, own_plain_us, cond_full_us, cond_plain_us) = cx.with_vm(|vm| {
+            let full_val = script_eval!(vm, { mod.widgets.Message {} });
+            let plain_val = script_eval!(vm, { mod.widgets.PlainMessage {} });
+            let own_full_val = script_eval!(vm, { mod.widgets.OwnMessage {} });
+            let own_plain_val = script_eval!(vm, { mod.widgets.OwnPlainMessage {} });
+            let cond_full_val = script_eval!(vm, { mod.widgets.CondensedMessage {} });
+            let cond_plain_val = script_eval!(vm, { mod.widgets.CondensedPlainMessage {} });
+
+            let bench = |vm: &mut ScriptVm, val: ScriptValue| -> u128 {
+                let start = std::time::Instant::now();
+                for _ in 0..iters {
+                    let w = WidgetRef::script_from_value(vm, val);
+                    std::hint::black_box(w);
+                }
+                start.elapsed().as_micros() / iters as u128
+            };
+            (
+                bench(vm, full_val),
+                bench(vm, plain_val),
+                bench(vm, own_full_val),
+                bench(vm, own_plain_val),
+                bench(vm, cond_full_val),
+                bench(vm, cond_plain_val),
+            )
+        });
+        eprintln!(
+            "[MICROBENCH] Message vs PlainMessage: full={full_us}us plain={plain_us}us | Own: full={own_full_us}us plain={own_plain_us}us | Condensed: full={cond_full_us}us plain={cond_plain_us}us"
+        );
     }
 }

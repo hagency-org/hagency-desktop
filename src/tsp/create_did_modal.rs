@@ -6,8 +6,6 @@ use crate::tsp;
 
 
 script_mod! {
-    link tsp_enabled
-
     use mod.prelude.widgets.*
     use mod.widgets.*
 
@@ -64,17 +62,17 @@ script_mod! {
                 did_web := RadioButtonFlat {
                     text: "Web"
                     draw_text +: { color: (COLOR_TEXT) }
-                    animator: { active: { default: on } }
+                    animator +: { active +: { default: @on } }
                 }
                 did_webvh := RadioButtonFlat {
                     text: "WebVH"
                     draw_text +: { color: (COLOR_TEXT) }
-                    animator: { disabled: { default: on } }
+                    animator +: { disabled +: { default: @on } }
                 }
                 did_peer := RadioButtonFlat {
                     text: "Peer",
                     draw_text +: { color: (COLOR_TEXT) }
-                    animator: { disabled: { default: on } }
+                    animator +: { disabled +: { default: @on } }
                 }
             }
 
@@ -170,21 +168,15 @@ script_mod! {
         }
 
         buttons_view := ModalButtonsRow {
-            cancel_button := RobrixNegativeIconButton {
-                width: Fit{min: FitBound.Abs(100.0)},
-                align: Align{x: 0.5, y: 0.5}
-                padding: 15,
+            cancel_button := RinxModalNegativeButton {
+                width: Fit{min: FitBound.Abs(100.0)}
                 draw_icon.svg: (ICON_FORBIDDEN)
-                icon_walk: Walk{width: 16, height: 16, margin: Inset{left: -2, right: -1} }
                 text: "Cancel"
             }
 
-            accept_button := RobrixPositiveIconButton {
+            accept_button := RinxModalPositiveButton {
                 width: Fit{min: FitBound.Abs(140.0)}
-                align: Align{x: 0.5, y: 0.5}
-                padding: 15,
                 draw_icon.svg: (ICON_CHECKMARK)
-                icon_walk: Walk{width: 16, height: 16, margin: Inset{left: -2, right: -1} }
                 text: "Create DID"
             }
         }

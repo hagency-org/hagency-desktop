@@ -404,11 +404,11 @@ impl PreparedShare {
         // Reject retired work before touching window APIs, then recheck inside
         // the platform's actual show/send and delayed payload operations.
         guard(&mut || Ok(()))?;
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         {
             sys::present_guarded(self.0, guard)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
         {
             sys::present_guarded(self.0, guard).map(|()| PendingShare::done())
         }
@@ -429,11 +429,11 @@ impl std::fmt::Debug for PendingShare {
     }
 }
 impl PendingShare {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
     fn done() -> Self {
         Self(None)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     pub(crate) fn observing(operation: impl PendingOperation + 'static) -> Self {
         Self(Some(Box::new(operation)))
     }
@@ -496,7 +496,7 @@ mod guarded_tests {
         ));
         assert_eq!(operations.load(Ordering::Acquire), 1);
     }
-    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
     #[test]
     fn real_platform_preparation_is_send_and_retired_work_never_opens_native_ui() {
         fn send<T: Send>() {}

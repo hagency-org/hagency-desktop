@@ -6,6 +6,8 @@ use crate::sliding_sync::{submit_async_request, LoginByPassword, LoginRequest, M
 use super::homeserver::{password_identifier, LoginMethods};
 use super::login_status_modal::{LoginStatusModalAction, LoginStatusModalWidgetExt};
 
+pub const DEFAULT_HAGENCY_SERVER: &str = "hagency.org";
+
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
@@ -24,7 +26,7 @@ script_mod! {
             color: COLOR_SECONDARY
         }
 
-        ScrollYView {
+        login_form := ScrollYView {
             width: Fill, height: Fill,
             flow: Down, // Required for vertical scrolling to work.
             align: Align{x: 0.5, y: 0.5}
@@ -122,7 +124,32 @@ script_mod! {
                                     labels: ["Other server…"]
                                 }
                             }
+                            preset_server_row := View {
+                                width: Fill, height: Fit, flow: Right, align: Align{y: 0.5}
+                                preset_server := Label {
+                                    width: Fill, height: Fit
+                                    max_lines: 1, text_overflow: Ellipsis
+                                    draw_text +: {color: COLOR_TEXT, text_style: REGULAR_TEXT {font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}
+                                    text: #(DEFAULT_HAGENCY_SERVER)
+                                }
+                                preset_edit_button := RobrixNeutralIconButton {
+                                    width: Fit{min: FitBound.Abs(52.0)}, height: 26
+                                    padding: Inset{left: 10, right: 10, top: 3, bottom: 3}, spacing: 0
+                                    icon_walk: Walk{width: 0, height: 0}
+                                    align: Align{x: 0.5, y: 0.5}
+                                    draw_bg +: {
+                                        color: mod.widgets.RINX_FIELD
+                                        color_hover: mod.widgets.RINX_HOVER
+                                        color_down: mod.widgets.RINX_PRESSED
+                                        border_size: 1
+                                        border_color: mod.widgets.RINX_BORDER
+                                        border_radius: 5
+                                    }
+                                    text: #(crate::i18n::tr("Edit")) i18n_text: "Edit"
+                                }
+                            }
                             manual_server_row := View {
+                                visible: false
                                 width: Fill, height: Fit
                                 homeserver_input := RobrixTextInput {
                                     width: Fill, height: Fit
@@ -341,16 +368,26 @@ pub struct LoginScreen {
     #[rust] methods: Option<LoginMethods>,
     #[rust] password_form_open: bool,
     #[rust] registration_form_open: bool,
+    #[cfg(test)]
+    #[rust] mock_discovery: bool,
+    #[rust] initialized: bool,
+    #[rust] editing_server: bool,
+    #[rust] focus_server: bool,
     #[rust] recent_servers: Vec<String>,
     #[rust] recent_servers_dirty: bool,
     #[rust] recent_server_selected: String,
     #[rust] recent_server_prompt: String,
-
+    #[rust] form_focus: crate::home::mobile::FormFocus,
 }
 
 
 impl ScriptHook for LoginScreen {
-    fn on_after_apply(&mut self, _vm: &mut ScriptVm, _apply: &Apply, _scope: &mut Scope, _value: ScriptValue) {
+    fn on_after_apply(&mut self, vm: &mut ScriptVm, _apply: &Apply, _scope: &mut Scope, _value: ScriptValue) {
+        if !self.initialized {
+            self.initialized = true;
+            let cx = vm.cx_mut();
+            self.view.text_input(cx, ids!(homeserver_input)).set_text(cx, DEFAULT_HAGENCY_SERVER);
+        }
         // Rebaking the theme can reset DropDown labels without changing saved accounts.
         self.recent_servers_dirty = true;
     }
@@ -372,14 +409,35 @@ impl LoginScreen {
             dropdown.set_selected_item(cx, selected);
             self.recent_servers_dirty = false;
         }
-        self.view.view(cx, ids!(recent_servers_row)).set_visible(cx, !self.recent_servers.is_empty());
-        let using_recent = self.recent_servers.contains(&self.recent_server_selected);
-        self.view.view(cx, ids!(manual_server_row)).set_visible(cx, !using_recent);
+        self.sync_server_rows(cx);
+    }
+
+    fn sync_server_rows(&mut self, cx: &mut Cx) {
+        let recent = self.recent_servers.contains(&self.recent_server_selected);
+        self.view.view(cx, ids!(recent_servers_row)).set_visible(cx, !self.recent_servers.is_empty() && (recent || self.editing_server));
+        self.view.view(cx, ids!(manual_server_row)).set_visible(cx, self.editing_server);
+        self.view.view(cx, ids!(preset_server_row)).set_visible(cx, !self.editing_server);
+        if !self.editing_server {
+            let server = self.view.text_input(cx, ids!(homeserver_input)).text();
+            self.view.label(cx, ids!(preset_server)).set_text(cx, &server);
+        }
+    }
+
+    fn edit_server(&mut self, cx: &mut Cx) {
+        self.reset_server(cx);
+        self.recent_server_selected.clear();
+        self.recent_servers_dirty = true;
+        self.editing_server = true;
+        self.sync_server_rows(cx);
+        // Focus again once the previously hidden input has a drawn area.
+        self.focus_server = true;
+        self.view.text_input(cx, ids!(homeserver_input)).set_key_focus(cx);
     }
 }
 
 impl Widget for LoginScreen {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        super::ohos_bridge::process_incoming_open_urls();
         self.view.handle_event(cx, event, scope);
         self.match_event(cx, event);
     }
@@ -409,6 +467,15 @@ impl Widget for LoginScreen {
                 }
             }
         }
+        if self.focus_server && self.editing_server {
+            self.focus_server = false;
+            self.view.text_input(cx, ids!(homeserver_input)).set_key_focus(cx);
+        }
+        let form = self.view.view(cx, ids!(login_form));
+        self.form_focus.reveal(cx, form, &[
+            id!(homeserver_input), id!(user_id_input), id!(password_input),
+            id!(registration_username), id!(registration_password), id!(registration_token),
+        ]);
         DrawStep::done()
     }
 }
@@ -452,6 +519,8 @@ impl LoginScreen {
         let generation = self.discovery_generation;
         self.discovery_pending = true;
         self.view.label(cx, ids!(server_status)).set_text(cx, crate::i18n::tr("Checking homeserver and sign-in methods…"));
+        #[cfg(test)]
+        if self.mock_discovery { return; }
         crate::sliding_sync::spawn_async_task(async move {
             let result = super::homeserver::discover("", &server).await.map_err(|e| e.to_string());
             Cx::post_action(LoginAction::ServerDiscovered { generation, result });
@@ -513,6 +582,7 @@ impl LoginScreen {
             (ids!(login_button), ready && !crate::sliding_sync::account_changing()),
             (ids!(browser_login_button), ready),
             (ids!(edit_server_button), ready),
+            (ids!(preset_edit_button), ready),
             (ids!(continue_server_button), ready && !self.discovery_pending),
             (ids!(register_option_button), ready),
             (ids!(submit_registration_button), ready),
@@ -528,7 +598,11 @@ impl LoginScreen {
         self.recent_servers_dirty = true;
         self.view.text_input(cx, ids!(user_id_input)).set_text(cx, "");
         self.view.text_input(cx, ids!(password_input)).set_text(cx, "");
-        self.view.text_input(cx, ids!(homeserver_input)).set_text(cx, "");
+        self.editing_server = false;
+        self.focus_server = false;
+        self.recent_server_selected.clear();
+        self.view.text_input(cx, ids!(homeserver_input)).set_text(cx, DEFAULT_HAGENCY_SERVER);
+        self.sync_server_rows(cx);
         self.reset_server(cx);
         self.view.modal(cx, ids!(login_status_modal)).close(cx);
         self.sync_button_states(cx);
@@ -569,13 +643,11 @@ impl MatchEvent for LoginScreen {
                 self.recent_server_selected = server.clone();
                 self.reset_server(cx);
                 server_input.set_text(cx, &server);
-                self.view.view(cx, ids!(manual_server_row)).set_visible(cx, false);
+                self.editing_server = false;
+                self.sync_server_rows(cx);
             } else {
-                self.recent_server_selected.clear();
-                self.reset_server(cx);
-                self.view.view(cx, ids!(manual_server_row)).set_visible(cx, true);
                 server_input.set_text(cx, "");
-                server_input.set_key_focus(cx);
+                self.edit_server(cx);
             }
         }
         let modal = self.view.modal(cx, ids!(login_status_modal));
@@ -597,9 +669,9 @@ impl MatchEvent for LoginScreen {
         if server_input.changed(actions).is_some() {
             self.reset_server(cx);
         }
-        if !self.login_pending && self.view.button(cx, ids!(edit_server_button)).clicked(actions) {
-            self.reset_server(cx);
-            server_input.set_key_focus(cx);
+        if !self.login_pending && (self.view.button(cx, ids!(edit_server_button)).clicked(actions)
+            || self.view.button(cx, ids!(preset_edit_button)).clicked(actions)) {
+            self.edit_server(cx);
         }
         if !self.login_pending && !self.discovery_pending && (
             self.view.button(cx, ids!(continue_server_button)).clicked(actions)
@@ -715,16 +787,24 @@ impl MatchEvent for LoginScreen {
                     self.show_status(cx, title, status, if self.sso_pending { crate::i18n::tr("Cancel") } else { crate::i18n::tr("Please wait…") }, self.sso_pending);
                 }
                 Some(LoginAction::AccountPickerReady) => {
+                    let origin = crate::sliding_sync::reauthentication_origin();
+                    if origin.is_none() && (self.login_pending || self.editing_server || self.discovery_pending || self.methods.is_some()) {
+                        continue;
+                    }
                     self.login_pending = false;
                     self.sso_pending = false;
                     self.reset_server(cx);
                     self.view.text_input(cx, ids!(user_id_input)).set_text(cx, "");
                     modal.close(cx);
-                    if let Some(origin)=crate::sliding_sync::reauthentication_origin() {
+                    if let Some(origin) = origin {
+                        self.editing_server = false;
                         self.recent_server_selected.clear();
                         self.recent_servers_dirty = true;
                         self.view.text_input(cx,ids!(homeserver_input)).set_text(cx,&origin);
-                        self.check_server(cx,origin);
+                        self.sync_server_rows(cx);
+                        self.check_server(cx, origin);
+                    } else if server == DEFAULT_HAGENCY_SERVER || self.recent_servers.contains(&server) {
+                        self.check_server(cx, server.clone());
                     }
                 }
                 Some(LoginAction::LoginSuccess) => {
@@ -786,6 +866,96 @@ fn browser_login_allowed(sso: bool, oauth: bool, browser_registration: bool, reg
 #[cfg(test)]
 mod browser_login_tests {
     use super::browser_login_allowed;
+
+    #[test]
+    fn preset_auto_discovers_and_edit_discards_late_results() {
+        use super::*;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut screen = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, {mod.widgets.LoginScreen {}});
+            LoginScreen::script_from_value(vm, value)
+        });
+        screen.mock_discovery = true;
+        let input = screen.view.text_input(&mut cx, ids!(homeserver_input));
+        assert_eq!(input.text(), "hagency.org");
+        assert!(screen.view.view(&mut cx, ids!(preset_server_row)).visible());
+        assert!(!screen.view.view(&mut cx, ids!(manual_server_row)).visible());
+        let ready = cx.capture_actions(|cx| cx.action(LoginAction::AccountPickerReady));
+        screen.handle_actions(&mut cx, &ready);
+        assert!(screen.discovery_pending);
+        let generation = screen.discovery_generation;
+        let methods = LoginMethods {
+            homeserver: "https://hagency.org/".into(), password: false, sso: true,
+            oauth: false, oauth_aware_preferred: false, browser_registration: false, providers: vec![],
+        };
+        for button in [ids!(preset_edit_button), ids!(edit_server_button)] {
+            let uid = screen.view.button(&mut cx, button).widget_uid();
+            let click = cx.capture_actions(|cx| cx.widget_action(uid, ButtonAction::Clicked(Default::default())));
+            screen.handle_actions(&mut cx, &click);
+            assert!(!screen.discovery_pending);
+            assert!(screen.view.view(&mut cx, ids!(manual_server_row)).visible());
+            assert!(screen.discovery_generation > generation);
+            input.set_text(&mut cx, "private.example");
+            let late = cx.capture_actions(|cx| cx.action(LoginAction::ServerDiscovered {generation, result: Ok(methods.clone())}));
+            screen.handle_actions(&mut cx, &late);
+            screen.handle_actions(&mut cx, &ready);
+            assert!(screen.methods.is_none() && !screen.discovery_pending);
+            assert_eq!(input.text(), "private.example");
+            screen.show_methods(&mut cx, methods.clone());
+            assert!(screen.view.button(&mut cx, ids!(browser_login_button)).visible());
+        }
+    }
+
+    #[test]
+    fn mobile_keyboard_reveals_login_input_without_locking_manual_scroll() {
+        use super::*;
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let root = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            let value = script_eval!(vm, {mod.widgets.LoginScreen {}});
+            let root = WidgetRef::script_from_value(vm, value);
+            root.register_as_ui_root(vm);
+            root
+        });
+        root.borrow_mut::<LoginScreen>().unwrap().edit_server(&mut cx);
+        let pass = DrawPass::new(&mut cx);
+        let mut list = DrawList2d::new(&mut cx);
+        let overlay = cx.with_vm(|vm| Overlay::script_new(vm));
+        let mut draw = |cx: &mut Cx, height| {
+            let size = dvec2(375.0, height);
+            pass.set_size(cx, size);
+            let event = DrawEvent {redraw_all: true, ..DrawEvent::default()};
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx = Cx2d::new(&mut draw);
+            cx.begin_pass(&pass, None);
+            list.begin_always(&mut cx);
+            overlay.begin(&mut cx);
+            cx.begin_root_turtle(size, Layout::flow_overlay());
+            root.draw_all(&mut cx, &mut Scope::empty());
+            cx.end_pass_sized_turtle();
+            overlay.end(&mut cx);
+            list.end(&mut cx);
+            cx.end_pass(&pass);
+        };
+        draw(&mut cx, 812.0);
+        let server = root.text_input(&cx, ids!(homeserver_input));
+        let form = root.view(&cx, ids!(login_form));
+        cx.set_key_focus(server.area());
+        cx.action(LoginAction::None);
+        cx.handle_actions();
+        draw(&mut cx, 200.0);
+        draw(&mut cx, 200.0);
+        let field = server.area().rect(&cx);
+        assert!(field.size.y > 0.0 && field.pos.y >= 0.0 && field.pos.y + field.size.y <= 200.0, "{field:?}");
+        assert!(form.scroll_extent().unwrap().pos.y > 0.0);
+        form.set_scroll_pos(&mut cx, dvec2(0.0, 0.0));
+        draw(&mut cx, 200.0);
+        assert_eq!(form.scroll_extent().unwrap().pos.y, 0.0);
+    }
 
     #[test]
     fn oauth_registration_button_follows_server_capability() {
@@ -921,7 +1091,8 @@ mod browser_login_tests {
         assert!(!screen.discovery_pending);
         assert!(screen.view.text_input(&mut cx, ids!(user_id_input)).text().is_empty());
         assert!(screen.view.text_input(&mut cx, ids!(password_input)).text().is_empty());
-        assert!(screen.view.text_input(&mut cx, ids!(homeserver_input)).text().is_empty());
+        assert_eq!(screen.view.text_input(&mut cx, ids!(homeserver_input)).text(), DEFAULT_HAGENCY_SERVER);
+        assert!(screen.view.view(&mut cx, ids!(preset_server_row)).visible());
         assert!(screen.view.view(&mut cx, ids!(server_step)).visible());
         assert!(!screen.view.view(&mut cx, ids!(method_step)).visible());
         assert!(!screen.view.modal(&mut cx, ids!(login_status_modal)).is_open());
@@ -945,5 +1116,67 @@ mod browser_login_tests {
             screen.handle_actions(&mut cx, &select);
             assert!(screen.view.button(&mut cx, ids!(continue_server_button)).borrow().unwrap().enabled());
         }
+    }
+
+    #[test]
+    fn login_screen_drains_ohos_bridge_on_signal_and_resets_on_cancel_sso() {
+        use super::*;
+        use crate::login::{homeserver, ohos_bridge};
+        let _bridge_serial = ohos_bridge::OHOS_BRIDGE_TEST_LOCK.blocking_lock();
+        ohos_bridge::reset_for_tests();
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut screen = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, {mod.widgets.LoginScreen {}});
+            let screen = LoginScreen::script_from_value(vm, value);
+            assert!(vm.take_errors().is_empty());
+            screen
+        });
+
+        // 1) Signal event drains queued HarmonyOS Want deep-link callbacks.
+        assert!(ohos_bridge::rinx_deliver_open_url(
+            "org.hagency.hagency:/oauth/callback?code=abc&state=xyz".into()
+        ));
+        assert_eq!(ohos_bridge::pending_incoming_open_url_count(), 1);
+        screen.handle_event(&mut cx, &Event::Signal, &mut Scope::empty());
+        assert_eq!(ohos_bridge::pending_incoming_open_url_count(), 0);
+
+        // 2) CancelSsoLogin -> LoginAction::Cancelled resets sso_pending/login_pending,
+        //    closes the status modal, and re-enables sign-in buttons.
+        screen.show_methods(
+            &mut cx,
+            LoginMethods {
+                homeserver: "https://hagency.meldry.com/".to_owned(),
+                password: false,
+                sso: false,
+                oauth: true,
+                oauth_aware_preferred: true,
+                browser_registration: true,
+                providers: Vec::new(),
+            },
+        );
+        screen.login_pending = true;
+        screen.sso_pending = true;
+        screen.show_status(&mut cx, "Continue in your browser", "Waiting…", "Cancel", true);
+        screen.sync_button_states(&mut cx);
+        assert!(screen.sso_pending);
+        assert!(screen.login_pending);
+        assert!(screen.view.modal(&mut cx, ids!(login_status_modal)).is_open());
+        assert!(!screen.view.button(&mut cx, ids!(browser_login_button)).borrow().unwrap().enabled());
+
+        let cancel_actions = cx.capture_actions(|cx| {
+            cx.action(LoginAction::SsoPending(false));
+            cx.action(LoginAction::Cancelled);
+        });
+        screen.handle_actions(&mut cx, &cancel_actions);
+        assert!(!screen.sso_pending);
+        assert!(!screen.login_pending);
+        assert!(!screen.view.modal(&mut cx, ids!(login_status_modal)).is_open());
+        assert!(screen.view.button(&mut cx, ids!(browser_login_button)).borrow().unwrap().enabled());
+        assert!(screen.view.button(&mut cx, ids!(register_option_button)).borrow().unwrap().enabled());
+        assert!(!homeserver::has_pending_mobile_oauth());
     }
 }

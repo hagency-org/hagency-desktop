@@ -96,6 +96,9 @@ impl Sender {
     pub(crate) fn identity(&self) -> usize {
         self.0.lock().unwrap().identity
     }
+    pub(crate) fn has_pending_operation(&self) -> bool {
+        self.0.lock().unwrap().queue.iter().any(operation)
+    }
     /// Retain operation outcomes while dropping a hidden window's snapshots.
     pub(crate) fn discard_snapshots(&self) {
         let mut state = self.0.lock().unwrap();

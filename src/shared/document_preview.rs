@@ -1,8 +1,10 @@
 //! Short-lived, local documents for the docked WebView.
 use std::{
+    collections::HashMap,
     fmt,
     net::TcpListener,
-    sync::{Arc, OnceLock},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -171,6 +173,125 @@ impl DocumentPreview {
 
 include!(concat!(env!("OUT_DIR"), "/pdf-preview-assets.rs"));
 
+/// Maximum memory held by the lazy on-demand PDF.js asset cache (8 MiB).
+/// Populated only when a PDF attachment is actually previewed.
+const PDF_ASSET_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+struct PdfAssetCache {
+    max_bytes: usize,
+    total_bytes: usize,
+    tick: u64,
+    entries: HashMap<&'static str, (Arc<[u8]>, u64)>,
+}
+
+impl PdfAssetCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            total_bytes: 0,
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, key: &'static str) -> Option<Arc<[u8]>> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.entries.get_mut(key)?;
+        entry.1 = tick;
+        Some(Arc::clone(&entry.0))
+    }
+
+    fn insert(&mut self, key: &'static str, bytes: Arc<[u8]>) {
+        let len = bytes.len();
+        if len > self.max_bytes {
+            return;
+        }
+        if let Some((previous, _)) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(previous.len());
+        }
+        while self.total_bytes.saturating_add(len) > self.max_bytes {
+            let Some((&oldest_key, _)) = self.entries.iter().min_by_key(|(_, (_, t))| *t) else {
+                break;
+            };
+            if let Some((evicted, _)) = self.entries.remove(oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(len);
+        self.entries.insert(key, (bytes, self.tick));
+    }
+}
+
+fn pdf_preview_asset_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        if let Some(pkg_dir) = std::env::var_os("MAKEPAD_PACKAGE_DIR").filter(|p| !p.is_empty()) {
+            let base = PathBuf::from(pkg_dir);
+            let resolved = if base.is_absolute() {
+                base
+            } else {
+                exe_dir.join(base)
+            };
+            roots.push(resolved.join("resources/pdf-preview"));
+            roots.push(resolved.join("pdf-preview"));
+        }
+        roots.push(exe_dir.join("../Resources/resources/pdf-preview"));
+        roots.push(exe_dir.join("../Resources/pdf-preview"));
+        roots.push(exe_dir.join("resources/pdf-preview"));
+        roots.push(exe_dir.join("pdf-preview"));
+    }
+    roots.push(PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/resources/pdf-preview"
+    )));
+    roots
+}
+
+fn resolve_pdf_preview_root() -> Option<&'static Path> {
+    static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        pdf_preview_asset_roots()
+            .into_iter()
+            .find(|dir| dir.join("view.html").is_file())
+    })
+    .as_deref()
+}
+
+fn load_pdf_preview_asset(path: &[u8]) -> Option<(&'static str, Arc<[u8]>)> {
+    static CACHE: OnceLock<Mutex<PdfAssetCache>> = OnceLock::new();
+    let (relative_path, mime) = pdf_preview_asset_spec(path)?;
+    let cache = CACHE.get_or_init(|| Mutex::new(PdfAssetCache::new(PDF_ASSET_CACHE_MAX_BYTES)));
+    if let Ok(mut guard) = cache.lock()
+        && let Some(bytes) = guard.get(relative_path)
+    {
+        return Some((mime, bytes));
+    }
+    let root = resolve_pdf_preview_root()?;
+    let bytes: Arc<[u8]> = std::fs::read(root.join(relative_path)).ok()?.into();
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(relative_path, Arc::clone(&bytes));
+    }
+    Some((mime, bytes))
+}
+
+enum AssetBody<'a> {
+    Borrowed(&'a [u8]),
+    Shared(Arc<[u8]>),
+}
+
+impl AsRef<[u8]> for AssetBody<'_> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Shared(bytes) => bytes,
+        }
+    }
+}
+
 const STATIC_HTML_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'";
 const PDF_READER_POLICY: &str = concat!(
     "default-src 'none'; script-src 'self'; worker-src 'self'; connect-src 'self'; ",
@@ -212,21 +333,27 @@ struct PreviewServer {
 }
 
 impl PreviewServer {
-    fn response(&self, path: &[u8]) -> Option<(&str, &str, &[u8])> {
+    fn response(&self, path: &[u8]) -> Option<(&str, &str, AssetBody<'_>)> {
         let resource = path.strip_prefix(self.path.as_bytes())?;
         match (&self.document, resource) {
-            (PreviewDocument::Html(bytes), b"") => {
-                Some(("text/html; charset=utf-8", STATIC_HTML_POLICY, bytes))
-            }
-            (PreviewDocument::Pdf { bytes, .. }, b"/document.pdf") => {
-                Some(("application/octet-stream", "default-src 'none'", bytes))
-            }
-            (PreviewDocument::Pdf { texts, .. }, b"/strings.json") => {
-                Some(("application/json; charset=utf-8", "default-src 'none'", texts))
-            }
+            (PreviewDocument::Html(bytes), b"") => Some((
+                "text/html; charset=utf-8",
+                STATIC_HTML_POLICY,
+                AssetBody::Borrowed(bytes),
+            )),
+            (PreviewDocument::Pdf { bytes, .. }, b"/document.pdf") => Some((
+                "application/octet-stream",
+                "default-src 'none'",
+                AssetBody::Borrowed(bytes),
+            )),
+            (PreviewDocument::Pdf { texts, .. }, b"/strings.json") => Some((
+                "application/json; charset=utf-8",
+                "default-src 'none'",
+                AssetBody::Borrowed(texts),
+            )),
             (PreviewDocument::Pdf { .. }, resource) => {
-                let (mime, bytes) = pdf_preview_asset(resource)?;
-                Some((mime, PDF_READER_POLICY, bytes))
+                let (mime, bytes) = load_pdf_preview_asset(resource)?;
+                Some((mime, PDF_READER_POLICY, AssetBody::Shared(bytes)))
             }
             _ => None,
         }
@@ -264,7 +391,8 @@ impl PreviewServer {
         let authorized = matches!(method, Some(b"GET" | b"HEAD"))
             && host_matches
             && self.epoch == crate::account_session::epoch();
-        if let Some((mime, policy, bytes)) = authorized.then(|| self.response(path)).flatten() {
+        if let Some((mime, policy, body)) = authorized.then(|| self.response(path)).flatten() {
+            let bytes = body.as_ref();
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\
                  Content-Disposition: inline\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n\
@@ -406,5 +534,25 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn pdf_preview_asset_cache_is_bounded_lru_and_loads_from_disk() {
+        let mut cache = PdfAssetCache::new(10);
+        cache.insert("a", Arc::from(&b"12345"[..]));
+        cache.insert("b", Arc::from(&b"67890"[..]));
+        assert_eq!(cache.total_bytes, 10);
+        // Touch "a" so "b" becomes least recently used.
+        assert_eq!(cache.get("a").as_deref(), Some(&b"12345"[..]));
+        cache.insert("c", Arc::from(&b"abcd"[..]));
+        assert!(cache.get("b").is_none(), "least-recently-used entry must be evicted");
+        assert_eq!(cache.get("a").as_deref(), Some(&b"12345"[..]));
+        assert_eq!(cache.get("c").as_deref(), Some(&b"abcd"[..]));
+        assert!(cache.total_bytes <= 10);
+
+        let (mime, html) = load_pdf_preview_asset(b"/").expect("view.html loads on demand");
+        assert_eq!(mime, "text/html; charset=utf-8");
+        assert!(!html.is_empty());
+        assert!(load_pdf_preview_asset(b"/../Cargo.toml").is_none());
     }
 }

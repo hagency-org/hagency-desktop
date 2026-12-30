@@ -138,6 +138,7 @@ A.redraw=shipped_redraw
 ui.heading={render:fn(){} set_visible:fn(v){}} ui.navigation={render:fn(){} set_visible:fn(v){}} ui.page_bar={render:fn(){}} ui.alert_layer={render:fn(){}} ui.notice={set_text:fn(text){} set_visible:fn(visible){}}
 ui.content={scroll_to:fn(name){} remember_scroll:fn(key){} restore_scroll:fn(key){} reset_scroll:fn(){H.reset_count=H.reset_count+1} body:{page:{render:fn(){}}}}
 H.rendered_route="" H.reset_count=0
+A.defer_redraw=fn(done){done()}
 A.redraw() assert(H.reset_count==1)
 H.tool_after="next" A.redraw() assert(H.reset_count==2)
 H.tool_engagement="other" A.redraw() assert(H.reset_count==3)

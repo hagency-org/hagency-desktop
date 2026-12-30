@@ -178,6 +178,9 @@ impl Fixture {
                             "/hagency/api/v1/agents" => {
                                 json!({"agents":[{"id":"agent_a","ownerUserId":"uid","puppetMxid":"@agent:test","displayName":"Personal A","state":"suspended","generation":s.agent_generation.unwrap_or(3),"executionDeviceId":"device_a","ownerDirectRoomId":null}]})
                             }
+                            "/hagency/api/v1/agents/agent_a" => {
+                                json!({"agent":{"id":"agent_a","ownerUserId":"uid","puppetMxid":"@agent:test","displayName":"Personal A","state":"suspended","generation":s.agent_generation.unwrap_or(3),"executionDeviceId":"device_a","ownerDirectRoomId":null}})
+                            }
                             "/hagency/api/v1/agents/agent_a/configuration" => {
                                 if s.invalidate {
                                     source.store(false, Ordering::Release);

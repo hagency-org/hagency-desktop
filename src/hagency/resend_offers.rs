@@ -5,8 +5,13 @@
 //! its offer when a newer one arrives.
 
 use serde_json::Value;
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
+use std::sync::{
+    Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+};
 use std::time::{Duration, Instant};
 
 /// The line of a message that ended without a turn for `{agent}`.
@@ -72,8 +77,8 @@ pub fn agents_of(content: &Value) -> Option<Vec<&matrix_sdk::ruma::UserId>> {
 
 /// What some message offers changed: the cards on the messages are drawn
 /// again.
-#[derive(Clone, Copy, Debug)]
-pub struct ResendOffersChanged;
+#[derive(Debug, Clone)]
+pub struct ResendOffersChanged(pub crate::hagency::CardChange);
 
 /// The Agent a row is about, when the server names it.
 pub fn row_agent(row: &Value) -> Option<&str> {
@@ -165,7 +170,109 @@ struct State {
     agents: HashMap<String, HashMap<String, bool>>,
 }
 
-static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
+/// Active counts synced on every `STATE` unlock for 1ns lock-free empty fast paths.
+static READS_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ROOM_READS_COUNT: AtomicUsize = AtomicUsize::new(0);
+static REFUSED_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Immutable lock-free read projection published on every `STATE` mutation.
+#[derive(Default)]
+struct ReadSnapshot {
+    /// `room_id` -> `event_id` -> newest rows (O(1), zero-alloc lookup).
+    by_event: HashMap<String, HashMap<String, Vec<Value>>>,
+    /// `room_id` -> refused `event_id`s (O(1), zero-alloc lookup).
+    refused: HashMap<String, HashSet<String>>,
+}
+
+impl ReadSnapshot {
+    fn from_state(state: &State) -> Self {
+        let mut by_event: HashMap<String, HashMap<String, Vec<Value>>> = HashMap::new();
+        for ((room, _), messages) in &state.reads {
+            if messages.is_empty() {
+                continue;
+            }
+            let room_map = by_event.entry(room.clone()).or_default();
+            for message in messages {
+                room_map.insert(message.event.clone(), message.rows.clone());
+            }
+        }
+        let mut refused: HashMap<String, HashSet<String>> = HashMap::new();
+        for (room, event) in &state.refused {
+            refused
+                .entry(room.clone())
+                .or_default()
+                .insert(event.clone());
+        }
+        Self { by_event, refused }
+    }
+}
+
+static SNAPSHOT_VERSION: AtomicU64 = AtomicU64::new(0);
+static SNAPSHOT_LATEST: LazyLock<RwLock<Arc<ReadSnapshot>>> =
+    LazyLock::new(|| RwLock::new(Arc::new(ReadSnapshot::default())));
+
+thread_local! {
+    static LOCAL_SNAPSHOT: RefCell<(u64, Arc<ReadSnapshot>)> =
+        RefCell::new((0, Arc::new(ReadSnapshot::default())));
+}
+
+fn publish_snapshot(state: &State) {
+    let snapshot = Arc::new(ReadSnapshot::from_state(state));
+    *SNAPSHOT_LATEST.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
+    SNAPSHOT_VERSION.fetch_add(1, Ordering::Release);
+}
+
+#[inline]
+fn with_snapshot<R>(f: impl FnOnce(&ReadSnapshot) -> R) -> R {
+    let version = SNAPSHOT_VERSION.load(Ordering::Acquire);
+    LOCAL_SNAPSHOT.with_borrow_mut(|(cached_ver, cached)| {
+        if *cached_ver != version {
+            *cached = Arc::clone(&*SNAPSHOT_LATEST.read().unwrap_or_else(|e| e.into_inner()));
+            *cached_ver = version;
+        }
+        f(cached)
+    })
+}
+
+struct TrackedState(Mutex<State>);
+struct StateGuard<'a> {
+    guard: MutexGuard<'a, State>,
+    mutated: bool,
+}
+impl Deref for StateGuard<'_> {
+    type Target = State;
+    fn deref(&self) -> &State { &self.guard }
+}
+impl DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        self.mutated = true;
+        &mut self.guard
+    }
+}
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        if self.mutated {
+            let total_listed: usize = self.guard.reads.values().map(Vec::len).sum();
+            READS_COUNT.store(total_listed, Ordering::Release);
+            ROOM_READS_COUNT.store(self.guard.room_reads.len(), Ordering::Release);
+            REFUSED_COUNT.store(self.guard.refused.len(), Ordering::Release);
+            publish_snapshot(&self.guard);
+        }
+    }
+}
+impl TrackedState {
+    fn lock(&self) -> Result<StateGuard<'_>, PoisonError<StateGuard<'_>>> {
+        match self.0.lock() {
+            Ok(guard) => Ok(StateGuard { guard, mutated: false }),
+            Err(poisoned) => Err(PoisonError::new(StateGuard {
+                guard: poisoned.into_inner(),
+                mutated: false,
+            })),
+        }
+    }
+}
+
+static STATE: LazyLock<TrackedState> = LazyLock::new(|| TrackedState(Mutex::new(State::default())));
 
 /// How many messages take places in a read of a scope (ADR 0016, "Known
 /// bounds"). Besides them, a read lists at most as many messages whose rows
@@ -310,6 +417,9 @@ fn merge(identity: &str, room: &str, scope: String, rows: &[&Value]) -> bool {
 /// notice of its thread, open while the reply is loaded, reads. A server
 /// that cannot narrow a read is not asked.
 pub fn own_reads_due(room: &str) -> Vec<String> {
+    if ROOM_READS_COUNT.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
     use crate::hagency::addressing;
     let (listed, agents, known, own) = {
         let state = STATE.lock().unwrap();
@@ -413,7 +523,7 @@ fn read_own_scope(room: String, event: String) {
         let Ok(Ok(value)) = tokio::time::timeout(Duration::from_secs(30), read).await else { return };
         // A missing list is not a fresh empty one.
         if value["approvals"].is_array() && merge_message_read(&service.identity(), &room, &event, &value) {
-            makepad_widgets::Cx::post_action(ResendOffersChanged);
+            makepad_widgets::Cx::post_action(ResendOffersChanged(crate::hagency::CardChange::message(&room, &event, "")));
         }
     });
 }
@@ -427,12 +537,15 @@ fn read_own_scope(_room: String, _event: String) {}
 /// it, one for each Agent it was sent to: what this client says of the
 /// message, on its card and on the notice alike.
 pub fn newest_rows(room: &str, event: &str) -> Option<Vec<Value>> {
-    let state = STATE.lock().unwrap();
-    state.reads.iter()
-        .filter(|((r, _), _)| r == room)
-        .flat_map(|(_, messages)| messages)
-        .find(|message| message.event == event)
-        .map(|message| message.rows.clone())
+    if READS_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    with_snapshot(|snap| {
+        snap.by_event
+            .get(room)
+            .and_then(|events| events.get(event))
+            .cloned()
+    })
 }
 
 /// The rows of `event` of `room` in the newest read of the status that lists
@@ -509,7 +622,12 @@ pub fn sent_again(room: &str, event: &str, agent: &str) -> bool {
         (<&RoomId>::try_from(room), <&EventId>::try_from(event), <&UserId>::try_from(agent)),
         (Ok(room), Ok(event), Ok(agent)) if crate::sliding_sync::sent_again(room, event, agent)
     );
-    sent || STATE.lock().unwrap().refused.iter().any(|(r, e)| r == room && e == event)
+    sent || (REFUSED_COUNT.load(Ordering::Acquire) != 0
+        && with_snapshot(|snap| {
+            snap.refused
+                .get(room)
+                .is_some_and(|events| events.contains(event))
+        }))
 }
 
 /// Send `offer`, a message of `room`, again as a new message to the Agents it
@@ -1054,5 +1172,62 @@ mod tests {
         assert!(for_event("!gated:x", "$gated_main").is_none());
         crate::sliding_sync::test_read_copies("!gated:x", None);
         assert!(for_event("!gated:x", "$gated_main").is_some());
+    }
+
+    #[test]
+    fn lock_free_snapshot_reads_do_not_block_on_state_mutex_and_bench_100k() {
+        let _turn = test_turn();
+        let room = "!bench-resend:x";
+        crate::sliding_sync::test_read_copies(room, None);
+        let executions: Vec<Value> = (0..32)
+            .map(|i| {
+                json!({
+                    "roomId": room,
+                    "threadRoot": format!("$ev_{i}"),
+                    "eventId": format!("$ev_{i}"),
+                    "agentMxid": "@first:x",
+                    "canSendAgain": true
+                })
+            })
+            .collect();
+        assert!(merge_read(READER, room, "", &json!({ "executions": executions })));
+        // Hold `STATE` lock while running UI read queries: would deadlock if any read took `STATE.lock()`.
+        let _held = STATE.lock().unwrap();
+        assert!(newest_rows(room, "$ev_5").is_some());
+        assert!(newest_rows(room, "$miss").is_none());
+        assert!(!shown_rows(room, "$ev_5").is_empty());
+        assert!(for_event(room, "$ev_5").is_some());
+        assert!(for_event(room, "$miss").is_none());
+
+        let start = Instant::now();
+        let mut hits = 0usize;
+        for i in 0..100_000usize {
+            if newest_rows(room, if i % 10 == 0 { "$ev_5" } else { "$miss" }).is_some() {
+                hits += 1;
+            }
+        }
+        let lock_free_elapsed = start.elapsed();
+        assert_eq!(hits, 10_000);
+        drop(_held);
+
+        let baseline_start = Instant::now();
+        let mut baseline_hits = 0usize;
+        for i in 0..100_000usize {
+            let ev = if i % 10 == 0 { "$ev_5" } else { "$miss" };
+            let state = STATE.lock().unwrap();
+            let found = state.reads.iter()
+                .filter(|((r, _), _)| r == room)
+                .flat_map(|(_, messages)| messages)
+                .find(|message| message.event == ev)
+                .map(|message| message.rows.clone());
+            if found.is_some() {
+                baseline_hits += 1;
+            }
+        }
+        let baseline_elapsed = baseline_start.elapsed();
+        assert_eq!(baseline_hits, 10_000);
+        eprintln!(
+            "resend_offers 100k lookups (32 listed rows): before(Mutex+linear)={baseline_elapsed:?} after(lock-free+O(1))={lock_free_elapsed:?}"
+        );
     }
 }

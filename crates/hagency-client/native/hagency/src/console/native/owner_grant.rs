@@ -978,6 +978,9 @@ static NATIVE_SUCCESSOR_WINDOW_CONFIRMS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 impl OwnerGrantAccess {
+    pub(crate) fn park(self) -> std::sync::Arc<std::sync::Mutex<Option<Self>>> {
+        self.manager.owner.clone().park(self)
+    }
     #[cfg(any(unix, test))]
     pub(crate) fn bind_controller_lifetime(self, lifetime: Arc<dyn Fn()->Option<Instant>+Send+Sync>)->Result<Self,NativeError> {
         self.manager.bind_controller_lifetime(lifetime)?;

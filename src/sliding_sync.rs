@@ -24,9 +24,9 @@ use matrix_sdk::{
 use matrix_sdk::Error;
 use matrix_sdk::event_cache::RedecryptorReport;
 use matrix_sdk_ui::{
-    RoomListService, Timeline, encryption_sync_service, room_list_service::{RoomListItem, RoomListLoadingState, SyncIndicator, filters}, sync_service::{self, SyncService}, timeline::{AttachmentSource, EventSendState, LatestEventValue, RedactError, RoomExt, TimelineEventItemId, TimelineFocus, TimelineItem, TimelineReadReceiptTracking, TimelineDetails, default_event_filter}
+    RoomListService, Timeline, encryption_sync_service, room_list_service::{RoomListItem, RoomListLoadingState, SyncIndicator, filters}, sync_service::{self, SyncService}, timeline::{AttachmentSource, EventSendState, LatestEventValue, RedactError, RoomExt, TimelineDetails, TimelineEventItemId, TimelineFocus, TimelineItem, TimelineItemContent, TimelineReadReceiptTracking, default_event_filter}
 };
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_env = "ohos")))]
 use robius_open::Uri;
 use ruma::{OwnedRoomAliasId, OwnedRoomOrAliasId, RoomId, events::tag::Tags};
 use tokio::{
@@ -35,13 +35,14 @@ use tokio::{
 };
 #[cfg(target_os = "ios")]
 use url::Url;
-use std::{borrow::Cow, cmp::{max, min}, future::Future, hash::{BuildHasherDefault, DefaultHasher}, iter::Peekable, ops::{Deref, DerefMut}, path::{Path, PathBuf}, sync::{Arc, LazyLock, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, SystemTime}};
+use std::{borrow::Cow, cmp::{max, min}, future::Future, hash::BuildHasherDefault, iter::Peekable, ops::{Deref, DerefMut}, path::{Path, PathBuf}, sync::{Arc, LazyLock, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, SystemTime}};
 use std::io;
 use hashbrown::{HashMap, HashSet};
+use rustc_hash::FxHasher;
 use crate::{
     app::AppStateAction, app_data_dir, cache_dir, avatar_cache::AvatarUpdate, event_preview::{BeforeText, TextPreview, text_preview_of_raw_timeline_event}, home::{
         add_room::KnockResultAction, invite_screen::{JoinRoomResultAction, LeaveRoomResultAction}, link_preview::LinkPreviewData, room_screen::{InviteResultAction, TimelineUpdate, index_of_event}, rooms_list::{self, InvitedRoomInfo, InviterInfo, JoinedRoomInfo, LatestEventPreview, RoomsListUpdate, enqueue_rooms_list_update}, rooms_list_header::RoomsListHeaderAction, send_status_indicator::{stringify_send_error, upload_percent}, tombstone_footer::SuccessorRoomDetails
-    }, login::login_screen::LoginAction, logout::{logout_confirm_modal::LogoutAction, logout_state_machine::{LogoutConfig, is_logout_in_progress, logout_with_state_machine}}, media_cache::{MediaCacheEntry, MediaCacheEntryRef}, persistence::{self, ClientSessionPersisted, load_app_state}, profile::{
+    }, login::login_screen::LoginAction, logout::{logout_confirm_modal::LogoutAction, logout_state_machine::{LogoutConfig, is_logout_in_progress}}, media_cache::MediaCacheEntryRef, persistence::{self, ClientSessionPersisted, load_app_state}, profile::{
         user_profile::UserProfile,
         user_profile_cache::{UserProfileUpdate, enqueue_user_profile_update},
     }, room::{FetchedRoomAvatar, FetchedRoomPreview, RoomAvatarMember, RoomPreviewAction, room_avatar_members}, room_preview_cache::{RoomPreviewUpdate, enqueue_room_preview_update}, settings::account_settings::AccountManagementUrl, shared::{
@@ -103,14 +104,209 @@ impl From<LoginByPassword> for Cli {
 }
 
 
+/// Deterministically derives a 32-byte SQLite store key from the high-entropy
+/// generated passphrase stored in the OS keychain. Using HKDF-SHA256 via
+/// `SqliteStoreConfig::key` avoids 800,000 serial PBKDF2-HMAC-SHA256 iterations
+/// across the 4 SDK databases on every launch and account switch.
+pub(crate) fn derive_store_key(passphrase: &str) -> zeroize::Zeroizing<[u8; 32]> {
+    zeroize::Zeroizing::new(blake3::derive_key(
+        "hagency-desktop matrix sqlite store key v1",
+        passphrase.as_bytes(),
+    ))
+}
+
+/// One-time atomic migration of existing PBKDF2-wrapped `kv.cipher` rows across
+/// the 4 Matrix SDK SQLite databases to HKDF-SHA256 keyed by [`derive_store_key`].
+/// Returns `true` when the store is ready to open with `SqliteStoreConfig::key`,
+/// or `false` if an existing PBKDF2 database could not be migrated (caller falls
+/// back losslessly to `SqliteStoreConfig::passphrase`).
+pub(crate) fn migrate_store_ciphers_to_hkdf(
+    db_path: &Path,
+    cache_path: Option<&Path>,
+    passphrase: &str,
+) -> bool {
+    use matrix_sdk_store_encryption::StoreCipher;
+    use rusqlite::{Connection, OpenFlags, OptionalExtension};
+
+    #[derive(serde::Deserialize)]
+    struct CipherHeader {
+        kdf_info: KdfInfo,
+        #[allow(dead_code)]
+        ciphertext_info: serde::de::IgnoredAny,
+    }
+    #[derive(serde::Deserialize)]
+    enum KdfInfo {
+        HkdfSha256,
+        Pbkdf2ToChaCha20Poly1305 {
+            rounds: u32,
+            #[allow(dead_code)]
+            kdf_salt: [u8; 32],
+        },
+    }
+
+    // Canonicalize the parent directories before opening with `SQLITE_OPEN_NOFOLLOW`:
+    // SQLite's `sqlite3OsFullPathname` flags any symlinked ancestor component
+    // (such as `/tmp` -> `/private/tmp` on macOS or a symlinked `$HOME`) as
+    // `SQLITE_CANTOPEN_SYMLINK` when `SQLITE_OPEN_NOFOLLOW` is set. Resolving the
+    // parent directory keeps `SQLITE_OPEN_NOFOLLOW` guarding the database file itself.
+    let db_dir = std::fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+    let cache_dir = cache_path
+        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+        .unwrap_or_else(|| db_dir.clone());
+    let targets = [
+        db_dir.join("matrix-sdk-crypto.sqlite3"),
+        db_dir.join("matrix-sdk-state.sqlite3"),
+        cache_dir.join("matrix-sdk-event-cache.sqlite3"),
+        cache_dir.join("matrix-sdk-media.sqlite3"),
+    ];
+    let raw_key = derive_store_key(passphrase);
+    let mut pending = Vec::new();
+    let mut saw_hkdf = false;
+
+    for db_file in targets {
+        let Ok(meta) = std::fs::symlink_metadata(&db_file) else { continue };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let conn = match Connection::open_with_flags(
+            &db_file,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        ) {
+            Ok(conn) => conn,
+            Err(err) => {
+                warning!(
+                    "Could not inspect SQLite store cipher at {}: {err}",
+                    db_file.display()
+                );
+                return saw_hkdf;
+            }
+        };
+        let _ = conn.busy_timeout(Duration::from_secs(5));
+        let Ok(Some(encoded)) = conn
+            .query_row("SELECT value FROM kv WHERE key = 'cipher'", [], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })
+            .optional()
+        else {
+            continue;
+        };
+        let Ok(header) = rmp_serde::from_slice::<CipherHeader>(&encoded)
+            .or_else(|_| serde_json::from_slice::<CipherHeader>(&encoded))
+        else {
+            return saw_hkdf;
+        };
+        match header.kdf_info {
+            KdfInfo::HkdfSha256 => {
+                saw_hkdf = true;
+            }
+            KdfInfo::Pbkdf2ToChaCha20Poly1305 { rounds, .. }
+                if (1..=1_000_000).contains(&rounds) =>
+            {
+                let Ok(cipher) = StoreCipher::import(passphrase, &encoded) else {
+                    return saw_hkdf;
+                };
+                let Ok(rewrapped) = cipher.export_with_key(raw_key.as_slice()) else {
+                    return saw_hkdf;
+                };
+                if StoreCipher::import_with_key(raw_key.as_slice(), &rewrapped).is_err() {
+                    return saw_hkdf;
+                }
+                pending.push((db_file, rewrapped));
+            }
+            _ => return saw_hkdf,
+        }
+    }
+
+    for (db_file, rewrapped) in pending {
+        let Ok(mut conn) = Connection::open_with_flags(
+            &db_file,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        ) else {
+            return saw_hkdf;
+        };
+        let _ = conn.busy_timeout(Duration::from_secs(5));
+        let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+            return saw_hkdf;
+        };
+        if tx
+            .execute(
+                "UPDATE kv SET value = ? WHERE key = 'cipher'",
+                [rewrapped.as_slice()],
+            )
+            .is_err()
+            || tx.commit().is_err()
+        {
+            return saw_hkdf;
+        }
+        saw_hkdf = true;
+    }
+
+    true
+}
+
 /// Shared SQLite store config for both `build_client` and `restore_session`,
 /// so both code paths can't drift.
 pub fn build_sqlite_store_config(
     db_path: &Path,
     passphrase: &str,
 ) -> matrix_sdk::SqliteStoreConfig {
-    matrix_sdk::SqliteStoreConfig::with_low_memory_config(db_path)
-        .passphrase(Some(passphrase))
+    build_sqlite_store_config_with_cache(db_path, None, passphrase)
+}
+
+fn build_sqlite_store_config_from_migration(
+    db_path: &Path,
+    passphrase: &str,
+    migrated_to_hkdf: bool,
+) -> matrix_sdk::SqliteStoreConfig {
+    #[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
+    let config = matrix_sdk::SqliteStoreConfig::with_low_memory_config(db_path);
+    #[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
+    let config = matrix_sdk::SqliteStoreConfig::new(db_path)
+        .cache_size(8 * 1024 * 1024)
+        .journal_size_limit(16 * 1024 * 1024);
+
+    if migrated_to_hkdf {
+        let key = derive_store_key(passphrase);
+        config.key(Some(&*key))
+    } else {
+        config.passphrase(Some(passphrase))
+    }
+}
+
+fn build_sqlite_store_config_with_cache(
+    db_path: &Path,
+    cache_path: Option<&Path>,
+    passphrase: &str,
+) -> matrix_sdk::SqliteStoreConfig {
+    let migrated = migrate_store_ciphers_to_hkdf(db_path, cache_path, passphrase);
+    build_sqlite_store_config_from_migration(db_path, passphrase, migrated)
+}
+
+fn assemble_client_builder(
+    store_config: matrix_sdk::SqliteStoreConfig,
+    cache_path: Option<PathBuf>,
+) -> matrix_sdk::ClientBuilder {
+    let builder = Client::builder()
+        .sqlite_store_with_config_and_cache_path(store_config, cache_path)
+        .with_event_cache(true)
+        .with_threading_support(matrix_sdk::ThreadingSupport::Enabled {
+            with_subscriptions: true,
+        })
+        .with_decryption_settings(DecryptionSettings {
+            sender_device_trust_requirement: TrustRequirement::Untrusted,
+        })
+        .with_encryption_settings(default_encryption_settings())
+        .with_enable_share_history_on_invite(true)
+        .handle_refresh_tokens()
+        // Use a 60 second timeout for all requests to the homeserver.
+        // Yes, this is a long timeout, but the standard matrix homeserver is often very slow.
+        .request_config(RequestConfig::new().timeout(std::time::Duration::from_secs(60)));
+
+    use_android_tls_roots(builder)
 }
 
 /// Desktop timelines and embedded Matrix tools require the event cache, which
@@ -119,11 +315,11 @@ pub(crate) fn event_cache(client: &Client) -> &matrix_sdk::event_cache::EventCac
     client.event_cache().expect("Desktop enables the event cache")
 }
 
-/// Fix the SDK to use standard webpki TLS root certificates, only relevant on Android.
+/// Fix the SDK to use standard webpki TLS root certificates on Android and OpenHarmony.
 ///
 /// This is necessary because of: <https://github.com/matrix-org/matrix-rust-sdk/pull/6645>.
 pub(crate) fn use_android_tls_roots(builder: matrix_sdk::ClientBuilder) -> matrix_sdk::ClientBuilder {
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     let builder = {
         builder
             .disable_built_in_root_certificates()
@@ -152,27 +348,31 @@ pub(crate) fn default_encryption_settings() -> EncryptionSettings {
 
 /// Creates and returns a `ClientBuilder` configured with every setting Rinx needs.
 pub(crate) fn base_client_builder(db_path: &Path, passphrase: &str) -> matrix_sdk::ClientBuilder {
-    let store_config = build_sqlite_store_config(db_path, passphrase);
     // Store event and media cache content in the platform's intended cache dir.
     let cache_path = db_path.file_name().map(|name| cache_dir().join(name));
+    let store_config =
+        build_sqlite_store_config_with_cache(db_path, cache_path.as_deref(), passphrase);
+    assemble_client_builder(store_config, cache_path)
+}
 
-    let builder = Client::builder()
-        .sqlite_store_with_config_and_cache_path(store_config, cache_path)
-        .with_event_cache(true)
-        .with_threading_support(matrix_sdk::ThreadingSupport::Enabled {
-            with_subscriptions: true,
-        })
-        .with_decryption_settings(DecryptionSettings {
-            sender_device_trust_requirement: TrustRequirement::Untrusted,
-        })
-        .with_encryption_settings(default_encryption_settings())
-        .with_enable_share_history_on_invite(true)
-        .handle_refresh_tokens()
-        // Use a 60 second timeout for all requests to the homeserver.
-        // Yes, this is a long timeout, but the standard matrix homeserver is often very slow.
-        .request_config(RequestConfig::new().timeout(std::time::Duration::from_secs(60)));
-
-    use_android_tls_roots(builder)
+/// Async variant of [`base_client_builder`] that offloads synchronous SQLite
+/// PBKDF2→HKDF cipher migration onto Tokio's blocking pool so the 4-thread
+/// async runtime is never blocked during login or store reopening.
+pub(crate) async fn base_client_builder_async(
+    db_path: &Path,
+    passphrase: &str,
+) -> matrix_sdk::ClientBuilder {
+    let cache_path = db_path.file_name().map(|name| cache_dir().join(name));
+    let db_owned = db_path.to_path_buf();
+    let cache_owned = cache_path.clone();
+    let pass_owned = zeroize::Zeroizing::new(passphrase.to_owned());
+    let migrated = tokio::task::spawn_blocking(move || {
+        migrate_store_ciphers_to_hkdf(&db_owned, cache_owned.as_deref(), &pass_owned)
+    })
+    .await
+    .unwrap_or(false);
+    let store_config = build_sqlite_store_config_from_migration(db_path, passphrase, migrated);
+    assemble_client_builder(store_config, cache_path)
 }
 
 /// Build a new client.
@@ -188,10 +388,7 @@ async fn build_client(
     let db_path = data_dir.join(&db_subfolder_name);
     log!("Building new client with db at: {}", db_path.display());
 
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     let fresh = persistence::credential_state::create_fresh_database(db_path.clone()).await?;
-    #[cfg(any(target_os = "ios", target_os = "android"))]
-    tokio::fs::create_dir(&db_path).await?;
 
     // Generate a random passphrase.
     let passphrase: String = {
@@ -205,7 +402,8 @@ async fn build_client(
 
     let homeserver_url = crate::login::homeserver::login_server(&cli.user_id, cli.homeserver.as_deref())?;
 
-    let mut builder = base_client_builder(&db_path, &passphrase)
+    let mut builder = base_client_builder_async(&db_path, &passphrase)
+        .await
         .server_name_or_homeserver_url(homeserver_url)
         // The sliding sync proxy has now been deprecated in favor of native sliding sync.
         .sliding_sync_version_builder(VersionBuilder::DiscoverNative);
@@ -221,26 +419,24 @@ async fn build_client(
         db_path: PathBuf::from(db_subfolder_name),
         passphrase,
     };
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     persistence::credential_state::register_fresh_client(&client, metadata.clone(), fresh).await?;
-    #[cfg(any(target_os = "ios", target_os = "android"))]
-    persistence::credential_state::register_client(&client, metadata.clone()).await?;
     Ok((client, metadata))
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
-async fn build_oauth_candidate(homeserver: &str) -> Result<(Client, ClientSessionPersisted)> {
+async fn prepare_oauth_candidate(homeserver: &str) -> Result<(Client, ClientSessionPersisted)> {
     use rand::Rng;
     let metadata = ClientSessionPersisted {
         homeserver: homeserver.to_owned(),
         db_path: PathBuf::from(format!("db_{}_{:016x}", chrono::Local::now().format("%F_%H_%M_%S_%f"), rand::random::<u64>())),
         passphrase: rand::thread_rng().sample_iter(rand::distributions::Alphanumeric).take(32).map(char::from).collect(),
     };
-    let client = Client::builder().homeserver_url(homeserver)
-        .sliding_sync_version_builder(VersionBuilder::DiscoverNative)
-        .request_config(RequestConfig::new().timeout(Duration::from_secs(60)))
-        .build().await?;
-    persistence::credential_state::register_preauth(&client, metadata.clone()).await?;
+    let builder = Client::builder()
+        .homeserver_url(homeserver)
+        .http_client(crate::http::login_client()?)
+        .request_config(RequestConfig::new().timeout(Duration::from_secs(60)));
+    let client = crate::login::homeserver::apply_cached_server_versions(builder, homeserver)
+        .build()
+        .await?;
     Ok((client, metadata))
 }
 
@@ -300,7 +496,8 @@ async fn login(
             let (client, client_session) = if let Some(stored) = existing.as_ref() {
                 let session = stored.client_session.clone();
                 let db_path = persistence::existing_device_store(session.db_path.clone()).await?;
-                let client = base_client_builder(&db_path, &session.passphrase)
+                let client = base_client_builder_async(&db_path, &session.passphrase)
+                    .await
                     .homeserver_url(&session.homeserver)
                     .sliding_sync_version_builder(VersionBuilder::DiscoverNative)
                     .build().await?;
@@ -374,7 +571,6 @@ async fn login(
 }
 
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn missing_local_credential(error: &anyhow::Error) -> bool {
     use hagency_store::credential_vault::Error;
     error.downcast_ref::<Error>() == Some(&Error::Missing)
@@ -386,7 +582,6 @@ pub(crate) async fn finish_oauth_login(
     mut client_session: ClientSessionPersisted,
     epoch: u64,
 ) -> Result<(Client, Option<String>)> {
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     let mut history_unavailable = false;
     #[cfg(windows)]
     let mut permissions_archived = false;
@@ -430,7 +625,6 @@ pub(crate) async fn finish_oauth_login(
                             .await?;
                     }
                 }
-                #[cfg(not(any(target_os = "ios", target_os = "android")))]
                 Err(error) if missing_local_credential(&error) => {
                     persistence::credential_state::archive_missing_session(
                         user.to_owned(),
@@ -447,7 +641,6 @@ pub(crate) async fn finish_oauth_login(
         if epoch != crate::account_session::epoch() {
             bail!("Matrix account changed during sign-in");
         }
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         {
             let (retained, unavailable) =
                 persistence::credential_state::retained_session(&client).await?;
@@ -462,7 +655,6 @@ pub(crate) async fn finish_oauth_login(
     }
     .await;
     if let Err(error) = saved {
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         if persistence::credential_state::has_owner(&client) {
             let _ = persistence::credential_state::retire_candidate(&client).await;
         } else {
@@ -472,15 +664,8 @@ pub(crate) async fn finish_oauth_login(
             )
             .await;
         }
-        #[cfg(any(target_os = "ios", target_os = "android"))]
-        let _ = tokio::time::timeout(
-            Duration::from_secs(8),
-            crate::login::homeserver::logout_sdk(&client),
-        )
-        .await;
         return Err(error);
     }
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     let client = if persistence::credential_state::needs_handoff(&client)? {
         persistence::credential_state::handoff_client(&client)
             .await
@@ -490,7 +675,6 @@ pub(crate) async fn finish_oauth_login(
     };
     crate::hagency::backend::Service::record_explicit_oauth_signin(&client, epoch);
     OAUTH_REAUTH.lock().unwrap().take();
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     if history_unavailable {
         let message = crate::i18n::tr("Signed in. Older chats on this device have been preserved, but their local key is missing. You can continue using Hagency.");
         #[cfg(windows)]
@@ -527,7 +711,7 @@ impl std::fmt::Display for PaginationDirection {
 
 /// The function signature for the callback that gets invoked when media is fetched.
 pub type OnMediaFetchedFn = fn(
-    &Mutex<MediaCacheEntry>,
+    &MediaCacheEntryRef,
     MediaRequestParameters,
     matrix_sdk::Result<Vec<u8>>,
     Option<crate::timeline_updates::Sender>,
@@ -707,22 +891,28 @@ pub enum ComposerSendOutcome {
 }
 
 /// Wakes the UI even if the request is discarded before its worker runs.
-pub struct ComposerSendCompletion(Option<tokio::sync::oneshot::Sender<ComposerSendOutcome>>);
+pub struct ComposerSendCompletion {
+    outcome: Option<tokio::sync::oneshot::Sender<ComposerSendOutcome>>,
+    pub(crate) typing_id: Option<uuid::Uuid>,
+}
 
 impl ComposerSendCompletion {
     pub(crate) fn channel() -> (Self, tokio::sync::oneshot::Receiver<ComposerSendOutcome>) {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        (Self(Some(tx)), rx)
+        (Self {outcome: Some(tx), typing_id: None}, rx)
     }
 
     pub(crate) fn finish(mut self, outcome: ComposerSendOutcome) {
-        if let Some(tx) = self.0.take() { let _ = tx.send(outcome); }
+        if let Some(tx) = self.outcome.take() { let _ = tx.send(outcome); }
     }
 }
 
 impl Drop for ComposerSendCompletion {
     fn drop(&mut self) {
-        drop(self.0.take());
+        if let Some(id) = self.typing_id.take() {
+            Cx::post_action(crate::home::agent_typing::Queued {id, transaction: None});
+        }
+        drop(self.outcome.take());
         SignalToUI::set_ui_signal();
     }
 }
@@ -744,10 +934,6 @@ pub enum MatrixRequest {
     ChangeAccount(Option<OwnedUserId>),
     Reauthenticate,
     ClearWorkerSession(tokio::sync::oneshot::Sender<()>),
-    /// Request to logout.
-    Logout {
-        is_desktop: bool,
-    },
     /// Request to paginate the older (or newer) events of a room or thread timeline.
     PaginateTimeline {
         timeline_kind: TimelineKind,
@@ -1107,6 +1293,8 @@ pub enum MatrixRequest {
         /// The request event this verdict answers.
         source_event_id: OwnedEventId,
     },
+    SendPollResponse { room_id: OwnedRoomId, poll_event_id: OwnedEventId, selections: Vec<String> },
+    EndPoll { room_id: OwnedRoomId, poll_event_id: OwnedEventId, text: String },
     /// Toggles the given reaction to the given event in the given room.
     ToggleReaction {
         timeline_kind: TimelineKind,
@@ -1165,13 +1353,277 @@ pub enum MatrixRequest {
         request_id: u64,
         owner: WidgetUid,
     },
+    /// MSC3030: Resolve the event closest to `ts` in `room_id` in direction `dir`
+    /// via `GET /_matrix/client/v1/rooms/{roomId}/timestamp_to_event`, falling back
+    /// to binary search over locally cached room events if the server does not
+    /// implement MSC3030 (HTTP 404 / `M_UNRECOGNIZED`).
+    ///
+    /// Delivers [`JumpToTimestampResult`] via `Cx::post_action`.
+    JumpToTimestamp {
+        room_id: OwnedRoomId,
+        ts: MilliSecondsSinceUnixEpoch,
+        dir: matrix_sdk::ruma::api::Direction,
+    },
+    /// Matrix Presence: update the signed-in user's presence state and optional
+    /// status message via `PUT /_matrix/client/v3/presence/{userId}/status`.
+    ///
+    /// Delivers [`PresenceAction`] via `Cx::post_action`.
+    SetPresence {
+        presence: matrix_sdk::ruma::presence::PresenceState,
+        status_msg: Option<String>,
+    },
+    /// Matrix Presence: query a user's presence state via
+    /// `GET /_matrix/client/v3/presence/{userId}/status`.
+    ///
+    /// Delivers [`PresenceAction`] via `Cx::post_action`.
+    GetPresence {
+        user_id: OwnedUserId,
+    },
+}
+
+/// Action posted to the UI in response to [`MatrixRequest::JumpToTimestamp`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JumpToTimestampResult {
+    pub room_id: OwnedRoomId,
+    pub requested_ts: MilliSecondsSinceUnixEpoch,
+    pub dir: matrix_sdk::ruma::api::Direction,
+    pub result: Result<(OwnedEventId, MilliSecondsSinceUnixEpoch), String>,
+}
+
+/// Action posted to the UI in response to [`MatrixRequest::SetPresence`] or [`MatrixRequest::GetPresence`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PresenceAction {
+    Updated {
+        presence: matrix_sdk::ruma::presence::PresenceState,
+        status_msg: Option<String>,
+    },
+    UpdateFailed(String),
+    Fetched {
+        user_id: OwnedUserId,
+        presence: matrix_sdk::ruma::presence::PresenceState,
+        status_msg: Option<String>,
+        currently_active: Option<bool>,
+        last_active_ago: Option<Duration>,
+    },
+    FetchFailed {
+        user_id: OwnedUserId,
+        error: String,
+    },
+}
+
+fn is_msc3030_unsupported(err: &matrix_sdk::HttpError) -> bool {
+    use matrix_sdk::ruma::api::error::ErrorKind;
+    if matches!(
+        err.client_api_error_kind(),
+        Some(ErrorKind::Unrecognized | ErrorKind::NotFound)
+    ) {
+        return true;
+    }
+    err.as_client_api_error()
+        .is_some_and(|api| api.status_code.as_u16() == 404)
+}
+
+/// Binary-searches sorted `(event_id, origin_server_ts_ms)` pairs to find the
+/// event closest to `ts` in `dir` direction.
+fn closest_event_for_timestamp(
+    mut events: Vec<(OwnedEventId, u64)>,
+    ts: u64,
+    dir: matrix_sdk::ruma::api::Direction,
+) -> Option<(OwnedEventId, MilliSecondsSinceUnixEpoch)> {
+    if events.is_empty() {
+        return None;
+    }
+    events.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    let idx = match dir {
+        matrix_sdk::ruma::api::Direction::Backward => {
+            let count_le = events.partition_point(|(_, t)| *t <= ts);
+            if count_le > 0 { count_le - 1 } else { 0 }
+        }
+        matrix_sdk::ruma::api::Direction::Forward => {
+            let first_ge = events.partition_point(|(_, t)| *t < ts);
+            if first_ge < events.len() { first_ge } else { events.len() - 1 }
+        }
+    };
+    let (event_id, event_ts) = events.swap_remove(idx);
+    Some((
+        event_id,
+        MilliSecondsSinceUnixEpoch(matrix_sdk::ruma::UInt::new_saturating(event_ts)),
+    ))
+}
+
+async fn local_cached_room_timestamps(
+    client: &Client,
+    room_id: &RoomId,
+) -> Vec<(OwnedEventId, u64)> {
+    let mut by_id: HashMap<OwnedEventId, u64> = HashMap::new();
+    let main_timeline = ALL_JOINED_ROOMS
+        .lock()
+        .unwrap()
+        .get(room_id)
+        .and_then(|jrd| jrd.main_timeline.as_ref().map(|tl| tl.timeline.clone()));
+    if let Some(timeline) = main_timeline {
+        let items = timeline.items().await;
+        for item in items.iter() {
+            if let Some(ev) = item.as_event()
+                && let Some(event_id) = ev.event_id()
+            {
+                by_id.insert(event_id.to_owned(), u64::from(ev.timestamp().get()));
+            }
+        }
+    }
+    if let Some(ec) = client.event_cache()
+        && let Ok((cache, _drop_handles)) = ec.room(room_id).await
+        && let Ok(cached_events) = cache.events().await
+    {
+        #[derive(serde::Deserialize)]
+        struct RawTsEnvelope<'a> {
+            event_id: Option<std::borrow::Cow<'a, str>>,
+            origin_server_ts: Option<u64>,
+        }
+        for ev in cached_events {
+            if let Ok(parsed) = serde_json::from_str::<RawTsEnvelope<'_>>(ev.raw().json().get())
+                && let (Some(id_str), Some(ts_ms)) = (parsed.event_id, parsed.origin_server_ts)
+                && let Ok(event_id) = OwnedEventId::try_from(id_str.as_ref())
+            {
+                by_id.entry(event_id).or_insert(ts_ms);
+            }
+        }
+    }
+    by_id.into_iter().collect()
+}
+
+async fn resolve_event_by_timestamp(
+    client: &Client,
+    room_id: &OwnedRoomId,
+    ts: MilliSecondsSinceUnixEpoch,
+    dir: matrix_sdk::ruma::api::Direction,
+) -> Result<(OwnedEventId, MilliSecondsSinceUnixEpoch), String> {
+    let req = matrix_sdk::ruma::api::client::room::get_event_by_timestamp::v1::Request::new(
+        room_id.clone(),
+        ts,
+        dir,
+    );
+    match client.send(req).await {
+        Ok(resp) => Ok((resp.event_id, resp.origin_server_ts)),
+        Err(err) if is_msc3030_unsupported(&err) => {
+            let local_events = local_cached_room_timestamps(client, room_id).await;
+            closest_event_for_timestamp(local_events, u64::from(ts.get()), dir).ok_or_else(|| {
+                format!(
+                    "Homeserver does not support MSC3030 timestamp lookup and no local events are cached for {room_id}: {err}"
+                )
+            })
+        }
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+async fn send_set_presence(
+    client: &Client,
+    presence: matrix_sdk::ruma::presence::PresenceState,
+    status_msg: Option<String>,
+) -> PresenceAction {
+    let Some(user_id) = client.user_id().map(ToOwned::to_owned) else {
+        return PresenceAction::UpdateFailed("No active Matrix user session".to_owned());
+    };
+    let mut req = matrix_sdk::ruma::api::client::presence::set_presence::v3::Request::new(
+        user_id,
+        presence.clone(),
+    );
+    req.status_msg = status_msg.clone();
+    match client.send(req).await {
+        Ok(_) => PresenceAction::Updated { presence, status_msg },
+        Err(err) => PresenceAction::UpdateFailed(err.to_string()),
+    }
+}
+
+async fn send_get_presence(client: &Client, user_id: OwnedUserId) -> PresenceAction {
+    let req = matrix_sdk::ruma::api::client::presence::get_presence::v3::Request::new(
+        user_id.clone(),
+    );
+    match client.send(req).await {
+        Ok(resp) => PresenceAction::Fetched {
+            user_id,
+            presence: resp.presence,
+            status_msg: resp.status_msg,
+            currently_active: resp.currently_active,
+            last_active_ago: resp.last_active_ago,
+        },
+        Err(err) => PresenceAction::FetchFailed {
+            user_id,
+            error: err.to_string(),
+        },
+    }
+}
+
+async fn next_typing<T: Clone>(receiver: &mut broadcast::Receiver<T>) -> Option<T> {
+    loop {
+        match receiver.recv().await {
+            Ok(ids) => return Some(ids),
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => return None,
+        }
+    }
+}
+
+// Keep only the current typists. Renew the UI lease even on a cache hit and
+// periodically recheck names during a continuous typing session.
+#[derive(Default)]
+struct TypingNames {
+    ids: Vec<OwnedUserId>,
+    names: Vec<String>,
+    refreshed: Option<Instant>,
+}
+impl TypingNames {
+    async fn resolve<F: std::future::Future<Output = String>>(&mut self, ids: Vec<OwnedUserId>, lookup: impl Fn(OwnedUserId) -> F) -> Vec<String> {
+        // A server may reorder the same set. Preserve the first display
+        // order until membership changes instead of restarting the label.
+        let unchanged = self.ids == ids || (self.ids.len() == ids.len()
+            && self.ids.iter().collect::<HashSet<_>>() == ids.iter().collect::<HashSet<_>>());
+        if !unchanged || self.refreshed.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+            self.names = join_all(ids.iter().cloned().map(lookup)).await;
+            self.ids = ids;
+            self.refreshed = Some(Instant::now());
+        }
+        self.names.clone()
+    }
+}
+
+#[test]
+fn typing_lag_keeps_the_listener_and_repeated_sets_reuse_names() {
+    backend_runtime().block_on(async {
+        let (sender, mut receiver) = broadcast::channel(1);
+        sender.send(1).unwrap();
+        sender.send(2).unwrap();
+        assert_eq!(next_typing(&mut receiver).await, Some(2));
+        drop(sender);
+        assert_eq!(next_typing(&mut receiver).await, None);
+        let mut names = TypingNames::default();
+        let calls = std::cell::Cell::new(0);
+        let lookup = |id: OwnedUserId| { calls.set(calls.get()+1); std::future::ready(id.to_string()) };
+        let mut ids = vec![ruma::owned_user_id!("@a:example.org"), ruma::owned_user_id!("@b:example.org")];
+        for _ in 0..2 {
+            assert_eq!(names.resolve(ids.clone(), lookup).await, ["@a:example.org", "@b:example.org"]);
+            ids.reverse();
+        }
+        assert_eq!(calls.get(), 2);
+        assert!(names.resolve(Vec::new(), lookup).await.is_empty());
+        names.resolve(ids, lookup).await;
+        assert_eq!(calls.get(), 4);
+    });
 }
 
 /// Submits a request to the worker thread to be executed asynchronously.
 pub fn submit_async_request(req: MatrixRequest) {
     if account_changing() && !matches!(req, MatrixRequest::ChangeAccount(_) | MatrixRequest::Reauthenticate | MatrixRequest::ClearWorkerSession(_) | MatrixRequest::CancelSsoLogin) { return; }
     if let Some(sender) = REQUEST_SENDER.lock().unwrap().as_ref() {
-        if sender.send((crate::account_session::epoch(), req)).is_err() {
+        // A picker, avatar crop or upload retry may outlive the session that
+        // created it. Let the worker check the original epoch at dequeue time.
+        let epoch = match &req {
+            MatrixRequest::SendAttachment { upload, .. } => upload.file_data.epoch,
+            MatrixRequest::UploadAvatar { file_data } => file_data.epoch,
+            _ => crate::account_session::epoch(),
+        };
+        if sender.send((epoch, req)).is_err() {
             error!("Matrix worker is unavailable.");
             SignalToUI::set_ui_signal();
         }
@@ -1254,30 +1706,14 @@ async fn matrix_worker_task(
                 }
             }
 
-            MatrixRequest::Logout { is_desktop } => {
-                log!("Received MatrixRequest::Logout, is_desktop: {}", is_desktop);
-                let _logout_task = Handle::current().spawn(async move {
-                    log!("Starting logout task");
-                    // Use the state machine implementation
-                    match logout_with_state_machine(is_desktop).await {
-                        Ok(()) => {
-                            log!("Logout completed successfully via state machine");
-                        },
-                        Err(e) => {
-                            error!("Logout failed: {e:?}");
-                        }
-                    }
-                });
-            }
-
             MatrixRequest::PaginateTimeline {timeline_kind, num_events, direction} => {
-                let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
-                    log!("Skipping pagination request for unknown {timeline_kind}");
-                    continue;
-                };
-
-                // Spawn a new async task that will make the actual pagination request.
+                // Spawn before resolving the timeline so slow cold-room hydration never
+                // head-of-line blocks other Matrix requests.
                 let _paginate_task = crate::account_session::spawn(async move {
+                    let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                        log!("Skipping pagination request for unknown {timeline_kind}");
+                        return;
+                    };
                     log!("Starting {direction} pagination request for {timeline_kind}...");
                     if sender.send(TimelineUpdate::PaginationRunning(direction)).is_err() {
                         error!("Failed to send pagination status to UI for {timeline_kind}");
@@ -1319,13 +1755,13 @@ async fn matrix_worker_task(
             }
 
             MatrixRequest::EditMessage { timeline_kind, timeline_event_item_id, edited_content } => {
-                let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
-                    log!("BUG: {timeline_kind} not found for edit request");
-                    continue;
-                };
-
-                // Spawn a new async task that will make the actual edit request.
+                // Spawn before resolving the timeline so slow cold-room hydration never
+                // head-of-line blocks other Matrix requests.
                 let _edit_task = crate::account_session::spawn(async move {
+                    let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                        log!("BUG: {timeline_kind} not found for edit request");
+                        return;
+                    };
                     log!("Sending request to edit message {timeline_event_item_id:?} in {timeline_kind}...");
                     let result = match crate::room_encryption::confirmed_state(timeline.room()).await {
                         Ok(_) => timeline.edit(&timeline_event_item_id, edited_content).await,
@@ -1353,12 +1789,11 @@ async fn matrix_worker_task(
             }
 
             MatrixRequest::FetchDetailsForEvent { timeline_kind, event_id } => {
-                let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
-                    log!("BUG: {timeline_kind} not found for fetch details for event request");
-                    continue;
-                };
-
                 let _fetch_task = crate::account_session::spawn(async move {
+                    let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                        log!("BUG: {timeline_kind} not found for fetch details for event request");
+                        return;
+                    };
                     // log!("Sending request to fetch details for event {event_id} in {timeline_kind}...");
                     let result = timeline.fetch_details_for_event(&event_id).await;
                     match &result {
@@ -1381,12 +1816,11 @@ async fn matrix_worker_task(
                 thread_root_event_id,
                 timeline_item_index,
             } => {
-                let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
-                    log!("BUG: {timeline_kind} not found for fetch thread summary details request");
-                    continue;
-                };
-
                 let _fetch_task = crate::account_session::spawn(async move {
+                    let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                        log!("BUG: {timeline_kind} not found for fetch thread summary details request");
+                        return;
+                    };
                     let (num_replies, latest_reply_event) = fetch_thread_summary_details(
                         timeline.room(),
                         &thread_root_event_id,
@@ -1409,12 +1843,11 @@ async fn matrix_worker_task(
             }
 
             MatrixRequest::SyncRoomMemberList { timeline_kind } => {
-                let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
-                    log!("BUG: {timeline_kind} not found for sync members list request");
-                    continue;
-                };
-
                 let _fetch_task = crate::account_session::spawn(async move {
+                    let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                        log!("BUG: {timeline_kind} not found for sync members list request");
+                        return;
+                    };
                     log!("Sending sync room members request for {timeline_kind}...");
                     timeline.fetch_members().await;
                     let room = timeline.room();
@@ -1777,12 +2210,11 @@ async fn matrix_worker_task(
             }
 
             MatrixRequest::GetRoomMembers { timeline_kind, memberships, local_only } => {
-                let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
-                    log!("BUG: {timeline_kind} not found for get room members request");
-                    continue;
-                };
-
                 let _get_members_task = crate::account_session::spawn(async move {
+                    let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                        log!("BUG: {timeline_kind} not found for get room members request");
+                        return;
+                    };
                     let send_update = |members: Vec<matrix_sdk::room::RoomMember>, source: &str| {
                         log!("{} {} members for {timeline_kind}", source, members.len());
                         if sender.send(TimelineUpdate::RoomMembersListFetched { members }).is_err() {
@@ -1985,15 +2417,46 @@ async fn matrix_worker_task(
                 });
             }
 
+            MatrixRequest::JumpToTimestamp { room_id, ts, dir } => {
+                let Some(client) = get_client() else { continue };
+                let _jump_ts_task = crate::account_session::spawn(async move {
+                    let result = resolve_event_by_timestamp(&client, &room_id, ts, dir).await;
+                    Cx::post_action(JumpToTimestampResult {
+                        room_id,
+                        requested_ts: ts,
+                        dir,
+                        result,
+                    });
+                    SignalToUI::set_ui_signal();
+                });
+            }
+
+            MatrixRequest::SetPresence { presence, status_msg } => {
+                let Some(client) = get_client() else { continue };
+                let _set_presence_task = crate::account_session::spawn(async move {
+                    let action = send_set_presence(&client, presence, status_msg).await;
+                    Cx::post_action(action);
+                    SignalToUI::set_ui_signal();
+                });
+            }
+
+            MatrixRequest::GetPresence { user_id } => {
+                let Some(client) = get_client() else { continue };
+                let _get_presence_task = crate::account_session::spawn(async move {
+                    let action = send_get_presence(&client, user_id).await;
+                    Cx::post_action(action);
+                    SignalToUI::set_ui_signal();
+                });
+            }
+
             MatrixRequest::GetNumberUnreadMessages { timeline_kind } => {
                 // The SDK only tracks unread counts per room, not per thread.
                 let TimelineKind::MainRoom { .. } = &timeline_kind else { continue };
-                let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
-                    log!("Skipping get number of unread messages request for {timeline_kind}");
-                    continue;
-                };
-
                 let _get_unreads_task = crate::account_session::spawn(async move {
+                    let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                        log!("Skipping get number of unread messages request for {timeline_kind}");
+                        return;
+                    };
                     match sender.send(TimelineUpdate::NewUnreadMessagesCount(
                         UnreadMessageCount::Known(timeline.room().num_unread_messages())
                     )) {
@@ -2163,7 +2626,7 @@ async fn matrix_worker_task(
                     let content_type: Mime = file_data.mime_type.parse()
                         .unwrap_or(mime::APPLICATION_OCTET_STREAM);
 
-                    let result = match exceeds_upload_limit(file_data.size, "the new avatar").await {
+                    let result = match exceeds_upload_limit(&client, file_data.size, "the new avatar").await {
                         Some(max_size) => Err(format!(
                             "\"{name}\" is {size}, over your homeserver's {} upload limit. \
                              Please choose a smaller image.",
@@ -2537,17 +3000,17 @@ async fn matrix_worker_task(
 
                 let origin = main_timeline.clone();
                 let _typing_notices_task = crate::account_session::spawn(async move {
-                    while let Ok(user_ids) = typing_notice_receiver.recv().await {
-                        // log!("Received typing notifications for room {room_id}: {user_ids:?}");
-                        let users = join_all(user_ids.into_iter().map(|user_id| {
+                    let mut names = TypingNames::default();
+                    while let Some(user_ids) = next_typing(&mut typing_notice_receiver).await {
+                        let users = names.resolve(user_ids, |user_id| {
                             let tl = main_timeline.clone();
                             async move {
-                                tl.room().get_member_no_sync(&user_id).await
-                                    .ok().flatten()
-                                    .and_then(|m| m.display_name().map(|d| d.to_owned()))
+                                tl.room().get_member_no_sync(&user_id).await.ok().flatten()
+                                    .and_then(|m| m.display_name().map(str::to_owned))
                                     .unwrap_or_else(|| user_id.to_string())
                             }
-                        })).await;
+                        }).await;
+                        let users = names.ids.iter().map(ToString::to_string).zip(users).collect();
                         if let Err(e) = timeline_update_sender.send(TimelineUpdate::TypingUsers { users }) {
                             error!("Error: timeline update sender couldn't send the list of typing users: {e:?}");
                         }
@@ -2641,7 +3104,11 @@ async fn matrix_worker_task(
                 let epoch = crate::account_session::epoch();
                 sso_task = Some(crate::account_session::spawn(async move {
                     match run_sso_login(homeserver_url, provider_id, register, |url| async move {
-                        crate::login::homeserver::open_login_url(&url)
+                        tokio::task::spawn_blocking(move || {
+                            crate::login::homeserver::open_login_url(&url)
+                        })
+                        .await
+                        .map_err(|e| anyhow!("Browser launch task failed: {e}"))?
                     }).await {
                         Ok((client, session)) => {
                             Cx::post_action(LoginAction::SsoPending(false));
@@ -2651,27 +3118,28 @@ async fn matrix_worker_task(
                             let request = if client.oauth().full_session().is_some() { LoginRequest::LoginByOAuthSuccess(client, session, epoch) } else { LoginRequest::LoginBySSOSuccess(client, session) };
                             if let Err(failure)=sender.send(request).await {
                                 if let LoginRequest::LoginByOAuthSuccess(client,..)=failure.0 {
-                                    #[cfg(not(any(target_os = "ios", target_os = "android")))]
                                     if persistence::credential_state::has_owner(&client) {
                                         let _ = persistence::credential_state::retire_candidate(&client).await;
                                     } else {
                                         let _=tokio::time::timeout(Duration::from_secs(8),crate::login::homeserver::logout_sdk(&client)).await;
                                     }
-                                    #[cfg(any(target_os = "ios", target_os = "android"))]
-                                    let _=tokio::time::timeout(Duration::from_secs(8),crate::login::homeserver::logout_sdk(&client)).await;
                                 }
                                 Cx::post_action(LoginAction::LoginFailure("Could not finish sign-in. Restart Rinx and try again.".into()));
                             }
                         }
                         Err(error) => {
                             Cx::post_action(LoginAction::SsoPending(false));
-                            let message = if let Some(message) = crate::login::browser_credential_error_message(&error, false) {
-                                warning!("Local credential check failed before browser sign-in: {error}");
-                                message.to_owned()
+                            if crate::login::homeserver::is_oauth_cancelled(&error) {
+                                Cx::post_action(LoginAction::Cancelled);
                             } else {
-                                format!("Browser sign-in failed: {error}")
-                            };
-                            Cx::post_action(LoginAction::LoginFailure(message));
+                                let message = if let Some(message) = crate::login::browser_credential_error_message(&error, false) {
+                                    warning!("Local credential check failed before browser sign-in: {error}");
+                                    message.to_owned()
+                                } else {
+                                    format!("Browser sign-in failed: {error}")
+                                };
+                                Cx::post_action(LoginAction::LoginFailure(message));
+                            }
                         }
                     }
                 }));
@@ -2694,12 +3162,20 @@ async fn matrix_worker_task(
                 }));
             }
             MatrixRequest::CancelSsoLogin => {
-                if let Some(task) = sso_task.take() {
-                    task.abort();
-                    let _ = task.await;
-                }
+                let had_mobile_oauth = crate::login::homeserver::cancel_pending_mobile_oauth();
                 #[cfg(target_os = "ios")]
                 cancel_active_sso_auth_session();
+                if let Some(task) = sso_task.take() {
+                    if had_mobile_oauth {
+                        let handle = task.abort_handle();
+                        if tokio::time::timeout(Duration::from_millis(250), task).await.is_err() {
+                            handle.abort();
+                        }
+                    } else {
+                        task.abort();
+                        let _ = task.await;
+                    }
+                }
                 Cx::post_action(LoginAction::SsoPending(false));
                 Cx::post_action(LoginAction::Cancelled);
             }
@@ -2748,13 +3224,13 @@ async fn matrix_worker_task(
                 source_event_id,
             } => {
                 use crate::agent_chat::ApprovalVerdictResult;
-                let Some((timeline, _sender)) = get_timeline_and_sender(&timeline_kind).await else {
-                    claim.complete(crate::agent_chat::approval_state::SendResult::ConfirmedPreSendFailure);
-                    log!("BUG: {timeline_kind} not found for send agent-chat approval verdict request");
-                    continue;
-                };
                 let room_id = timeline_kind.room_id().to_owned();
                 let _send_verdict_task = crate::account_session::spawn(async move {
+                    let Some((timeline, _sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                        claim.complete(crate::agent_chat::approval_state::SendResult::ConfirmedPreSendFailure);
+                        log!("BUG: {timeline_kind} not found for send agent-chat approval verdict request");
+                        return;
+                    };
                     let room = timeline.room();
                     use crate::agent_chat::approval_state::SendResult;
                     let fail = |error: String, result: SendResult| {
@@ -2829,13 +3305,16 @@ async fn matrix_worker_task(
                 #[cfg(feature = "tsp")]
                 sign_with_tsp,
             } => {
-                let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
-                    log!("BUG: {timeline_kind} not found for send message request");
-                    continue;
-                };
-
-                // Spawn a new async task that will send the actual message.
+                // Spawn before resolving the timeline so slow cold-room hydration never
+                // head-of-line blocks other Matrix requests.
                 let _send_message_task = crate::account_session::spawn(async move {
+                    let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                        log!("BUG: {timeline_kind} not found for send message request");
+                        if let Some(completion) = completion {
+                            completion.finish(ComposerSendOutcome::Failed);
+                        }
+                        return;
+                    };
                     let report_failure = |message, replied_to, completion: Option<ComposerSendCompletion>| {
                         if let Some(completion) = completion {
                             completion.finish(ComposerSendOutcome::Failed);
@@ -2908,6 +3387,7 @@ async fn matrix_worker_task(
 
                     #[cfg(feature = "agent_chat")]
                     if let Err(error) = crate::agent_chat::encrypted_send::ensure_ready(timeline.room(), &message).await {
+                        warning!("Pre-send Agent E2EE check rejected message in {timeline_kind}: {error}");
                         enqueue_popup_notification(crate::i18n::tr(error).to_string(), PopupKind::Error, None);
                         report_failure(message, replied_to, completion);
                         SignalToUI::set_ui_signal();
@@ -2935,8 +3415,15 @@ async fn matrix_worker_task(
                         message.clone().into()
                     };
                     match timeline.send_with_extra_content(content, routing).await {
-                        Ok(_send_handle) => {
-                            if let Some(completion) = completion { completion.finish(ComposerSendOutcome::Queued); }
+                        Ok(handle) => {
+                            if let Some(mut completion) = completion {
+                                if let Some(id) = completion.typing_id.take() {
+                                    Cx::post_action(crate::home::agent_typing::Queued {
+                                        id, transaction: Some(handle.transaction_id().to_string()),
+                                    });
+                                }
+                                completion.finish(ComposerSendOutcome::Queued);
+                            }
                             log!("Queued {r_or_m} for {timeline_kind}.");
                         }
                         Err(_e) => {
@@ -2954,18 +3441,17 @@ async fn matrix_worker_task(
                 upload,
             } => {
                 let timeline_kind = upload.timeline_kind.clone();
-                let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
-                    log!("BUG: {timeline_kind} not found for send attachment request");
-                    enqueue_popup_notification(
-                        "Cannot upload file: timeline not available.",
-                        PopupKind::Error,
-                        None,
-                    );
-                    SignalToUI::set_ui_signal();
-                    continue;
-                };
-
                 let _send_attachment_task = crate::account_session::spawn(async move {
+                    let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                        log!("BUG: {timeline_kind} not found for send attachment request");
+                        enqueue_popup_notification(
+                            "Cannot upload file: timeline not available.",
+                            PopupKind::Error,
+                            None,
+                        );
+                        SignalToUI::set_ui_signal();
+                        return;
+                    };
                     let _ = send_single_attachment(&timeline, &sender, upload_id, upload, false).await;
                 });
             }
@@ -2976,19 +3462,18 @@ async fn matrix_worker_task(
                 uploads,
                 trailing_message,
             } => {
-                let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
-                    log!("BUG: {timeline_kind} not found for send composer batch request");
-                    enqueue_popup_notification(
-                        "Cannot upload file: timeline not available.",
-                        PopupKind::Error,
-                        None,
-                    );
-                    completion.finish(ComposerSendOutcome::FailedAfterUploads(0));
-                    SignalToUI::set_ui_signal();
-                    continue;
-                };
-
                 let _send_batch_task = crate::account_session::spawn(async move {
+                    let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                        log!("BUG: {timeline_kind} not found for send composer batch request");
+                        enqueue_popup_notification(
+                            "Cannot upload file: timeline not available.",
+                            PopupKind::Error,
+                            None,
+                        );
+                        completion.finish(ComposerSendOutcome::FailedAfterUploads(0));
+                        SignalToUI::set_ui_signal();
+                        return;
+                    };
                     let mut trailing_message = trailing_message;
 
                     // Verify room encryption state up front before starting any upload.
@@ -3048,6 +3533,7 @@ async fn matrix_worker_task(
 
                         #[cfg(feature = "agent_chat")]
                         if let Err(error) = crate::agent_chat::encrypted_send::ensure_ready(timeline.room(), &tm.message).await {
+                            warning!("Pre-send Agent E2EE check rejected attachment message in {timeline_kind}: {error}");
                             enqueue_popup_notification(
                                 crate::i18n::tr(error).to_string(),
                                 PopupKind::Error,
@@ -3120,15 +3606,14 @@ async fn matrix_worker_task(
                 });
             }
             MatrixRequest::ReadReceipt { timeline_kind, event_id, receipt_type } => {
-                let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
-                    log!("BUG: {timeline_kind} not found when sending read receipt, {event_id}");
-                    continue;
-                };
-
                 // The own_user_read_receipts subscriber refreshes unread counts, but only while
                 // the room stays open, so a receipt sent just before switching away refreshes
                 // the rooms list here too.
                 let _send_rr_task = crate::account_session::spawn(async move {
+                    let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                        log!("BUG: {timeline_kind} not found when sending read receipt, {event_id}");
+                        return;
+                    };
                     match timeline.send_single_receipt(receipt_type.clone(), event_id.clone()).await {
                         Ok(sent) => {
                             log!("{} {receipt_type} read receipt to {timeline_kind} for event {event_id}", if sent { "Sent" } else { "Already sent" });
@@ -3167,17 +3652,16 @@ async fn matrix_worker_task(
             },
 
             MatrixRequest::GetUserReadReceipt { timeline_kind, user_id } => {
-                let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
-                    error!("BUG: {timeline_kind} not found when getting read receipt of user {user_id}");
-                    enqueue_popup_notification(
-                        format!("Couldn't look up read receipts in this {}.", timeline_kind.desc()),
-                        PopupKind::Error,
-                        Some(5.0),
-                    );
-                    continue;
-                };
-
                 let _get_rr_task = crate::account_session::spawn(async move {
+                    let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                        error!("BUG: {timeline_kind} not found when getting read receipt of user {user_id}");
+                        enqueue_popup_notification(
+                            format!("Couldn't look up read receipts in this {}.", timeline_kind.desc()),
+                            PopupKind::Error,
+                            Some(5.0),
+                        );
+                        return;
+                    };
                     let mut event_id = timeline.latest_user_read_receipt_timeline_event_id(&user_id).await;
                     if event_id.is_none() {
                         // Some timeline events aren't separately visible, like edits or reactions,
@@ -3226,13 +3710,40 @@ async fn matrix_worker_task(
                 });
             },
 
-            MatrixRequest::ToggleReaction { timeline_kind, timeline_event_id, reaction } => {
-                let Some(timeline) = get_timeline(&timeline_kind).await else {
-                    log!("BUG: {timeline_kind} not found for toggle reaction request");
+            MatrixRequest::EndPoll { room_id, poll_event_id, text } => {
+                use matrix_sdk::ruma::events::poll::unstable_end::UnstablePollEndEventContent;
+                let Some(room) = get_client().and_then(|c| c.get_room(&room_id)) else {
+                    enqueue_popup_notification(crate::i18n::tr("Could not send poll update."), PopupKind::Error, Some(5.0));
                     continue;
                 };
+                crate::account_session::spawn(async move {
+                    if let Err(error) = room.send(UnstablePollEndEventContent::new(text, poll_event_id)).await {
+                        error!("Poll end failed: {error}");
+                        enqueue_popup_notification(crate::i18n::tr("Could not send poll update."), PopupKind::Error, Some(5.0));
+                    }
+                });
+            }
 
+            MatrixRequest::SendPollResponse { room_id, poll_event_id, selections } => {
+                use matrix_sdk::ruma::events::poll::unstable_response::UnstablePollResponseEventContent;
+                let Some(room) = get_client().and_then(|c| c.get_room(&room_id)) else {
+                    enqueue_popup_notification(crate::i18n::tr("Could not send poll update."), PopupKind::Error, Some(5.0));
+                    continue;
+                };
+                crate::account_session::spawn(async move {
+                    if let Err(error) = room.send(UnstablePollResponseEventContent::new(selections, poll_event_id)).await {
+                        error!("Poll response failed: {error}");
+                        enqueue_popup_notification(crate::i18n::tr("Could not send poll update."), PopupKind::Error, Some(5.0));
+                    }
+                });
+            }
+
+            MatrixRequest::ToggleReaction { timeline_kind, timeline_event_id, reaction } => {
                 let _toggle_reaction_task = crate::account_session::spawn(async move {
+                    let Some(timeline) = get_timeline(&timeline_kind).await else {
+                        log!("BUG: {timeline_kind} not found for toggle reaction request");
+                        return;
+                    };
                     log!("Sending toggle reaction {reaction:?} to {timeline_kind}: ...");
                     match timeline.toggle_reaction(&timeline_event_id, &reaction).await {
                         Ok(_send_handle) => {
@@ -3245,12 +3756,11 @@ async fn matrix_worker_task(
             },
 
             MatrixRequest::RedactMessage { timeline_kind, timeline_event_id, reason } => {
-                let Some(timeline) = get_timeline(&timeline_kind).await else {
-                    log!("BUG: {timeline_kind} not found for redact message request");
-                    continue;
-                };
-
                 let _redact_task = crate::account_session::spawn(async move {
+                    let Some(timeline) = get_timeline(&timeline_kind).await else {
+                        log!("BUG: {timeline_kind} not found for redact message request");
+                        return;
+                    };
                     match timeline.redact(&timeline_event_id, reason.as_deref()).await {
                         Ok(()) => log!("Requested redaction of {timeline_event_id:?} in {timeline_kind}."),
                         Err(e) => {
@@ -3280,12 +3790,11 @@ async fn matrix_worker_task(
                 let _task = crate::account_session::spawn(moderation::fetch_member_abilities(client, room_id, user_id));
             }
             MatrixRequest::RetrySend { timeline_kind, timeline_event_id } => {
-                let Some(timeline) = get_timeline(&timeline_kind).await else {
-                    log!("BUG: {timeline_kind} not found for retry send request");
-                    continue;
-                };
-
                 let _retry_task = crate::account_session::spawn(async move {
+                    let Some(timeline) = get_timeline(&timeline_kind).await else {
+                        log!("BUG: {timeline_kind} not found for retry send request");
+                        return;
+                    };
                     let items = timeline.items().await;
                     let event_tl_item = items.iter().rev()
                         .find_map(|item| item.as_event().filter(|ev| ev.identifier() == timeline_event_id));
@@ -3320,12 +3829,11 @@ async fn matrix_worker_task(
             },
 
             MatrixRequest::PinEvent { timeline_kind, event_id, pin } => {
-                let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
-                    log!("BUG: {timeline_kind} not found for pin event request");
-                    continue;
-                };
-
                 let _pin_task = crate::account_session::spawn(async move {
+                    let Some((timeline, sender)) = get_timeline_and_sender(&timeline_kind).await else {
+                        log!("BUG: {timeline_kind} not found for pin event request");
+                        return;
+                    };
                     let room = timeline.room();
                     let result = if pin {
                         room.pin_event(&event_id).await
@@ -3422,18 +3930,22 @@ async fn matrix_worker_task(
 /// Returns the global Tokio runtime, creating it on first use.
 pub(crate) fn backend_runtime() -> &'static tokio::runtime::Runtime {
     /// The single global Tokio runtime that is used by all async tasks.
-    static TOKIO_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(||
+    static TOKIO_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
         // Native management dispatch reserves over 2 MiB of stack temporaries
         // in debug builds, before polling its nested SDK futures. Tokio's 2 MiB
         // default aborts when opening Hagency; allow headroom for that call tree.
+        #[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
+        const MAX_BLOCKING_THREADS: usize = 8;
+        #[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
+        const MAX_BLOCKING_THREADS: usize = 24;
         tokio::runtime::Builder::new_multi_thread()
             .thread_stack_size(8 * 1024 * 1024)
             .worker_threads(std::thread::available_parallelism().map_or(2, usize::from).min(4))
-            .max_blocking_threads(8)
+            .max_blocking_threads(MAX_BLOCKING_THREADS)
             .enable_all()
             .build()
             .expect("Failed to create Tokio runtime")
-    );
+    });
 
     &TOKIO_RUNTIME
 }
@@ -3442,23 +3954,95 @@ pub(crate) fn backend_runtime() -> &'static tokio::runtime::Runtime {
 /// Currently there is only one, but it can be cloned if we need more concurrent senders.
 static REQUEST_SENDER: Mutex<Option<UnboundedSender<(u64, MatrixRequest)>>> = Mutex::new(None);
 
-/// Handle to the in-flight `ASWebAuthenticationSession`. Set when the auth
-/// sheet is presented, cleared by the completion callback or by
-/// [`cancel_active_sso_auth_session`].
+/// Handle to the in-flight `ASWebAuthenticationSession` paired with an optional
+/// mobile OAuth session ID. Set when the auth sheet is presented, cleared by
+/// the completion callback or by [`cancel_active_sso_auth_session`].
 #[cfg(target_os = "ios")]
-static ACTIVE_SSO_AUTH_SESSION: Mutex<Option<robius_web_auth_session::AuthSessionHandle>> =
-    Mutex::new(None);
+static ACTIVE_SSO_AUTH_SESSION: Mutex<
+    Option<(Option<u64>, robius_web_auth_session::AuthSessionHandle)>,
+> = Mutex::new(None);
 
 /// Dismiss the iOS auth sheet. The completion callback fires with
-/// `UserCancelled`, which surfaces as a `LoginFailure` and resets all
-/// SSO state so the next attempt works. No-op if nothing's running.
+/// `UserCancelled`, which surfaces as cancellation and resets all
+/// auth state so the next attempt works. No-op if nothing's running.
 #[cfg(target_os = "ios")]
 pub fn cancel_active_sso_auth_session() {
+    let handle = ACTIVE_SSO_AUTH_SESSION
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take().map(|(_, handle)| handle));
+    if let Some(handle) = handle {
+        handle.cancel();
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn clear_active_sso_auth_session_for(session_id: Option<u64>) {
     if let Ok(mut slot) = ACTIVE_SSO_AUTH_SESSION.lock() {
-        if let Some(handle) = slot.take() {
-            handle.cancel();
+        if slot.as_ref().is_some_and(|(active_id, _)| *active_id == session_id) {
+            *slot = None;
         }
     }
+}
+
+#[cfg(target_os = "ios")]
+fn cancel_active_sso_auth_session_for(session_id: u64) {
+    let handle = ACTIVE_SSO_AUTH_SESSION.lock().ok().and_then(|mut slot| {
+        if slot
+            .as_ref()
+            .is_some_and(|(active_id, _)| *active_id == Some(session_id))
+        {
+            slot.take().map(|(_, handle)| handle)
+        } else {
+            None
+        }
+    });
+    if let Some(handle) = handle {
+        handle.cancel();
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn start_ios_oauth_auth_session(auth_url: &str, session_id: u64) -> Result<()> {
+    cancel_active_sso_auth_session();
+    let handle = robius_web_auth_session::AuthSession::new(
+        auth_url,
+        crate::login::homeserver::MOBILE_OAUTH_CALLBACK_SCHEME,
+    )
+    .start(move |result| {
+        clear_active_sso_auth_session_for(Some(session_id));
+        match result {
+            Ok(callback_url_str) => {
+                crate::login::homeserver::complete_mobile_oauth_session(
+                    session_id,
+                    Ok(callback_url_str),
+                );
+            }
+            Err(robius_web_auth_session::Error::UserCancelled) => {
+                crate::login::homeserver::complete_mobile_oauth_session(
+                    session_id,
+                    Err(crate::login::homeserver::MobileOAuthError::cancelled()),
+                );
+            }
+            Err(error) => {
+                crate::login::homeserver::complete_mobile_oauth_session(
+                    session_id,
+                    Err(crate::login::homeserver::MobileOAuthError::failed(format!(
+                        "ASWebAuthenticationSession failed: {error}"
+                    ))),
+                );
+            }
+        }
+    })
+    .map_err(|error| anyhow!("Failed to start ASWebAuthenticationSession: {error}"))?;
+    if crate::login::homeserver::is_mobile_oauth_session_pending(session_id) {
+        if let Ok(mut slot) = ACTIVE_SSO_AUTH_SESSION.lock() {
+            *slot = Some((Some(session_id), handle));
+        }
+    } else {
+        handle.cancel();
+    }
+    Ok(())
 }
 
 /// Blocks the current thread until the given future completes.
@@ -3644,7 +4228,7 @@ pub(crate) fn room_members_reloaded(room_id: &RoomId) {
 
 
 /// A const-compatible hasher, used for `static` items containing `HashMap`s or `HashSet`s.
-type ConstHasher = BuildHasherDefault<DefaultHasher>;
+type ConstHasher = BuildHasherDefault<FxHasher>;
 
 /// Information about all joined rooms that our client currently know about.
 /// We use a `HashMap` for O(1) lookups, as this is accessed frequently (e.g. every timeline update).
@@ -3943,7 +4527,7 @@ fn watch_first_sync(mut states: Subscriber<matrix_sdk_ui::room_list_service::Sta
         loop {
             if room_list_synced(&states.get()) {
                 SENT_AGAIN.lock().unwrap().set_synced(true);
-                Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged);
+                Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged(Default::default()));
                 break;
             }
             if states.next().await.is_none() { break; }
@@ -4112,14 +4696,14 @@ pub fn copies_read(room_id: &RoomId, thread: Option<&EventId>) -> bool {
 
 /// A timeline that reads copies, for as long as its subscriber runs. While
 /// it does, the record keeps every entry of its room.
-struct CopyReader(u64);
+struct CopyReader(u64, OwnedRoomId);
 
 impl CopyReader {
     fn start(room_id: &RoomId, thread: Option<OwnedEventId>) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         SENT_AGAIN.lock().unwrap().start_reading(id, room_id, thread);
-        Self(id)
+        Self(id, room_id.to_owned())
     }
 
     /// It has read the copies it started with: its messages can be offered.
@@ -4135,7 +4719,7 @@ impl Drop for CopyReader {
         SENT_AGAIN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).readings.retain(|reading| reading.id != self.0);
         crate::hagency::addressing::forget(self.0);
         // A notice that offered a message of this timeline drops the offer.
-        Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged);
+        Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged(crate::hagency::CardChange::room(self.1.as_str())));
     }
 }
 
@@ -4157,9 +4741,271 @@ pub(crate) fn test_read_copies(room_id: &str, thread: Option<&str>) {
 /// does not have.
 type SeenEvent<'a> = (bool, Option<&'a ruma::serde::Raw<AnySyncTimelineEvent>>);
 
+/// Iterates only `range` of `items` via O(log_64 N) RRB-tree indexing,
+/// avoiding O(N) prefix walks on large `imbl::Vector` timelines.
+fn timeline_range_iter(
+    items: &Vector<Arc<TimelineItem>>,
+    range: std::ops::Range<usize>,
+) -> impl Iterator<Item = &Arc<TimelineItem>> {
+    let start = range.start.min(items.len());
+    let end = range.end.min(items.len()).max(start);
+    (start..end).filter_map(move |idx| items.get(idx))
+}
+
+/// The events of `items` within `range`.
+fn seen_events_range(
+    items: &Vector<Arc<TimelineItem>>,
+    range: std::ops::Range<usize>,
+) -> impl Iterator<Item = SeenEvent<'_>> {
+    timeline_range_iter(items, range)
+        .filter_map(|item| item.as_event())
+        .map(|event| (event.is_own(), event.original_json()))
+}
+
 /// The events of `items` from index `first` on.
 fn seen_events(items: &Vector<Arc<TimelineItem>>, first: usize) -> impl Iterator<Item = SeenEvent<'_>> {
-    items.iter().skip(first).filter_map(|item| item.as_event()).map(|event| (event.is_own(), event.original_json()))
+    seen_events_range(items, first..items.len())
+}
+
+/// Incremental ref-counted tracker of event IDs currently present in a
+/// `timeline_items` vector. Maintained in O(Δ) per `VectorDiff` batch so
+/// back-pagination and single-item edits never rebuild a full `HashSet<String>`
+/// across all N timeline items.
+#[derive(Default)]
+struct TimelineEventIdTracker {
+    counts: HashMap<String, usize>,
+}
+
+impl TimelineEventIdTracker {
+    fn from_items(items: &Vector<Arc<TimelineItem>>) -> Self {
+        let mut tracker = Self::default();
+        tracker.rebuild(items);
+        tracker
+    }
+
+    fn clear(&mut self) {
+        self.counts.clear();
+    }
+
+    fn rebuild(&mut self, items: &Vector<Arc<TimelineItem>>) {
+        self.counts.clear();
+        for item in items.iter() {
+            self.add_item(item);
+        }
+    }
+
+    fn add_id(&mut self, id: &str) {
+        if let Some(count) = self.counts.get_mut(id) {
+            *count += 1;
+        } else {
+            self.counts.insert(id.to_owned(), 1);
+        }
+    }
+
+    fn remove_id(&mut self, id: &str, removed_out: &mut Vec<String>) {
+        if let Some(count) = self.counts.get_mut(id) {
+            if *count > 1 {
+                *count -= 1;
+            } else {
+                self.counts.remove(id);
+                removed_out.push(id.to_owned());
+            }
+        }
+    }
+
+    fn add_item(&mut self, item: &Arc<TimelineItem>) {
+        if let Some(id) = item.as_event().and_then(|e| e.event_id()) {
+            self.add_id(id.as_str());
+        }
+    }
+
+    fn remove_item(&mut self, item: &Arc<TimelineItem>, removed_out: &mut Vec<String>) {
+        if let Some(id) = item.as_event().and_then(|e| e.event_id()) {
+            self.remove_id(id.as_str(), removed_out);
+        }
+    }
+
+    fn count(&self, id: &str) -> usize {
+        self.counts.get(id).copied().unwrap_or(0)
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.counts.contains_key(id)
+    }
+}
+
+/// Tracks the exact `[start, end)` range of newly added or modified items across
+/// a `VectorDiff` batch so backend subscribers scan strictly O(Δ) items instead
+/// of rescanning the entire timeline on `PushFront` or low-index `Set` diffs.
+#[derive(Debug, Clone)]
+struct DeltaRangeTracker {
+    start: usize,
+    end: usize,
+    full_rescan: bool,
+}
+
+impl Default for DeltaRangeTracker {
+    fn default() -> Self {
+        Self {
+            start: usize::MAX,
+            end: 0,
+            full_rescan: false,
+        }
+    }
+}
+
+impl DeltaRangeTracker {
+    fn note_append(&mut self, old_len: usize, new_len: usize) {
+        if self.full_rescan || new_len <= old_len {
+            return;
+        }
+        self.start = min(self.start, old_len);
+        self.end = max(self.end, new_len);
+    }
+
+    fn note_push_front(&mut self) {
+        if self.full_rescan {
+            return;
+        }
+        if self.start != usize::MAX {
+            self.start = self.start.saturating_add(1);
+            self.end = self.end.saturating_add(1);
+        }
+        self.start = 0;
+        self.end = max(self.end, 1);
+    }
+
+    fn note_insert(&mut self, index: usize) {
+        if self.full_rescan {
+            return;
+        }
+        if self.start != usize::MAX {
+            if index <= self.start {
+                self.start = self.start.saturating_add(1);
+            }
+            if index < self.end {
+                self.end = self.end.saturating_add(1);
+            }
+        }
+        self.start = min(self.start, index);
+        self.end = max(self.end, index.saturating_add(1));
+    }
+
+    fn note_set(&mut self, index: usize) {
+        if self.full_rescan {
+            return;
+        }
+        self.start = min(self.start, index);
+        self.end = max(self.end, index.saturating_add(1));
+    }
+
+    fn note_pop_front(&mut self) {
+        if self.full_rescan || self.start == usize::MAX {
+            return;
+        }
+        self.start = self.start.saturating_sub(1);
+        self.end = self.end.saturating_sub(1);
+        if self.start >= self.end {
+            self.start = usize::MAX;
+            self.end = 0;
+        }
+    }
+
+    fn note_remove(&mut self, index: usize) {
+        if self.full_rescan || self.start == usize::MAX {
+            return;
+        }
+        if index < self.start {
+            self.start -= 1;
+        }
+        if index < self.end {
+            self.end -= 1;
+        }
+        if self.start >= self.end {
+            self.start = usize::MAX;
+            self.end = 0;
+        }
+    }
+
+    fn note_truncate(&mut self, new_len: usize) {
+        if self.full_rescan || self.start == usize::MAX {
+            return;
+        }
+        self.end = min(self.end, new_len);
+        if self.start >= self.end {
+            self.start = usize::MAX;
+            self.end = 0;
+        }
+    }
+
+    fn note_full_rescan(&mut self) {
+        self.full_rescan = true;
+    }
+
+    fn scan_range(&self, len: usize) -> std::ops::Range<usize> {
+        if len == 0 {
+            return 0..0;
+        }
+        if self.full_rescan {
+            return 0..len;
+        }
+        if self.start == usize::MAX {
+            return 0..0;
+        }
+        let start = self.start.min(len);
+        let end = self.end.min(len);
+        if start >= end { start..start } else { start..end }
+    }
+}
+
+/// O(Δ) incremental addressing update using `DeltaRangeTracker` and
+/// `TimelineEventIdTracker`, avoiding O(N²) `HashSet<String>` rebuilds across
+/// back-pagination pages while preserving exact `addressing::note` semantics.
+fn note_addressing_delta(
+    reader: &CopyReader,
+    room_id: &RoomId,
+    items: &Vector<Arc<TimelineItem>>,
+    delta: &DeltaRangeTracker,
+    tracker: &TimelineEventIdTracker,
+    removed_ids: &[String],
+) -> bool {
+    use crate::hagency::{addressing, resend_offers};
+    let read_slice = |range: std::ops::Range<usize>| -> Vec<(String, Option<addressing::Message>)> {
+        timeline_range_iter(items, range)
+            .filter_map(|item| item.as_event())
+            .filter_map(|event| Some((event.event_id()?.to_string(), addressing::read(event))))
+            .collect()
+    };
+
+    if delta.full_rescan {
+        let changed = addressing::note(reader.0, room_id.as_str(), read_slice(0..items.len()), true);
+        return changed
+            .iter()
+            .any(|event| resend_offers::awaits_addressing(room_id.as_str(), event));
+    }
+
+    let range = delta.scan_range(items.len());
+    let mut updates = read_slice(range);
+    // If any changed event shares its event_id with another item in the timeline,
+    // fall back to a full whole-timeline pass so duplicate resolution stays exact.
+    if updates.iter().any(|(id, _)| tracker.count(id) > 1) {
+        let changed = addressing::note(reader.0, room_id.as_str(), read_slice(0..items.len()), true);
+        return changed
+            .iter()
+            .any(|event| resend_offers::awaits_addressing(room_id.as_str(), event));
+    }
+    for id in removed_ids {
+        if !tracker.contains(id) {
+            updates.push((id.clone(), None));
+        }
+    }
+    if updates.is_empty() {
+        return false;
+    }
+    let changed = addressing::note(reader.0, room_id.as_str(), updates, false);
+    changed
+        .iter()
+        .any(|event| resend_offers::awaits_addressing(room_id.as_str(), event))
 }
 
 /// Whom the messages of `items` from index `first` on are for, as this
@@ -4314,7 +5160,7 @@ async fn note_first_copies(timeline: &Timeline, thread: Option<OwnedEventId>, it
     note_addressing(&reader, room_id, items, 0, 0);
     reader.ready();
     // The cards and the notice offer what this timeline's messages offer now.
-    Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged);
+    Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged(crate::hagency::CardChange::room(room_id.as_str())));
     reader
 }
 
@@ -4539,12 +5385,15 @@ pub(crate) fn token_expired() -> bool {
     TOKEN_EXPIRED.load(Ordering::Acquire)
 }
 
-fn mark_token_expired() {
+fn mark_token_expired(session: &crate::matrix_context::SessionPin) -> bool {
+    let _transition = ACCOUNT_TRANSITION.lock().unwrap_or_else(|e| e.into_inner());
+    if !session.is_current() { return false; }
     // Publish the transition before retiring the current service so a concurrent
     // initializer cannot replace it while asynchronous SDK teardown is pending.
     TOKEN_EXPIRED.store(true, Ordering::Release);
     crate::hagency::backend::Service::retire_current();
     TOKEN_EXPIRED_NOTIFY.notify_one();
+    true
 }
 
 /// Whether the sync service currently reports the homeserver as unreachable.
@@ -4697,6 +5546,80 @@ fn username_to_full_user_id(
 }
 
 
+const ROOM_METADATA_TTL: Duration = Duration::from_secs(180);
+
+fn room_metadata_is_fresh(metadata_at: Option<Instant>, now: Instant) -> bool {
+    metadata_at.is_some_and(|at| now.duration_since(at) < ROOM_METADATA_TTL)
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+struct RoomMetadataChanges {
+    tags: bool,
+    power: bool,
+    members: bool,
+}
+impl RoomMetadataChanges {
+    fn observe(&mut self, kind: &str) {
+        match kind {
+            "m.tag" => self.tags = true,
+            "m.room.power_levels" => self.power = true,
+            "m.room.member" | "m.room.avatar" | "m.room.name" | "m.room.canonical_alias" => self.members = true,
+            "m.room.redaction" => *self = Self::all(),
+            _ => {}
+        }
+    }
+    fn all() -> Self { Self { tags: true, power: true, members: true } }
+
+    fn from_update(update: &matrix_sdk::sync::JoinedRoomUpdate) -> Self {
+        use matrix_sdk::sync::State;
+        let mut changed = Self::default();
+        changed.members = update.avatar_changes.as_ref().is_some_and(|changes| !changes.is_empty())
+            || !update.ambiguity_changes.is_empty();
+        let (State::Before(events) | State::After(events)) = &update.state;
+        for event in events {
+            if let Ok(Some(kind)) = event.get_field::<String>("type") { changed.observe(&kind); }
+        }
+        for event in &update.timeline.events {
+            if let Ok(Some(kind)) = event.raw().get_field::<String>("type") { changed.observe(&kind); }
+        }
+        for event in &update.account_data {
+            if let Ok(Some(kind)) = event.get_field::<String>("type") { changed.observe(&kind); }
+        }
+        changed
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn room_metadata_reads_follow_state_not_message_traffic() {
+    let mut changes = RoomMetadataChanges::default();
+    for kind in ["m.room.message", "m.room.encrypted", "m.receipt", "m.typing"] {
+        changes.observe(kind);
+    }
+    assert_eq!(changes, RoomMetadataChanges::default());
+    changes.observe("m.tag");
+    assert!(changes.tags && !changes.power && !changes.members);
+    changes.observe("m.room.power_levels");
+    assert!(changes.power && !changes.members);
+    changes.observe("m.room.member");
+    assert_eq!(changes, RoomMetadataChanges::all());
+    for kind in ["m.room.avatar", "m.room.name", "m.room.canonical_alias"] {
+        let mut change = RoomMetadataChanges::default();
+        change.observe(kind);
+        assert!(change.members);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn lagged_room_metadata_invalidation_marks_cache_stale_without_underflow() {
+    let now = Instant::now();
+    assert!(!room_metadata_is_fresh(None, now));
+    assert!(room_metadata_is_fresh(Some(now), now));
+    assert!(room_metadata_is_fresh(Some(now), now + (ROOM_METADATA_TTL - Duration::from_secs(1))));
+    assert!(!room_metadata_is_fresh(Some(now), now + ROOM_METADATA_TTL));
+}
+
 /// Info we store about a room received by the room list service.
 ///
 /// This struct is necessary in order for us to track the previous state
@@ -4707,6 +5630,9 @@ fn username_to_full_user_id(
 /// the room list service.
 #[derive(Clone)]
 struct RoomListServiceRoomInfo {
+    metadata_at: Option<Instant>,
+    heroes: Vec<matrix_sdk::RoomHero>,
+    notable_tags: (bool, bool),
     room_id: OwnedRoomId,
     state: RoomState,
     is_direct: bool,
@@ -4736,15 +5662,43 @@ impl RoomListServiceRoomInfo {
         current_user_id: &Option<OwnedUserId>,
         fetch_power_levels: bool,
     ) -> Self {
+        Self::refresh(room, current_user_id, fetch_power_levels, None, RoomMetadataChanges::all()).await
+    }
+
+    async fn refresh(
+        room: matrix_sdk::Room,
+        current_user_id: &Option<OwnedUserId>,
+        fetch_power_levels: bool,
+        previous: Option<&Self>,
+        mut changes: RoomMetadataChanges,
+    ) -> Self {
+        let now = Instant::now();
+        let previous = previous.filter(|old| old.room_id == room.room_id()
+            && old.state == RoomState::Joined && room.state() == RoomState::Joined
+            && room_metadata_is_fresh(old.metadata_at, now));
+        let heroes = room.clone_info().heroes().to_vec();
+        let notable_tags = (room.is_favourite(), room.is_low_priority());
+        let member_count = room.active_members_count();
+        let room_avatar = room.avatar_url();
+        if let Some(old) = previous {
+            changes.tags |= old.notable_tags != notable_tags;
+            changes.members |= old.heroes != heroes || old.member_count != member_count
+                || old.room_avatar != room_avatar || old.is_direct != (room.direct_targets_length() > 0);
+        }
+        // Joined-room DM state and cached display names already live in the SDK.
         // Parallelize fetching of independent room data.
         // Only joined rooms actually use tags and power levels.
         let (is_direct, tags, display_name, user_power_levels, inviter_info) = tokio::join!(
             room.is_direct(),
             async {
+                if !changes.tags && let Some(old) = previous { return Ok(old.tags.clone()); }
                 if room.state() == RoomState::Joined { room.tags().await } else { Ok(None) }
             },
             room.display_name(),
             async {
+                if !changes.power && let Some(levels) = previous.and_then(|old| old.user_power_levels) {
+                    return Some(levels);
+                }
                 if !fetch_power_levels || room.state() != RoomState::Joined { return None; }
                 let Some(user_id) = current_user_id else { return None; };
                 UserPowerLevels::from_room(&room, user_id.deref()).await
@@ -4764,6 +5718,9 @@ impl RoomListServiceRoomInfo {
         );
 
         Self {
+            metadata_at: previous.map_or(Some(now), |old| old.metadata_at),
+            heroes,
+            notable_tags,
             room_id: room.room_id().to_owned(),
             state: room.state(),
             is_direct: is_direct.unwrap_or(false),
@@ -4778,11 +5735,15 @@ impl RoomListServiceRoomInfo {
             num_unread_messages: room.num_unread_messages(),
             num_unread_mentions: room.num_unread_mentions(),
             display_name: display_name.ok(),
-            room_avatar: room.avatar_url(),
-            avatar_members: if room.avatar_url().is_none() && !room.is_space() {
+            avatar_members: if room_avatar.is_some() || room.is_space() {
+                Vec::new()
+            } else if !changes.members && let Some(old) = previous {
+                old.avatar_members.clone()
+            } else {
                 room_avatar_member_profiles(&room).await
-            } else { Vec::new() },
-            member_count: room.active_members_count(),
+            },
+            room_avatar,
+            member_count,
             canonical_alias: room.canonical_alias(),
             alt_aliases: room.alt_aliases(),
             inviter_info,
@@ -4790,13 +5751,7 @@ impl RoomListServiceRoomInfo {
         }
     }
 
-    async fn from_room_ref(
-        room: &matrix_sdk::Room,
-        current_user_id: &Option<OwnedUserId>,
-        fetch_power_levels: bool,
-    ) -> Self {
-        Self::from_room(room.clone(), current_user_id, fetch_power_levels).await
-    }
+
 }
 
 /// Aborts all handles in parallel, then awaits each so their Drop chain
@@ -4818,7 +5773,11 @@ async fn abort_and_await_handles(handles: &mut Vec<JoinHandle<()>>) {
 /// After starting the sync service, this also starts the main room list service loop
 /// and the main space service loop.
 async fn start_matrix_client_login_and_sync(rt: Handle) {
-    if let Err(error) = crate::accounts::refresh() {
+    let refresh_result = tokio::task::spawn_blocking(crate::accounts::refresh)
+        .await
+        .map_err(|error| anyhow!("accounts refresh worker failed: {error}"))
+        .and_then(|res| res);
+    if let Err(error) = &refresh_result {
         Cx::post_action(LoginAction::LoginFailure(format!("Could not load saved accounts: {error}")));
         // Never prune databases when discovery or migration failed.
     } else {
@@ -4840,21 +5799,31 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
 
     let most_recent_user_id = persistence::most_recent_user_id().await;
     log!("Most recent user ID: {most_recent_user_id:?}");
-    let cli_parse_result = Cli::try_parse();
-    let cli_has_valid_username_password = cli_parse_result.as_ref()
-        .is_ok_and(|cli| !cli.user_id.is_empty() && !cli.password.is_empty());
+    #[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
+    let cli_parse_result: Option<Cli> = None;
+    #[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
+    let cli_parse_result: Option<Cli> = Cli::try_parse().ok();
+    let cli_has_valid_username_password = cli_parse_result
+        .as_ref()
+        .is_some_and(|cli| !cli.user_id.is_empty() && !cli.password.is_empty());
     log!("CLI parsing succeeded? {}. CLI has valid UN+PW? {}",
-        cli_parse_result.as_ref().is_ok(),
+        cli_parse_result.is_some(),
         cli_has_valid_username_password,
     );
-    let wait_for_login = !cli_has_valid_username_password && (
-        most_recent_user_id.is_none()
-            || std::env::args().any(|arg| arg == "--login-screen" || arg == "--force-login")
-    );
+    #[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
+    let force_login_from_cli = false;
+    #[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
+    let force_login_from_cli = std::env::args()
+        .any(|arg| arg == "--login-screen" || arg == "--force-login");
+    let wait_for_login = !cli_has_valid_username_password
+        && (most_recent_user_id.is_none() || force_login_from_cli);
     log!("Waiting for login? {}", wait_for_login);
 
+    if wait_for_login && refresh_result.is_ok() && get_client().is_none() {
+        Cx::post_action(LoginAction::AccountPickerReady);
+    }
     let new_login_opt = if !wait_for_login {
-        let specified_username = cli_parse_result.as_ref().ok().and_then(|cli|
+        let specified_username = cli_parse_result.as_ref().and_then(|cli|
             username_to_full_user_id(
                 &cli.user_id,
                 cli.homeserver.as_deref(),
@@ -4889,7 +5858,7 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
                     Cx::post_action(LoginAction::LoginFailure(status_err.to_string()));
                 }
 
-                if cli_has_valid_username_password && let Ok(cli) = &cli_parse_result {
+                if cli_has_valid_username_password && let Some(cli) = &cli_parse_result {
                     log!("Attempting auto-login from CLI arguments as user '{}'...", cli.user_id);
                     Cx::post_action(LoginAction::CliAutoLogin {
                         user_id: cli.user_id.clone(),
@@ -4916,7 +5885,7 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
     } else {
         None
     };
-    let cli: Cli = cli_parse_result.unwrap_or(Cli::default());
+    let cli: Cli = cli_parse_result.unwrap_or_default();
     // `initial_client_opt` holds the client obtained from the session restore or CLI auto-login.
     // On subsequent iterations of the login loop (after a post-auth setup failure), it is `None`,
     // which causes the loop to wait for the user to submit a new manual login request.
@@ -4944,6 +5913,7 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
                                     return;
                                 }
                                 crate::account_session::open();
+                                if target.is_none() { Cx::post_action(LoginAction::AccountPickerReady); }
                                 ACCOUNT_CHANGING.store(false, Ordering::Release);
                                 if let Some(user) = target {
                                     match restore_previous_login(Some(user)).await {
@@ -4993,14 +5963,19 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
             error!("BUG: unexpectedly replaced an existing client when initializing the matrix client.");
         }
 
-        // Eagerly fetch the homeserver's supported versions such that it gets cached locally.
-        if let Err(e) = client.supported_versions().await {
-            warning!("Couldn't cache the homeserver's supported versions: {e:?}");
-        }
-
         // Track all async tasks so we can nicely clean them up with abort+await.
         // Generally anything that holds a reference to `Client` should be here.
         let mut subscriber_task_handles: Vec<JoinHandle<()>> = Vec::new();
+
+        // Warm the homeserver's supported-versions cache off the pre-SessionReady critical path.
+        {
+            let versions_client = client.clone();
+            subscriber_task_handles.push(crate::account_session::spawn(async move {
+                if let Err(e) = versions_client.supported_versions().await {
+                    warning!("Couldn't cache the homeserver's supported versions: {e:?}");
+                }
+            }));
+        }
 
         // Listen for changes to our verification status and incoming verification requests.
         subscriber_task_handles.push(add_verification_event_handlers_and_sync_client(client.clone()));
@@ -5022,11 +5997,13 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
             title: "Connecting".into(),
             status: "Setting up sync service...".into(),
         });
-        let sync_service = match SyncService::builder(client.clone())
-            .with_offline_mode()
-            .build()
-            .await
-        {
+        let (sync_service_res, app_state_res) = tokio::join!(
+            SyncService::builder(client.clone())
+                .with_offline_mode()
+                .build(),
+            load_app_state(&logged_in_user_id),
+        );
+        let sync_service = match sync_service_res {
             Ok(ss) => ss,
             Err(e) => {
                 error!("Failed to create SyncService: {e:?}");
@@ -5054,8 +6031,10 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
         // Start the new session watcher after clearing the old session's fence.
         // Its immediate check must neither exit on the old flag nor have a new
         // rejection cleared after it has synchronously retired native authority.
-        subscriber_task_handles.push(handle_session_changes(client.clone()));
-        let mut app_state = match load_app_state(&logged_in_user_id).await {
+        let session = crate::matrix_context::SessionPin::capture(&client)
+            .expect("logged-in SDK client has session metadata");
+        subscriber_task_handles.push(handle_session_changes(client.clone(), session.clone()));
+        let mut app_state = match app_state_res {
             Ok(state) => state.unwrap_or_default(),
             Err(error) => {
                 error!("Failed to restore app state: {error}");
@@ -5064,11 +6043,9 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
             }
         };
         app_state.retain_accessible_rooms(|id| client.get_room(id).map(|room| room.state()));
-        let session = crate::matrix_context::SessionPin::capture(&client)
-            .expect("logged-in SDK client has session metadata");
-        Cx::post_action(crate::app::SessionReady { session, app_state });
+        Cx::post_action(crate::app::SessionReady { session: session.clone(), app_state });
         subscriber_task_handles.push(handle_sync_indicator_subscriber(&sync_service));
-        subscriber_task_handles.push(handle_sync_service_state_subscriber(sync_service.state()));
+        subscriber_task_handles.push(handle_sync_service_state_subscriber(sync_service.state(), session));
 
         let room_list_service = sync_service.room_list_service();
         subscriber_task_handles.push(handle_profile_sync_recovery(
@@ -5229,6 +6206,7 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
                 return;
             }
             crate::account_session::open();
+            if target.is_none() { Cx::post_action(LoginAction::AccountPickerReady); }
             ACCOUNT_CHANGING.store(false, Ordering::Release);
             if let Some(user) = target {
                 match restore_previous_login(Some(user)).await {
@@ -5244,7 +6222,8 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
             if was_token_expired && !was_logout {
                 client.send_queue().set_enabled(false).await;
                 if let Some(service) = get_sync_service() { service.stop().await; }
-                if crate::hagency::backend::Service::stop_current().await.is_err() {
+                // Loss of SDK proof stops access. It does not withdraw device consent.
+                if crate::hagency::backend::Service::suspend_current().await.is_err() {
                     Cx::post_action(LoginAction::LoginFailure("Agent authorization cleanup needs recovery before signing in again.".into()));
                     return;
                 }
@@ -5258,12 +6237,15 @@ async fn start_matrix_client_login_and_sync(rt: Handle) {
                     return;
                 }
                 crate::account_session::open();
-                Cx::post_action(LoginAction::LoginFailure("This account's session expired. Sign in again or choose another saved account.".into()));
             }
             if was_token_expired && client.oauth().full_session().is_some() {
                 if let Some(user) = client.user_id() {
                     *OAUTH_REAUTH.lock().unwrap() = Some((client.homeserver().to_string(), user.to_owned()));
                 }
+            }
+            if was_token_expired && !was_logout {
+                Cx::post_action(LoginAction::AccountPickerReady);
+                Cx::post_action(LoginAction::LoginFailure("This account's session expired. Sign in again or choose another saved account.".into()));
             }
             if was_token_expired {
                 log!("Token expired; cleaning up session state and waiting for re-login.");
@@ -5355,8 +6337,54 @@ async fn room_list_service_loop(room_list_service: Arc<RoomListService>) -> Resu
     let mut subscribed_rooms: HashSet<OwnedRoomId, ConstHasher> = HashSet::default();
     let current_user_id = current_user_id();
 
+    // The previous session's rooms are still loaded if it ended without a full logout, e.g., an expired token.
+    ALL_JOINED_ROOMS.lock().unwrap().clear();
+    enqueue_rooms_list_update(RoomsListUpdate::ClearRooms);
+    enqueue_rooms_list_update(RoomsListUpdate::RoomOrderUpdate(VecDiff::Clear));
+
     pin_mut!(room_diff_stream);
-    while let Some(batch) = room_diff_stream.next().await {
+    let mut updates = room_list_service.client().subscribe_to_all_room_updates();
+    let mut fallback = tokio::time::interval(Duration::from_secs(2));
+    fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut cursor = 0usize;
+    loop {
+        // State and account data may arrive before or after a list diff, or
+        // without one. Apply them independently to the current indexed row.
+        let batch = tokio::select! {
+            batch = room_diff_stream.next() => match batch { Some(batch) => batch, None => break },
+            result = updates.recv() => {
+                match result {
+                    Ok(batch) => for (id, update) in &batch.joined {
+                        let changes = RoomMetadataChanges::from_update(update);
+                        if changes == RoomMetadataChanges::default() { continue; }
+                        let Some(index) = all_known_rooms.iter().position(|old| &old.room_id == id) else { continue };
+                        let old = &all_known_rooms[index];
+                        if old.state != RoomState::Joined || old.room.state() != old.state { continue; }
+                        let new = RoomListServiceRoomInfo::refresh(old.room.clone(), &current_user_id, true, Some(old), changes).await;
+                        update_room(old, &new, &room_list_service).await?;
+                        all_known_rooms.set(index, new);
+                    },
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        for old in all_known_rooms.iter_mut() { old.metadata_at = None; }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+                continue;
+            }
+            _ = fallback.tick() => {
+                // Bound fallback work even when many quiet rooms expire together.
+                if !all_known_rooms.is_empty() {
+                    cursor = (cursor + 1) % all_known_rooms.len();
+                    let old = &all_known_rooms[cursor];
+                    if old.state == RoomState::Joined && old.room.state() == old.state && !room_metadata_is_fresh(old.metadata_at, Instant::now()) {
+                        let new = RoomListServiceRoomInfo::from_room(old.room.clone(), &current_user_id, true).await;
+                        update_room(old, &new, &room_list_service).await?;
+                        all_known_rooms.set(cursor, new);
+                    }
+                }
+                continue;
+            }
+        };
         // A batch that moves a room removes it and inserts it again: the UI applies such a
         // batch at once, so the room never vanishes. Others (the first load) still stream in.
         let moves_rooms = batch.iter().any(|diff| matches!(diff,
@@ -5373,33 +6401,39 @@ async fn room_list_service_loop(room_list_service: Arc<RoomListService>) -> Resu
             match diff {
                 VectorDiff::Append { values: new_rooms }
                 | VectorDiff::Reset { values: new_rooms } => {
-                    // Append and Reset are identical, except for Reset first clears all rooms.
+                    // Append and Reset are identical, except that Reset replaces the list instead of adding to it.
                     let _num_new_rooms = new_rooms.len();
+                    let mut old_rooms: HashMap<OwnedRoomId, RoomListServiceRoomInfo, ConstHasher> = HashMap::default();
                     if is_reset {
                         if LOG_ROOM_LIST_DIFFS { log!("room_list: diff Reset, old length {}, new length {}", all_known_rooms.len(), new_rooms.len()); }
-                        // Iterate manually so we can know which rooms are being removed.
-                        while let Some(room) = all_known_rooms.pop_back() {
-                            remove_room(&room);
-                        }
-                        // ALL_JOINED_ROOMS should already be empty due to successive calls to `remove_room()`,
-                        // so this is just a sanity check.
-                        ALL_JOINED_ROOMS.lock().unwrap().clear();
-                        enqueue_rooms_list_update(RoomsListUpdate::ClearRooms);
-                        enqueue_rooms_list_update(RoomsListUpdate::RoomOrderUpdate(VecDiff::Clear));
+                        // The SDK sends the whole list again whenever we fall behind on its updates,
+                        // so most of these rooms are ones we already have, and those stay loaded.
+                        old_rooms.extend(
+                            std::mem::take(&mut all_known_rooms)
+                                .into_iter()
+                                .map(|room| (room.room_id.clone(), room)),
+                        );
                     } else {
                         if LOG_ROOM_LIST_DIFFS { log!("room_list: diff Append, old length {}, adding {} new items", all_known_rooms.len(), _num_new_rooms); }
                     }
 
-                    // Parallelize creating each room's RoomListServiceRoomInfo and adding that new room.
-                    // We combine `from_room` and `add_new_room` into a single async task per room.
+                    // Parallelize creating each room's RoomListServiceRoomInfo and adding/updating that room.
                     // We limit concurrency to ensure that the CPUs don't get flooded by a huge initial sync.
                     let new_room_infos: Vec<RoomListServiceRoomInfo> = stream::iter(
-                        new_rooms.into_iter().map(|room| async {
-                            let room_info = RoomListServiceRoomInfo::from_room(room.into_inner(), &current_user_id, false).await;
-                            if let Err(e) = add_new_room(&room_info, &room_list_service).await {
-                                error!("Failed to add new room: {:?} ({}); error: {:?}", room_info.display_name, room_info.room_id, e);
+                        new_rooms.into_iter().map(|room| {
+                            let old_room = old_rooms.remove(room.room_id());
+                            async {
+                                let room_info = RoomListServiceRoomInfo::from_room(room.into_inner(), &current_user_id, old_room.is_some()).await;
+                                let result = match old_room {
+                                    // We may have missed updates to a room we already have, so we check it for changes.
+                                    Some(old_room) => update_room(&old_room, &room_info, &room_list_service).await,
+                                    None => add_new_room(&room_info, &room_list_service).await,
+                                };
+                                if let Err(e) = result {
+                                    error!("Failed to add/update room: {:?} ({}); error: {:?}", room_info.display_name, room_info.room_id, e);
+                                }
+                                room_info
                             }
-                            room_info
                         })
                     ).buffered(*MAX_CONCURRENCY).collect().await;
 
@@ -5407,12 +6441,21 @@ async fn room_list_service_loop(room_list_service: Arc<RoomListService>) -> Resu
                     let room_ids = new_room_infos.iter()
                         .map(|r| r.room_id.clone())
                         .collect::<Vec<_>>();
-                    if !room_ids.is_empty() {
+                    if is_reset {
+                        // Any old rooms left over aren't in the new list.
+                        for room in old_rooms.values() {
+                            remove_room(room);
+                        }
+                        // Replacing the order in one update means the rooms list never sees an empty one.
+                        enqueue_rooms_list_update(RoomsListUpdate::RoomOrderUpdate(
+                            VecDiff::Reset { values: room_ids }
+                        ));
+                    } else if !room_ids.is_empty() {
                         enqueue_rooms_list_update(RoomsListUpdate::RoomOrderUpdate(
                             VecDiff::Append { values: room_ids }
                         ));
-                        all_known_rooms.extend(new_room_infos);
                     }
+                    all_known_rooms.extend(new_room_infos);
                 }
                 VectorDiff::Clear => {
                     if LOG_ROOM_LIST_DIFFS { log!("room_list: diff Clear"); }
@@ -5481,7 +6524,7 @@ async fn room_list_service_loop(room_list_service: Arc<RoomListService>) -> Resu
                 }
                 VectorDiff::Set { index, value: changed_room } => {
                     if LOG_ROOM_LIST_DIFFS { log!("room_list: diff Set at {index}"); }
-                    let changed_room = RoomListServiceRoomInfo::from_room(changed_room.into_inner(), &current_user_id, true).await;
+                    let changed_room = RoomListServiceRoomInfo::refresh(changed_room.into_inner(), &current_user_id, true, all_known_rooms.get(index), RoomMetadataChanges::default()).await;
                     if let Some(old_room) = all_known_rooms.get(index) {
                         update_room(old_room, &changed_room, &room_list_service).await?;
                     } else {
@@ -5576,7 +6619,7 @@ async fn optimize_remove_then_add_into_update(
             if LOG_ROOM_LIST_DIFFS {
                 log!("Optimizing {remove_diff:?} + Insert({insert_index}) into Update for room {}", room.room_id);
             }
-            let new_room = RoomListServiceRoomInfo::from_room_ref(new_room.deref(), current_user_id, true).await;
+            let new_room = RoomListServiceRoomInfo::refresh(new_room.deref().clone(), current_user_id, true, Some(room), RoomMetadataChanges::default()).await;
             update_room(room, &new_room, room_list_service).await?;
             // Send order update for the insert
             enqueue_rooms_list_update(RoomsListUpdate::RoomOrderUpdate(
@@ -5591,7 +6634,7 @@ async fn optimize_remove_then_add_into_update(
             if LOG_ROOM_LIST_DIFFS {
                 log!("Optimizing {remove_diff:?} + PushFront into Update for room {}", room.room_id);
             }
-            let new_room = RoomListServiceRoomInfo::from_room_ref(new_room.deref(), current_user_id, true).await;
+            let new_room = RoomListServiceRoomInfo::refresh(new_room.deref().clone(), current_user_id, true, Some(room), RoomMetadataChanges::default()).await;
             update_room(room, &new_room, room_list_service).await?;
             // Send order update for the push front
             enqueue_rooms_list_update(RoomsListUpdate::RoomOrderUpdate(
@@ -5606,7 +6649,7 @@ async fn optimize_remove_then_add_into_update(
             if LOG_ROOM_LIST_DIFFS {
                 log!("Optimizing {remove_diff:?} + PushBack into Update for room {}", room.room_id);
             }
-            let new_room = RoomListServiceRoomInfo::from_room_ref(new_room.deref(), current_user_id, true).await;
+            let new_room = RoomListServiceRoomInfo::refresh(new_room.deref().clone(), current_user_id, true, Some(room), RoomMetadataChanges::default()).await;
             update_room(room, &new_room, room_list_service).await?;
             // Send order update for the push back
             enqueue_rooms_list_update(RoomsListUpdate::RoomOrderUpdate(
@@ -5666,6 +6709,10 @@ async fn update_room(
                 }
                 RoomState::Invited => {
                     log!("update_room(): adding new Invited room: {:?} ({new_room_id})", new_room.display_name);
+                    // We can get re-invited without ever seeing that we left, so the joined room has to go first.
+                    if old_room.state == RoomState::Joined {
+                        remove_room(old_room);
+                    }
                     return add_new_room(new_room, room_list_service).await;
                 }
                 RoomState::Knocked => {
@@ -5906,6 +6953,7 @@ async fn add_new_room(
                 is_selected: false,
                 is_direct: new_room.is_direct,
                 is_space: new_room.is_space,
+                parent_space_names: Vec::new(),
             }));
             Cx::post_action(AppStateAction::RoomLoadedSuccessfully {
                 room_name_id,
@@ -5955,6 +7003,7 @@ async fn add_new_room(
         user_power_levels: new_room.user_power_levels,
         notification_mode: new_room.room.user_defined_notification_mode().await,
         latest,
+        times: Default::default(),
         tags: new_room.tags.clone().unwrap_or_default(),
         num_unread_messages: new_room.num_unread_messages,
         num_unread_mentions: new_room.num_unread_mentions,
@@ -5967,6 +7016,7 @@ async fn add_new_room(
         is_selected: false,
         is_direct: new_room.is_direct,
         is_tombstoned: new_room.is_tombstoned,
+        parent_space_names: Vec::new(),
     }));
 
     Cx::post_action(AppStateAction::RoomLoadedSuccessfully {
@@ -6088,18 +7138,45 @@ fn is_invalid_token_error(e: &sync_service::Error) -> bool {
 /// When the homeserver rejects the access token with a 401 `M_UNKNOWN_TOKEN` error
 /// (e.g., the token was revoked or expired), this emits a [`LoginAction::LoginFailure`]
 /// so the user is prompted to log in again.
-fn handle_session_changes(client: Client) -> JoinHandle<()> {
-    let epoch = crate::account_session::epoch();
+static APP_FOREGROUND: AtomicBool = AtomicBool::new(true);
+static SESSION_CHECK_WAKE: LazyLock<Notify> = LazyLock::new(Notify::new);
+
+/// Tracks whether the desktop app is currently in the foreground so background
+/// health loops (such as `handle_session_changes`) avoid unnecessary wakeups.
+pub(crate) fn set_app_foreground(foreground: bool) {
+    let was = APP_FOREGROUND.swap(foreground, Ordering::AcqRel);
+    if foreground && !was {
+        SESSION_CHECK_WAKE.notify_waiters();
+    }
+}
+
+fn handle_session_changes(client: Client, session: crate::matrix_context::SessionPin) -> JoinHandle<()> {
+    let epoch = session.epoch();
     let mut receiver = client.subscribe_to_session_changes();
     crate::account_session::spawn(async move {
-        let mut check = tokio::time::interval(Duration::from_secs(15));
-        check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        const HEALTHY_CHECK_INTERVAL: Duration = Duration::from_secs(120);
+        const UNAVAILABLE_CHECK_INTERVAL: Duration = Duration::from_secs(15);
         let mut unavailable = false;
+        let mut next_check = tokio::time::Instant::now() + HEALTHY_CHECK_INTERVAL;
         loop {
+            let sleep_fut = async {
+                if !unavailable && !APP_FOREGROUND.load(Ordering::Acquire) {
+                    // Healthy and backgrounded: stay asleep until foregrounded (or push event).
+                    SESSION_CHECK_WAKE.notified().await;
+                    return;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep_until(next_check) => {}
+                    _ = SESSION_CHECK_WAKE.notified() => {}
+                }
+            };
             let change = tokio::select! {
                 change = receiver.recv() => change,
-                _ = check.tick() => {
+                _ = sleep_fut => {
                     if TOKEN_EXPIRED.load(Ordering::Acquire) { break }
+                    if !unavailable && !APP_FOREGROUND.load(Ordering::Acquire) {
+                        continue;
+                    }
                     let _ = persistence::credential_state::retry_latest(&client, epoch).await;
                     let started = std::time::Instant::now();
                     match tokio::time::timeout(Duration::from_secs(8), client.whoami()).await {
@@ -6111,10 +7188,11 @@ fn handle_session_changes(client: Client) -> JoinHandle<()> {
                                     apply_sync_service_desired_state("Matrix authorization recovery").await;
                                 }
                             }
+                            next_check = tokio::time::Instant::now() + HEALTHY_CHECK_INTERVAL;
                         }
                         Ok(Err(error)) if crate::session_auth::http_requires_login(&error) => {
                             error!("Matrix authorization requires a new login (SDK refresh rejected).");
-                            mark_token_expired();
+                            if !mark_token_expired(&session) { break; }
                             Cx::post_action(LoginAction::LoginFailure("Your login session has expired. Please log in again.".into()));
                             break;
                         }
@@ -6123,6 +7201,7 @@ fn handle_session_changes(client: Client) -> JoinHandle<()> {
                                 warning!("Matrix authorization temporarily unavailable; will retry in 15s (elapsed_ms={})",started.elapsed().as_millis());
                             }
                             unavailable = true;
+                            next_check = tokio::time::Instant::now() + UNAVAILABLE_CHECK_INTERVAL;
                         }
                     }
                     continue;
@@ -6137,7 +7216,7 @@ fn handle_session_changes(client: Client) -> JoinHandle<()> {
                         "Your login token is no longer valid.\n\nPlease log in again."
                     };
                     error!("Session token is no longer valid (soft_logout: {soft_logout}). Prompting re-login.");
-                    mark_token_expired();
+                    if !mark_token_expired(&session) { break; }
                     Cx::post_action(LoginAction::LoginFailure(msg.to_string()));
                     // Only prompt once — the SDK will keep emitting UnknownToken
                     // for every rejected request, but one re-login prompt suffices.
@@ -6220,7 +7299,7 @@ fn handle_send_queue_subscriber(client: Client) -> JoinHandle<()> {
                 // The cards and the notice follow the copies of messages
                 // sent again as they wait in a queue and leave it.
                 res = updates.recv() => match res.inspect(|SendQueueUpdate { room_id, update }| if note_copies_in(room_id, update) {
-                    Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged);
+                    Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged(crate::hagency::CardChange::room(room_id.as_str())));
                 }) {
                     Ok(SendQueueUpdate { room_id, update }) => match update {
                         RoomSendQueueUpdate::NewLocalEvent(echo) => {
@@ -6365,10 +7444,14 @@ async fn cancel_hidden_failed_sends(echoes: Vec<LocalEcho>) {
     }
 }
 
-fn handle_sync_service_state_subscriber(mut subscriber: Subscriber<sync_service::State>) -> JoinHandle<()> {
+fn handle_sync_service_state_subscriber(
+    mut subscriber: Subscriber<sync_service::State>,
+    session: crate::matrix_context::SessionPin,
+) -> JoinHandle<()> {
     log!("Initial sync service state is {:?}", subscriber.get());
     crate::account_session::spawn(async move {
         while let Some(state) = subscriber.next().await {
+            if !session.matches_session() { break; }
             log!("Received a sync service state update: {state:?}");
             match state {
                 sync_service::State::Error(e) => {
@@ -6382,7 +7465,7 @@ fn handle_sync_service_state_subscriber(mut subscriber: Subscriber<sync_service:
                         // Setting TOKEN_EXPIRED signals the main monitoring loop to
                         // tear down the current session and wait for re-login.
                         error!("Sync service stopped due to invalid/expired access token: {e}.");
-                        mark_token_expired();
+                        if !mark_token_expired(&session) { break; }
                         if let Some(ss) = get_sync_service() {
                             ss.stop().await;
                             SYNC_SERVICE_ASSUMED_RUNNING.store(false, Ordering::Release);
@@ -6433,16 +7516,33 @@ fn handle_sync_indicator_subscriber(sync_service: &SyncService) -> JoinHandle<()
             SYNC_INDICATOR_DELAY,
             SYNC_INDICATOR_HIDE_DELAY
         );
+    let mut state_stream = sync_service.state();
 
     crate::account_session::spawn(async move {
-       let mut sync_indicator_stream = std::pin::pin!(sync_indicator_stream);
+        let mut sync_indicator_stream = std::pin::pin!(sync_indicator_stream);
+        let mut last_is_syncing: Option<bool> = None;
 
-        while let Some(indicator) = sync_indicator_stream.next().await {
-            let is_syncing = match indicator {
-                SyncIndicator::Show => true,
-                SyncIndicator::Hide => false,
-            };
-            Cx::post_action(RoomsListHeaderAction::SetSyncStatus(is_syncing));
+        loop {
+            tokio::select! {
+                indicator = sync_indicator_stream.next() => {
+                    let Some(indicator) = indicator else { break };
+                    let is_syncing = match indicator {
+                        SyncIndicator::Show => true,
+                        SyncIndicator::Hide => false,
+                    };
+                    if last_is_syncing == Some(is_syncing) {
+                        continue;
+                    }
+                    last_is_syncing = Some(is_syncing);
+                    Cx::post_action(RoomsListHeaderAction::SetSyncStatus(is_syncing));
+                }
+                state = state_stream.next() => {
+                    let Some(state) = state else { break };
+                    if matches!(state, matrix_sdk_ui::sync_service::State::Offline) {
+                        last_is_syncing = None;
+                    }
+                }
+            }
         }
     })
 }
@@ -6938,7 +8038,7 @@ async fn send_single_attachment(
         });
         SignalToUI::set_ui_signal();
 
-        if let Some(max_size) = exceeds_upload_limit(upload.file_data.size, &timeline_kind).await {
+        if let Some(max_size) = exceeds_upload_limit(&timeline.room().client(), upload.file_data.size, &timeline_kind).await {
             let error = format!(
                 "file size of ({}) exceeds the homeserver's {} limit.",
                 utils::format_decimal_file_size(upload.file_data.size),
@@ -7111,7 +8211,11 @@ async fn send_single_attachment(
         let update = match queue_updates.recv().await {
             Ok(update) => update,
             Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(broadcast::error::RecvError::Closed) => return false,
+            Err(broadcast::error::RecvError::Closed) => {
+                let _ = sender.send(TimelineUpdate::FileUploadComplete { upload_id });
+                SignalToUI::set_ui_signal();
+                return false;
+            }
         };
         match update {
             RoomSendQueueUpdate::MediaUpload {
@@ -7150,15 +8254,107 @@ async fn send_single_attachment(
     }
 }
 
+/// Exercise the real SDK queue without sending media to a server. Inspect
+/// each serialized local echo, then cancel it before the queue is enabled.
+#[cfg(test)]
+#[tokio::test]
+async fn picked_upload_queues_matrix_media_types_and_cancels_cleanly() {
+    use crate::shared::file_upload_modal::{load_file_metadata, next_file_upload_attempt_id};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{method, path_regex}};
+
+    let server = MockServer::start().await;
+    let (client, room) =
+        crate::room_encryption::tests::recorded_unencrypted(&server, "!picker:example.org").await;
+    Mock::given(method("GET")).and(path_regex(".*/state/m.room.encryption/?$"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "errcode": "M_NOT_FOUND", "error": "No encryption state"
+        }))).mount(&server).await;
+    Mock::given(method("GET")).and(path_regex(".*/config$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "m.upload.size": 1000000
+        }))).mount(&server).await;
+    client.send_queue().set_enabled(false).await;
+    let timeline = Arc::new(room.timeline_builder().build().await.unwrap());
+    let mut png = std::io::Cursor::new(Vec::new());
+    ::image::RgbaImage::new(3, 2).write_to(&mut png, ::image::ImageFormat::Png).unwrap();
+    for (name, bytes, mime, msgtype) in [
+        ("photo", png.get_ref().as_slice(), "image/png", "m.image"),
+        ("clip", &b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom"[..], "video/mp4", "m.video"),
+        ("资料.pdf", &b"%PDF-1.4"[..], "application/pdf", "m.file"),
+    ] {
+        let source = robius_file_picker::LocalFile::from_bytes(name, Some("application/octet-stream"), bytes).unwrap();
+        let path = source.path().to_owned();
+        let (mut file_data, _) = load_file_metadata(crate::account_session::epoch(), source).unwrap();
+        file_data.caption = Some("caption".into());
+        let upload = AttachmentUpload {
+            timeline_kind: TimelineKind::MainRoom { room_id: room.room_id().to_owned() },
+            file_data,
+            in_reply_to: None,
+            #[cfg(feature = "tsp")]
+            sign_with_tsp: false,
+        };
+        let (sender, receiver) = crate::timeline_updates::channel();
+        // Simulate a temporary read failure. The retry in the UI owns the
+        // last LocalFile reference and must keep its private directory alive.
+        let upload = if msgtype == "m.file" {
+            std::fs::remove_file(&path).unwrap();
+            let failed_id = next_file_upload_attempt_id();
+            assert!(!send_single_attachment(&timeline, &sender, failed_id, upload, false).await);
+            assert!(matches!(receiver.try_recv(), Ok(TimelineUpdate::FileUploadStarted {
+                upload_id, ..
+            }) if upload_id == failed_id));
+            let Ok(TimelineUpdate::FileUploadError {
+                upload_id, retryable_upload: Some(retry), ..
+            }) = receiver.try_recv() else {
+                panic!("read failure must retain the original upload for retry");
+            };
+            assert_eq!(upload_id, failed_id);
+            assert_eq!(retry.file_data.path(), path);
+            std::fs::write(&path, bytes).unwrap();
+            retry
+        } else {
+            upload
+        };
+        let upload_id = next_file_upload_attempt_id();
+        let (_, mut updates) = room.send_queue().subscribe().await.unwrap();
+        let cancel = async {
+            let RoomSendQueueUpdate::NewLocalEvent(echo) = updates.recv().await.unwrap() else {
+                panic!("expected a local media echo");
+            };
+            let LocalEchoContent::Event { serialized_event, send_handle, .. } = echo.content else {
+                panic!("expected a queued event");
+            };
+            let content: serde_json::Value = serde_json::from_str(serialized_event.raw().0.json().get()).unwrap();
+            assert_eq!(content["msgtype"], msgtype);
+            assert_eq!(content["filename"], name);
+            assert_eq!(content["body"], "caption");
+            assert_eq!(content["info"]["mimetype"], mime);
+            assert_eq!(content["info"]["size"], bytes.len());
+            assert!(send_handle.abort().await.unwrap());
+            echo.transaction_id
+        };
+        let send = send_single_attachment(&timeline, &sender, upload_id, upload, false);
+        let (sent, txn) = tokio::time::timeout(Duration::from_secs(30), futures_util::future::join(send, cancel))
+            .await.expect("queue cancellation must wake the upload watcher");
+        assert!(!sent);
+        assert!(matches!(receiver.try_recv(), Ok(TimelineUpdate::FileUploadStarted {
+            upload_id: id, file_name, ..
+        }) if id == upload_id && file_name == name));
+        assert!(matches!(receiver.try_recv(), Ok(TimelineUpdate::FileUploadQueuing {
+            upload_id: id, transaction_id
+        }) if id == upload_id && transaction_id == txn));
+        assert!(matches!(receiver.try_recv(), Ok(TimelineUpdate::FileUploadComplete {
+            upload_id: id
+        }) if id == upload_id));
+        assert!(!path.exists());
+    }
+}
+
 /// Returns the homeserver's max upload size if `size` exceeds it.
 ///
 /// Returns `None` if the file fits, or if we couldn't determine the limit,
 /// in which case we let the homeserver be the judge.
-async fn exceeds_upload_limit(size: u64, context: impl std::fmt::Display) -> Option<u64> {
-    let Some(client) = get_client() else {
-        warning!("Could not fetch homeserver max upload size for {context}: client unavailable; continuing without a local size-limit check.");
-        return None;
-    };
+async fn exceeds_upload_limit(client: &Client, size: u64, context: impl std::fmt::Display) -> Option<u64> {
     let max_upload_size = match client.load_or_fetch_max_upload_size().await {
         Ok(max_upload_size) => max_upload_size,
         Err(e) => {
@@ -7268,12 +8464,372 @@ pub struct BackwardsPaginateUntilEventRequest {
     pub current_tl_len: usize,
 }
 
+/// Display-frame coalescing window (60 Hz = 16 ms) for rapid streaming edits
+/// and bursty sync diffs in a single active timeline subscriber.
+const TIMELINE_FRAME_COALESCE_WINDOW: Duration = Duration::from_millis(16);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CoalescedRange {
+    changed_indices: std::ops::Range<usize>,
+    clear_cache: bool,
+    is_append: bool,
+}
+
+impl CoalescedRange {
+    fn merge(&mut self, other: Self) {
+        self.changed_indices = if self.changed_indices.is_empty() {
+            other.changed_indices
+        } else if other.changed_indices.is_empty() {
+            self.changed_indices.clone()
+        } else {
+            min(self.changed_indices.start, other.changed_indices.start)
+                ..max(self.changed_indices.end, other.changed_indices.end)
+        };
+        self.clear_cache |= other.clear_cache;
+        self.is_append |= other.is_append;
+    }
+}
+
+/// Leading + trailing 16 ms frame-aligned coalescer for timeline snapshots.
+/// - Leading edge (`0 ms` delay): emits immediately when idle (`>= 16 ms` since
+///   the previous emit) or on urgent/structural transitions (user send local
+///   echo, pagination, resets, index shifts, target-event jumps).
+/// - Trailing edge (`16 ms` window): merges rapid streaming `VectorDiff::Set`
+///   edits or sync bursts without cloning `timeline_items` or waking the UI
+///   between frames, then flushes the single latest snapshot at `next_flush_at`.
+#[derive(Default)]
+struct TimelineFrameCoalescer {
+    next_flush_at: Option<Instant>,
+    pending: Option<CoalescedRange>,
+}
+
+impl TimelineFrameCoalescer {
+    fn on_update(
+        &mut self,
+        now: Instant,
+        range: CoalescedRange,
+        immediate: bool,
+    ) -> Option<CoalescedRange> {
+        match &mut self.pending {
+            Some(existing) => existing.merge(range),
+            None => self.pending = Some(range),
+        }
+        let window_elapsed = self.next_flush_at.is_none_or(|deadline| now >= deadline);
+        if immediate || window_elapsed {
+            self.next_flush_at = Some(now + TIMELINE_FRAME_COALESCE_WINDOW);
+            return self.pending.take();
+        }
+        None
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn flush_deadline(&self) -> Option<Instant> {
+        self.pending.as_ref().and(self.next_flush_at)
+    }
+
+    fn flush_due(&mut self, now: Instant) -> Option<CoalescedRange> {
+        if self.pending.is_some() && self.next_flush_at.is_none_or(|deadline| now >= deadline) {
+            self.next_flush_at = Some(now + TIMELINE_FRAME_COALESCE_WINDOW);
+            return self.pending.take();
+        }
+        None
+    }
+
+    fn flush_now(&mut self, now: Instant) -> Option<CoalescedRange> {
+        if self.pending.is_some() {
+            self.next_flush_at = Some(now + TIMELINE_FRAME_COALESCE_WINDOW);
+            return self.pending.take();
+        }
+        None
+    }
+
+    fn take_pending(&mut self) -> Option<CoalescedRange> {
+        self.pending.take()
+    }
+
+    fn note_emitted(&mut self, now: Instant) {
+        self.pending = None;
+        self.next_flush_at = Some(now + TIMELINE_FRAME_COALESCE_WINDOW);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn timeline_frame_coalescer_preserves_leading_edge_and_16ms_trailing_flush() {
+    let mut coalescer = TimelineFrameCoalescer::default();
+    let start = Instant::now();
+    // Leading edge: immediate 0ms emit when idle.
+    let first = coalescer.on_update(
+        start,
+        CoalescedRange {
+            changed_indices: 5..6,
+            clear_cache: false,
+            is_append: false,
+        },
+        false,
+    );
+    assert_eq!(
+        first,
+        Some(CoalescedRange {
+            changed_indices: 5..6,
+            clear_cache: false,
+            is_append: false,
+        })
+    );
+    assert!(!coalescer.has_pending());
+
+    // 50 rapid streaming edits inside a 10ms window coalesce with zero intermediate emits.
+    for i in 1..=50u64 {
+        let t = start + Duration::from_micros(i * 200);
+        let emitted = coalescer.on_update(
+            t,
+            CoalescedRange {
+                changed_indices: 5..6,
+                clear_cache: false,
+                is_append: i == 25,
+            },
+            false,
+        );
+        assert!(emitted.is_none(), "edit {i} must coalesce within 16ms frame");
+        assert!(coalescer.has_pending());
+        assert_eq!(
+            coalescer.flush_deadline(),
+            Some(start + TIMELINE_FRAME_COALESCE_WINDOW)
+        );
+    }
+    // Trailing edge flushes once at 16ms carrying merged metadata.
+    assert!(coalescer.flush_due(start + Duration::from_millis(15)).is_none());
+    let trailing = coalescer
+        .flush_due(start + TIMELINE_FRAME_COALESCE_WINDOW)
+        .expect("trailing flush must fire at 16ms");
+    assert_eq!(trailing.changed_indices, 5..6);
+    assert!(trailing.is_append);
+    assert!(!coalescer.has_pending());
+
+    // Urgent structural/user update flushes immediately even inside the 16ms window.
+    assert!(
+        coalescer
+            .on_update(
+                start + Duration::from_millis(18),
+                CoalescedRange {
+                    changed_indices: 5..6,
+                    clear_cache: false,
+                    is_append: false,
+                },
+                false,
+            )
+            .is_none()
+    );
+    let urgent = coalescer
+        .on_update(
+            start + Duration::from_millis(20),
+            CoalescedRange {
+                changed_indices: 6..7,
+                clear_cache: true,
+                is_append: true,
+            },
+            true,
+        )
+        .expect("urgent update must flush immediately");
+    assert_eq!(urgent.changed_indices, 5..7);
+    assert!(urgent.clear_cache && urgent.is_append);
+    assert!(!coalescer.has_pending());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn timeline_frame_coalescer_burst_benchmark_collapses_50_edits_with_sub_ms_lead() {
+    use tokio::sync::mpsc;
+
+    async fn run_coalesced_burst(
+        edits: usize,
+        tail_hold: Duration,
+    ) -> (Duration, Duration, usize, Vec<usize>) {
+        let (tx, mut rx) = mpsc::unbounded_channel::<usize>();
+        let mut coalescer = TimelineFrameCoalescer::default();
+        let mut emitted_versions: Vec<usize> = Vec::new();
+
+        let lead_start = Instant::now();
+        tx.send(1).unwrap();
+        let mut latest_version = rx.recv().await.unwrap();
+        if coalescer
+            .on_update(
+                Instant::now(),
+                CoalescedRange {
+                    changed_indices: 0..1,
+                    clear_cache: false,
+                    is_append: false,
+                },
+                false,
+            )
+            .is_some()
+        {
+            emitted_versions.push(latest_version);
+        }
+        let lead_elapsed = lead_start.elapsed();
+
+        let producer = tokio::spawn(async move {
+            for v in 2..=edits {
+                let _ = tx.send(v);
+                if v % 10 == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            tokio::time::sleep(tail_hold).await;
+        });
+
+        let burst_start = Instant::now();
+        let mut trailing_flushes = 0usize;
+        loop {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(coalescer.flush_deadline().unwrap_or_else(Instant::now)),
+                    if coalescer.has_pending() =>
+                {
+                    if coalescer.flush_due(Instant::now()).is_some() {
+                        trailing_flushes += 1;
+                        emitted_versions.push(latest_version);
+                    }
+                }
+                maybe_v = rx.recv() => {
+                    match maybe_v {
+                        Some(v) => {
+                            latest_version = v;
+                            if coalescer
+                                .on_update(
+                                    Instant::now(),
+                                    CoalescedRange {
+                                        changed_indices: 0..1,
+                                        clear_cache: false,
+                                        is_append: false,
+                                    },
+                                    false,
+                                )
+                                .is_some()
+                            {
+                                emitted_versions.push(latest_version);
+                            }
+                        }
+                        None => {
+                            if coalescer.flush_now(Instant::now()).is_some() {
+                                emitted_versions.push(latest_version);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        producer.await.unwrap();
+        (lead_elapsed, burst_start.elapsed(), trailing_flushes, emitted_versions)
+    }
+
+    // Warm up lazy JIT codegen for every branch (`yield_now`, `select!`, `sleep_until`, `sleep`).
+    let _ = run_coalesced_burst(12, Duration::from_millis(20)).await;
+
+    // Measured run: 50 edits arriving within < 10ms, stream kept open across the 16ms frame boundary.
+    let (lead_elapsed, burst_elapsed, trailing_flushes, emitted_versions) =
+        run_coalesced_burst(50, Duration::from_millis(25)).await;
+
+    eprintln!(
+        "BENCH timeline_16ms_coalescer: 50 edits -> {} UI updates ({}x reduction, trailing_flushes={}, lead={}us, total={}ms, versions={:?})",
+        emitted_versions.len(),
+        50 / emitted_versions.len().max(1),
+        trailing_flushes,
+        lead_elapsed.as_micros(),
+        burst_elapsed.as_millis(),
+        emitted_versions
+    );
+    assert_eq!(emitted_versions.first().copied(), Some(1));
+    assert!(
+        lead_elapsed < Duration::from_millis(1),
+        "leading edge should emit in < 1 ms without waiting for frame timer: {lead_elapsed:?}"
+    );
+    assert!(
+        emitted_versions.len() <= 2,
+        "50-edit 10ms burst must collapse into <= 2 UI updates, got {:?}",
+        emitted_versions
+    );
+    assert!(
+        trailing_flushes >= 1,
+        "trailing sleep_until timer must deliver the final coalesced state while stream stays open"
+    );
+    assert_eq!(
+        emitted_versions.last().copied(),
+        Some(50),
+        "final trailing edit must never be dropped"
+    );
+}
+
 /// Whether to enable verbose logging of all timeline diff updates.
 const LOG_TIMELINE_DIFFS: bool = cfg!(feature = "log_timeline_diffs");
 /// Whether to enable verbose logging of all room list service diff updates.
 const LOG_ROOM_LIST_DIFFS: bool = cfg!(feature = "log_room_list_diffs");
+fn decrypted_range<'a>(
+    rows: impl Iterator<Item = [Option<&'a EventId>; 3]>,
+    resolved: &std::collections::BTreeSet<OwnedEventId>,
+) -> Option<std::ops::Range<usize>> {
+    let mut hits = rows
+        .enumerate()
+        .filter_map(|(i, ids)| ids.into_iter().flatten().any(|id| resolved.contains(id)).then_some(i));
+    let first = hits.next()?;
+    Some(first..hits.last().unwrap_or(first) + 1)
+}
+
+#[cfg(test)]
+#[test]
+fn late_decryption_targets_only_current_rows_after_shifts() {
+    let a = ruma::event_id!("$a");
+    let b = ruma::event_id!("$b");
+    let other = ruma::event_id!("$other");
+    let mut resolved = std::collections::BTreeSet::from([a.to_owned()]);
+    let rows = [
+        [None, None, None],
+        [Some(other), None, None],
+        [Some(a), None, None],
+        [None, None, None],
+        [Some(b), None, None],
+        [Some(other), None, None],
+    ];
+    assert_eq!(decrypted_range(rows.into_iter(), &resolved), Some(2..3));
+    resolved.insert(b.to_owned());
+    assert_eq!(decrypted_range(rows.into_iter(), &resolved), Some(2..5));
+    assert_eq!(decrypted_range(rows[3..].iter().copied(), &resolved), Some(1..2));
+    assert_eq!(decrypted_range(rows[..2].iter().copied(), &resolved), None);
+}
+
+#[cfg(test)]
+#[test]
+fn late_decryption_includes_edits_and_reply_previews() {
+    let orig = ruma::event_id!("$orig");
+    let edit = ruma::event_id!("$edit");
+    let reply = ruma::event_id!("$reply");
+    let other = ruma::event_id!("$other");
+    let out_of_window = ruma::event_id!("$older");
+
+    let rows = [
+        [Some(other), None, None],
+        [Some(orig), None, None],
+        [Some(other), Some(edit), None],
+        [Some(reply), None, Some(orig)],
+        [Some(other), None, Some(out_of_window)],
+    ];
+
+    let resolved_orig = std::collections::BTreeSet::from([orig.to_owned()]);
+    assert_eq!(decrypted_range(rows.into_iter(), &resolved_orig), Some(1..4));
+
+    let resolved_edit = std::collections::BTreeSet::from([edit.to_owned()]);
+    assert_eq!(decrypted_range(rows.into_iter(), &resolved_edit), Some(2..3));
+
+    let resolved_older = std::collections::BTreeSet::from([out_of_window.to_owned()]);
+    assert_eq!(decrypted_range(rows.into_iter(), &resolved_older), Some(4..5));
+}
+
 /// How long to wait after the event cache reports late-decrypted events in a room
-/// before sending that room's timeline a full refresh.
+/// before refreshing the affected range in each timeline.
 ///
 /// The redecryptor sends its report right after it updates the event cache,
 /// but the timeline applies that update in its own task, so we give it a moment
@@ -7320,7 +8876,7 @@ async fn timeline_subscriber_handler(
     log!("Received initial timeline update of {} items for room {room_id}, thread {thread_root_event_id:?}.", timeline_items.len());
 
     #[cfg(feature = "agent_chat")]
-    for event in timeline_items.iter().filter_map(|item| item.as_event()) {crate::agent_chat::approval_runtime::ingest(&timeline.room().client(), &room_id, event);}
+    crate::agent_chat::approval_runtime::ingest_batch(&timeline.room().client(), &room_id, timeline_items.iter().filter_map(|item| item.as_event()));
     // Copies of messages sent again that the timeline already holds (sent
     // from another device, or before a restart) and that still wait in the
     // room's send queue: their first messages are not offered again. Read
@@ -7346,11 +8902,12 @@ async fn timeline_subscriber_handler(
     // Whether any update changes have arrived since this timeline was last closed,
     // meaning that we need to send an cumulative update when the timeline gets re-opened.
     let mut has_unsent_changes = false;
+    let mut deferred_decryption: Option<std::ops::Range<usize>> = None;
     // The latest upload progress that was sent to the UI: `(item index, percent)`.
     let mut latest_progress_update: Option<(usize, usize)> = None;
     // Safety net for events whose room key arrived after the event itself:
     // when the event cache reports that it decrypted events in this room,
-    // we send the UI a full refresh of this timeline (after a short delay),
+    // we invalidate the matching rows in this timeline after a short delay,
     // so that the UI cannot keep showing a stale UTD placeholder or a pre-edit body.
     let client = timeline.room().client();
     let event_cache = crate::sliding_sync::event_cache(&client);
@@ -7358,6 +8915,9 @@ async fn timeline_subscriber_handler(
     pin_mut!(decryption_reports);
     // When to send the pending late-decryption refresh, if one is pending.
     let mut late_decryption_refresh_at: Option<Instant> = None;
+    let mut late_decrypted = std::collections::BTreeSet::<OwnedEventId>::new();
+    let mut coalescer = TimelineFrameCoalescer::default();
+    let mut event_id_tracker = TimelineEventIdTracker::from_items(&timeline_items);
 
     loop { tokio::select! {
         // we should check for new requests before handling new timeline updates,
@@ -7377,16 +8937,25 @@ async fn timeline_subscriber_handler(
                 (req.is_timeline_open, details)
             };
 
+            // On close, fold any coalesced trailing update into `has_unsent_changes`
+            // so the frame timer stops until the timeline is reopened.
+            if !now_open && is_timeline_open && coalescer.take_pending().is_some() {
+                has_unsent_changes = true;
+            }
             // On reopen, send one catch-up snapshot, but only if something actually
             // changed while closed (otherwise the UI already has the current items).
-            if now_open && !is_timeline_open && has_unsent_changes {
-                let len = timeline_items.len();
+            if now_open && !is_timeline_open && (has_unsent_changes || deferred_decryption.is_some()) {
+                let changed_indices = match deferred_decryption.take() {
+                    Some(range) if !has_unsent_changes => range,
+                    _ => 0..timeline_items.len(),
+                };
                 if timeline_update_sender.send(TimelineUpdate::NewItems {
                     new_items: timeline_items.clone(),
-                    changed_indices: 0..len,
-                    clear_cache: true,
+                    changed_indices,
+                    clear_cache: has_unsent_changes,
                     is_append: false,
                 }).is_ok() {
+                    coalescer.note_emitted(Instant::now());
                     SignalToUI::set_ui_signal();
                 }
                 has_unsent_changes = false;
@@ -7454,6 +9023,101 @@ async fn timeline_subscriber_handler(
             }
         }
 
+        // Flush any trailing coalesced streaming/burst update at the end of the 16ms frame.
+        // Higher priority than a perpetually ready SDK stream so bursts never starve the UI.
+        _ = tokio::time::sleep_until(coalescer.flush_deadline().unwrap_or_else(Instant::now)),
+            if coalescer.has_pending() =>
+        {
+            if let Some(coalesced) = coalescer.flush_due(Instant::now()) {
+                if is_timeline_open {
+                    if timeline_update_sender.send(TimelineUpdate::NewItems {
+                        new_items: timeline_items.clone(),
+                        changed_indices: coalesced.changed_indices,
+                        clear_cache: coalesced.clear_cache,
+                        is_append: coalesced.is_append,
+                    }).is_err() {
+                        log!("Timeline for room {room_id}, thread {thread_root_event_id:?} was closed \
+                            or recreated; ending this subscriber task.");
+                        return;
+                    }
+                    SignalToUI::set_ui_signal();
+                } else {
+                    has_unsent_changes = true;
+                }
+            }
+        }
+
+        // Resolve indices at delivery time, after any intervening pagination.
+        _ = tokio::time::sleep_until(late_decryption_refresh_at.unwrap_or_else(Instant::now)),
+            if late_decryption_refresh_at.is_some() =>
+        {
+            late_decryption_refresh_at = None;
+            let resolved = std::mem::take(&mut late_decrypted);
+            let Some(changed_indices) = decrypted_range(
+                timeline_items.iter().map(|item| {
+                    let Some(event) = item.as_event() else { return [None; 3]; };
+                    // An edit is folded into the original row by the SDK.
+                    let edit: Option<&EventId> = event.latest_edit_json()
+                        .and_then(|raw| raw.get_field::<OwnedEventId>("event_id").ok().flatten())
+                        .and_then(|id| resolved.get(&id))
+                        .map(|hit| hit.deref());
+                    // A reply preview caches the quoted event's body or UTD placeholder.
+                    let reply: Option<&EventId> = match event.content() {
+                        TimelineItemContent::MsgLike(msg) => {
+                            msg.in_reply_to.as_ref().map(|reply| reply.event_id.deref())
+                        }
+                        _ => None,
+                    };
+                    [event.event_id(), edit, reply]
+                }),
+                &resolved,
+            ) else { continue };
+            if is_timeline_open {
+                let merged = coalescer.on_update(
+                    Instant::now(),
+                    CoalescedRange {
+                        changed_indices,
+                        clear_cache: false,
+                        is_append: false,
+                    },
+                    true,
+                );
+                if let Some(coalesced) = merged {
+                    if timeline_update_sender.send(TimelineUpdate::NewItems {
+                        new_items: timeline_items.clone(),
+                        changed_indices: coalesced.changed_indices,
+                        clear_cache: coalesced.clear_cache,
+                        is_append: coalesced.is_append,
+                    }).is_err() {
+                        log!("Timeline for room {room_id}, thread {thread_root_event_id:?} was closed \
+                            or recreated; ending this subscriber task.");
+                        return;
+                    }
+                    SignalToUI::set_ui_signal();
+                }
+            } else if !has_unsent_changes {
+                // Any actual SDK diff while closed supersedes this stable-index range.
+                deferred_decryption = Some(match deferred_decryption.take() {
+                    Some(old) => min(old.start, changed_indices.start)..max(old.end, changed_indices.end),
+                    None => changed_indices,
+                });
+            }
+        }
+
+        // The event cache decrypted events whose room key arrived late.
+        // Only reports for this timeline's room schedule a refresh; a refresh that is
+        // already pending is not pushed back, so a burst of reports yields one refresh.
+        Some(report) = decryption_reports.next() => {
+            if let Ok(RedecryptorReport::ResolvedUtds { room_id: report_room_id, events }) = report
+                && report_room_id == room_id
+                && !events.is_empty()
+            {
+                if LOG_TIMELINE_DIFFS { log!("timeline_subscriber: room {room_id}, thread {thread_root_event_id:?} late-decrypted {} events; scheduling a range refresh.", events.len()); }
+                late_decrypted.extend(events);
+                late_decryption_refresh_at.get_or_insert_with(|| Instant::now() + LATE_DECRYPTION_REFRESH_DELAY);
+            }
+        }
+
         // Handle updates to the actual timeline content.
         batch_opt = subscriber.next() => {
             let Some(batch) = batch_opt else { break };
@@ -7467,17 +9131,31 @@ async fn timeline_subscriber_handler(
             // the (index, percent) of the last upload progress tick in this batch
             let mut latest_progress_updates = None;
             let mut num_progress_updates = 0;
-            // How many items were pushed at the front (back pagination).
-            let mut num_pushed_front = 0;
+            let mut delta_range = DeltaRangeTracker::default();
+            let mut removed_event_ids: Vec<String> = Vec::new();
 
+            let mut urgent = target_event_id.is_some();
+            let local = |item: &Arc<TimelineItem>| item.as_event().is_some_and(|event| event.is_local_echo());
             for diff in batch {
+                urgent |= match &diff {
+                    VectorDiff::Set { index, value } => local(value) || timeline_items.get(*index).is_some_and(local),
+                    VectorDiff::PushBack { value } => local(value),
+                    VectorDiff::Append { values } => values.iter().any(local),
+                    // Includes pagination, resets and index shifts.
+                    _ => true,
+                };
                 num_updates += 1;
                 match diff {
                     VectorDiff::Append { values } => {
                         let _values_len = values.len();
-                        index_of_first_change = min(index_of_first_change, timeline_items.len());
+                        let old_len = timeline_items.len();
+                        for value in values.iter() {
+                            event_id_tracker.add_item(value);
+                        }
+                        index_of_first_change = min(index_of_first_change, old_len);
                         timeline_items.extend(values);
                         index_of_last_change = max(index_of_last_change, timeline_items.len());
+                        delta_range.note_append(old_len, timeline_items.len());
                         if LOG_TIMELINE_DIFFS { log!("timeline_subscriber: room {room_id}, thread {thread_root_event_id:?} diff Append {_values_len}. Changes: {index_of_first_change}..{index_of_last_change}"); }
                         is_append = true;
                     }
@@ -7485,6 +9163,8 @@ async fn timeline_subscriber_handler(
                         if LOG_TIMELINE_DIFFS { log!("timeline_subscriber: room {room_id}, thread {thread_root_event_id:?} diff Clear"); }
                         clear_cache = true;
                         timeline_items.clear();
+                        event_id_tracker.clear();
+                        delta_range.note_full_rescan();
                     }
                     VectorDiff::PushFront { value } => {
                         if LOG_TIMELINE_DIFFS { log!("timeline_subscriber: room {room_id}, thread {thread_root_event_id:?} diff PushFront"); }
@@ -7495,27 +9175,37 @@ async fn timeline_subscriber_handler(
                         }
 
                         clear_cache = true;
-                        num_pushed_front += 1;
+                        event_id_tracker.add_item(&value);
                         timeline_items.push_front(value);
+                        delta_range.note_push_front();
                     }
                     VectorDiff::PushBack { value } => {
-                        index_of_first_change = min(index_of_first_change, timeline_items.len());
+                        let old_len = timeline_items.len();
+                        index_of_first_change = min(index_of_first_change, old_len);
+                        event_id_tracker.add_item(&value);
                         timeline_items.push_back(value);
                         index_of_last_change = max(index_of_last_change, timeline_items.len());
+                        delta_range.note_append(old_len, timeline_items.len());
                         if LOG_TIMELINE_DIFFS { log!("timeline_subscriber: room {room_id}, thread {thread_root_event_id:?} diff PushBack. Changes: {index_of_first_change}..{index_of_last_change}"); }
                         is_append = true;
                     }
                     VectorDiff::PopFront => {
                         if LOG_TIMELINE_DIFFS { log!("timeline_subscriber: room {room_id}, thread {thread_root_event_id:?} diff PopFront"); }
                         clear_cache = true;
-                        timeline_items.pop_front();
+                        if let Some(old) = timeline_items.pop_front() {
+                            event_id_tracker.remove_item(&old, &mut removed_event_ids);
+                        }
+                        delta_range.note_pop_front();
                         if let Some((i, _ev)) = found_target_event_id.as_mut() {
                             *i = i.saturating_sub(1); // account for the first item being removed.
                         }
                         // This doesn't affect whether we should reobtain the latest event.
                     }
                     VectorDiff::PopBack => {
-                        timeline_items.pop_back();
+                        if let Some(old) = timeline_items.pop_back() {
+                            event_id_tracker.remove_item(&old, &mut removed_event_ids);
+                        }
+                        delta_range.note_truncate(timeline_items.len());
                         index_of_first_change = min(index_of_first_change, timeline_items.len());
                         index_of_last_change = usize::MAX;
                         if LOG_TIMELINE_DIFFS { log!("timeline_subscriber: room {room_id}, thread {thread_root_event_id:?} diff PopBack. Changes: {index_of_first_change}..{index_of_last_change}"); }
@@ -7541,7 +9231,9 @@ async fn timeline_subscriber_handler(
                                 .map(|(i, ev)| (i + index, ev));
                         }
 
+                        event_id_tracker.add_item(&value);
                         timeline_items.insert(index, value);
+                        delta_range.note_insert(index);
                         if LOG_TIMELINE_DIFFS { log!("timeline_subscriber: room {room_id}, thread {thread_root_event_id:?} diff Insert at {index}. Changes: {index_of_first_change}..{index_of_last_change}"); }
                     }
                     VectorDiff::Set { index, value } => {
@@ -7558,9 +9250,14 @@ async fn timeline_subscriber_handler(
                             num_progress_updates += 1;
                         }
 
+                        if let Some(old) = timeline_items.get(index) {
+                            event_id_tracker.remove_item(old, &mut removed_event_ids);
+                        }
+                        event_id_tracker.add_item(&value);
                         index_of_first_change = min(index_of_first_change, index);
                         index_of_last_change  = max(index_of_last_change, index.saturating_add(1));
                         timeline_items.set(index, value);
+                        delta_range.note_set(index);
                         if LOG_TIMELINE_DIFFS { log!("timeline_subscriber: room {room_id}, thread {thread_root_event_id:?} diff Set at {index}. Changes: {index_of_first_change}..{index_of_last_change}"); }
                     }
                     VectorDiff::Remove { index } => {
@@ -7576,7 +9273,9 @@ async fn timeline_subscriber_handler(
                                 *i = i.saturating_sub(1);
                             }
                         }
-                        timeline_items.remove(index);
+                        let old = timeline_items.remove(index);
+                        event_id_tracker.remove_item(&old, &mut removed_event_ids);
+                        delta_range.note_remove(index);
                         if LOG_TIMELINE_DIFFS { log!("timeline_subscriber: room {room_id}, thread {thread_root_event_id:?} diff Remove at {index}. Changes: {index_of_first_change}..{index_of_last_change}"); }
                     }
                     VectorDiff::Truncate { length } => {
@@ -7586,7 +9285,13 @@ async fn timeline_subscriber_handler(
                             index_of_first_change = min(index_of_first_change, length.saturating_sub(1));
                             index_of_last_change = usize::MAX;
                         }
+                        for idx in length..timeline_items.len() {
+                            if let Some(old) = timeline_items.get(idx) {
+                                event_id_tracker.remove_item(old, &mut removed_event_ids);
+                            }
+                        }
                         timeline_items.truncate(length);
+                        delta_range.note_truncate(length);
                         if LOG_TIMELINE_DIFFS { log!("timeline_subscriber: room {room_id}, thread {thread_root_event_id:?} diff Truncate to length {length}. Changes: {index_of_first_change}..{index_of_last_change}"); }
                     }
                     VectorDiff::Reset { values } => {
@@ -7598,35 +9303,45 @@ async fn timeline_subscriber_handler(
                         found_target_event_id = find_target_event(&mut target_event_id, values.iter());
                         clear_cache = true; // we must assume all items have changed.
                         timeline_items = values;
+                        event_id_tracker.rebuild(&timeline_items);
+                        delta_range.note_full_rescan();
                     }
                 }
             }
             let is_progress_only = num_progress_updates == num_updates;
 
             if num_updates > 0 {
-                // The messages that arrived or changed, and every one when the
-                // whole timeline may have changed.
+                // Scan strictly the O(Δ) range of added/modified items instead
+                // of rescanning the entire timeline on PushFront or low-index Set.
                 if !is_progress_only {
-                    let first = if clear_cache { 0 } else { index_of_first_change };
+                    let scan_range = delta_range.scan_range(timeline_items.len());
                     #[cfg(feature = "agent_chat")]
-                    for event in timeline_items.iter().skip(first).filter_map(|item| item.as_event()) {
-                        crate::agent_chat::approval_runtime::ingest(&timeline.room().client(), &room_id, event);
-                    }
+                    crate::agent_chat::approval_runtime::ingest_batch(
+                        &timeline.room().client(),
+                        &room_id,
+                        timeline_range_iter(&timeline_items, scan_range.clone())
+                            .filter_map(|item| item.as_event()),
+                    );
                     // The card on that message and the notice drop the offer,
                     // and show what they say of a message that this timeline
                     // has now read whom it is for.
-                    let sent_again = note_sent_again_by(&room_id, seen_events(&timeline_items, first));
-                    // A batch of back pagination alone reads only the items it added.
-                    let front = if num_pushed_front == num_updates { num_pushed_front } else { 0 };
-                    if note_addressing(&copies, &room_id, &timeline_items, first, front) || sent_again {
-                        Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged);
+                    let sent_again = note_sent_again_by(&room_id, seen_events_range(&timeline_items, scan_range));
+                    if note_addressing_delta(
+                        &copies,
+                        &room_id,
+                        &timeline_items,
+                        &delta_range,
+                        &event_id_tracker,
+                        &removed_event_ids,
+                    ) || sent_again {
+                        Cx::post_action(crate::hagency::resend_offers::ResendOffersChanged(crate::hagency::CardChange::room(room_id.as_str())));
                     }
                 }
                 // Handle the case where back pagination inserts items at the beginning of the timeline
                 // (meaning the entire timeline needs to be re-drawn),
                 // but there is a virtual event at index 0 (e.g., a day divider).
                 // When that happens, we want the RoomScreen to treat this as if *all* events changed.
-                if index_of_first_change == 1 && timeline_items.front().and_then(|item| item.as_virtual()).is_some() {
+                if index_of_last_change == usize::MAX && index_of_first_change == 1 && timeline_items.front().and_then(|item| item.as_virtual()).is_some() {
                     index_of_first_change = 0;
                     clear_cache = true;
                 }
@@ -7643,39 +9358,69 @@ async fn timeline_subscriber_handler(
                     let ui_needs_update = !is_progress_only
                         || latest_progress_updates != latest_progress_update;
                     if ui_needs_update {
-                        let update = if is_progress_only {
-                            latest_progress_update = latest_progress_updates;
-                            TimelineUpdate::LocalEchoProgress { new_items: timeline_items.clone() }
-                        } else {
-                            TimelineUpdate::NewItems {
-                                new_items: timeline_items.clone(),
-                                changed_indices,
-                                clear_cache,
-                                is_append,
-                            }
-                        };
-                        if timeline_update_sender.send(update).is_err() {
-                            log!("Timeline for room {room_id}, thread {thread_root_event_id:?} was closed \
-                                or recreated; ending this subscriber task.");
-                            return;
-                        }
-
-                        // We must send this update *after* the actual NewItems update,
-                        // otherwise the RoomScreen UI won't be able to correctly locate the target event.
-                        if let Some((index, found_event_id)) = found_target_event_id.take() {
-                            target_event_id = None;
-                            if timeline_update_sender.send(
-                                TimelineUpdate::TargetEventFound {
-                                    target_event_id: found_event_id.clone(),
-                                    index,
+                        let now = Instant::now();
+                        if is_progress_only {
+                            if let Some(coalesced) = coalescer.flush_now(now) {
+                                if timeline_update_sender.send(TimelineUpdate::NewItems {
+                                    new_items: timeline_items.clone(),
+                                    changed_indices: coalesced.changed_indices,
+                                    clear_cache: coalesced.clear_cache,
+                                    is_append: coalesced.is_append,
+                                }).is_err() {
+                                    log!("Timeline for room {room_id}, thread {thread_root_event_id:?} was closed \
+                                        or recreated; ending this subscriber task.");
+                                    return;
                                 }
-                            ).is_err() {
+                            }
+                            latest_progress_update = latest_progress_updates;
+                            if timeline_update_sender.send(TimelineUpdate::LocalEchoProgress {
+                                new_items: timeline_items.clone(),
+                            }).is_err() {
                                 log!("Timeline for room {room_id}, thread {thread_root_event_id:?} was closed \
                                     or recreated; ending this subscriber task.");
                                 return;
                             }
+                            SignalToUI::set_ui_signal();
+                        } else {
+                            let immediate = urgent || found_target_event_id.is_some();
+                            if let Some(coalesced) = coalescer.on_update(
+                                now,
+                                CoalescedRange {
+                                    changed_indices,
+                                    clear_cache,
+                                    is_append,
+                                },
+                                immediate,
+                            ) {
+                                if timeline_update_sender.send(TimelineUpdate::NewItems {
+                                    new_items: timeline_items.clone(),
+                                    changed_indices: coalesced.changed_indices,
+                                    clear_cache: coalesced.clear_cache,
+                                    is_append: coalesced.is_append,
+                                }).is_err() {
+                                    log!("Timeline for room {room_id}, thread {thread_root_event_id:?} was closed \
+                                        or recreated; ending this subscriber task.");
+                                    return;
+                                }
+
+                                // We must send this update *after* the actual NewItems update,
+                                // otherwise the RoomScreen UI won't be able to correctly locate the target event.
+                                if let Some((index, found_event_id)) = found_target_event_id.take() {
+                                    target_event_id = None;
+                                    if timeline_update_sender.send(
+                                        TimelineUpdate::TargetEventFound {
+                                            target_event_id: found_event_id.clone(),
+                                            index,
+                                        }
+                                    ).is_err() {
+                                        log!("Timeline for room {room_id}, thread {thread_root_event_id:?} was closed \
+                                            or recreated; ending this subscriber task.");
+                                        return;
+                                    }
+                                }
+                                SignalToUI::set_ui_signal();
+                            }
                         }
-                        SignalToUI::set_ui_signal();
                     }
                 } else {
                     // Closed: our local items are updated above; remember to catch the UI up on reopen.
@@ -7684,46 +9429,21 @@ async fn timeline_subscriber_handler(
             }
         }
 
-        // The event cache decrypted events whose room key arrived late.
-        // Only reports for this timeline's room schedule a refresh; a refresh that is
-        // already pending is not pushed back, so a burst of reports yields one refresh.
-        Some(report) = decryption_reports.next() => {
-            if let Ok(RedecryptorReport::ResolvedUtds { room_id: report_room_id, events }) = report
-                && report_room_id == room_id
-                && late_decryption_refresh_at.is_none()
-            {
-                if LOG_TIMELINE_DIFFS { log!("timeline_subscriber: room {room_id}, thread {thread_root_event_id:?} late-decrypted {} events; scheduling a full refresh.", events.len()); }
-                late_decryption_refresh_at = Some(Instant::now() + LATE_DECRYPTION_REFRESH_DELAY);
-            }
-        }
-
-        // Send the full refresh scheduled by a late-decryption report.
-        _ = tokio::time::sleep_until(late_decryption_refresh_at.unwrap_or_else(Instant::now)),
-            if late_decryption_refresh_at.is_some() =>
-        {
-            late_decryption_refresh_at = None;
-            if is_timeline_open {
-                let len = timeline_items.len();
-                if timeline_update_sender.send(TimelineUpdate::NewItems {
-                    new_items: timeline_items.clone(),
-                    changed_indices: 0..len,
-                    clear_cache: true,
-                    is_append: false,
-                }).is_err() {
-                    log!("Timeline for room {room_id}, thread {thread_root_event_id:?} was closed \
-                        or recreated; ending this subscriber task.");
-                    return;
-                }
-                SignalToUI::set_ui_signal();
-            } else {
-                has_unsent_changes = true;
-            }
-        }
-
         else => {
             break;
         }
     } }
+    if is_timeline_open
+        && let Some(coalesced) = coalescer.flush_now(Instant::now())
+        && timeline_update_sender.send(TimelineUpdate::NewItems {
+            new_items: timeline_items.clone(),
+            changed_indices: coalesced.changed_indices,
+            clear_cache: coalesced.clear_cache,
+            is_append: coalesced.is_append,
+        }).is_ok()
+    {
+        SignalToUI::set_ui_signal();
+    }
 
     error!("Error: unexpectedly ended timeline subscriber for room {room_id}, thread {thread_root_event_id:?}.");
 }
@@ -7849,6 +9569,86 @@ pub(crate) async fn restore_previous_login(
     restored
 }
 
+async fn run_platform_oauth_login<Fut>(
+    client: &Client,
+    register: bool,
+    expected: Option<(OwnedUserId, matrix_sdk::ruma::OwnedDeviceId)>,
+    oauth_metadata: matrix_sdk::ruma::api::client::discovery::get_authorization_server_metadata::v1::AuthorizationServerMetadata,
+    with_status: bool,
+    open_browser: impl FnOnce(String) -> Fut,
+) -> Result<()>
+where
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    #[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
+    {
+        crate::login::homeserver::oauth_browser_login_with_metadata(
+            client,
+            register,
+            expected,
+            Some(oauth_metadata),
+            |url| async move {
+                if with_status {
+                    Cx::post_action(LoginAction::Status {
+                        title: crate::i18n::tr("Continue in your browser").into(),
+                        status: crate::i18n::tr("Finish signing in with Pasion in your browser, then return to Hagency.").into(),
+                    });
+                }
+                open_browser(url).await
+            },
+        )
+        .await
+    }
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
+    {
+        crate::login::homeserver::oauth_mobile_login_with_metadata(
+            client,
+            register,
+            expected,
+            Some(oauth_metadata),
+            |launch| async move {
+                let _ = launch.session_id;
+                if with_status {
+                    Cx::post_action(LoginAction::Status {
+                        title: crate::i18n::tr("Continue in your browser").into(),
+                        status: crate::i18n::tr("Finish signing in with Pasion in your browser, then return to Hagency.").into(),
+                    });
+                }
+                open_browser(launch.url).await
+            },
+        )
+        .await
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let _ = open_browser;
+        let session_id_cell = Arc::new( std::sync::atomic::AtomicU64::new(0) );
+        let captured_id = session_id_cell.clone();
+        let result = crate::login::homeserver::oauth_mobile_login_with_metadata(
+            client,
+            register,
+            expected,
+            Some(oauth_metadata),
+            move |launch| async move {
+                if with_status {
+                    Cx::post_action(LoginAction::Status {
+                        title: crate::i18n::tr("Continue in your browser").into(),
+                        status: crate::i18n::tr("Finish signing in with Pasion in your browser, then return to Hagency.").into(),
+                    });
+                }
+                captured_id.store(launch.session_id, Ordering::Release);
+                start_ios_oauth_auth_session(&launch.url, launch.session_id)
+            },
+        )
+        .await;
+        let sid = session_id_cell.load(Ordering::Acquire);
+        if sid != 0 {
+            cancel_active_sso_auth_session_for(sid);
+        }
+        result
+    }
+}
+
 /// Use only provider IDs advertised by the selected homeserver.
 pub(crate) async fn run_sso_login<Fut>(
     homeserver_url: String,
@@ -7860,7 +9660,6 @@ where
     Fut: std::future::Future<Output = Result<()>>,
 {
     let reauth = OAUTH_REAUTH.lock().unwrap().clone().filter(|(origin,_)| !register && origin.trim_end_matches('/')==homeserver_url.trim_end_matches('/'));
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     if let Some((_, owner)) = reauth.as_ref() {
         let saved = match persistence::credential_state::existing_database(persistence::session_file_path(owner)).await {
             Ok(saved) => Some(saved),
@@ -7878,25 +9677,33 @@ where
                 "Saved OAuth identity or homeserver changed");
             // Public registration and expected device are sufficient for PKCE.
             // Old access/refresh credentials never enter this memory-only SDK.
-            let client = Client::builder().homeserver_url(&homeserver_url)
-                .sliding_sync_version_builder(VersionBuilder::DiscoverNative)
-                .request_config(RequestConfig::new().timeout(Duration::from_secs(60)))
-                .build().await?;
-            persistence::credential_state::register_preauth(&client, saved.client_session.clone()).await?;
+            let builder = Client::builder()
+                .homeserver_url(&homeserver_url)
+                .http_client(crate::http::login_client()?)
+                .request_config(RequestConfig::new().timeout(Duration::from_secs(60)));
+            let client = crate::login::homeserver::apply_cached_server_versions(
+                builder,
+                &homeserver_url,
+            )
+            .build()
+            .await?;
+            let (preauth, methods_res) = tokio::join!(
+                persistence::credential_state::register_preauth(&client, saved.client_session.clone()),
+                crate::login::homeserver::login_methods_with_metadata(&client),
+            );
+            preauth?;
+            let (_, oauth_metadata) = methods_res?;
             client.oauth().restore_registered_client(matrix_sdk::authentication::oauth::ClientId::new(id.clone()));
-            crate::login::homeserver::oauth_browser_login_expected(&client, false,
-                Some((owner.clone(), saved.identity.device.into())), open_browser).await?;
+            run_platform_oauth_login(
+                &client,
+                false,
+                Some((owner.clone(), saved.identity.device.into())),
+                oauth_metadata,
+                false,
+                open_browser,
+            )
+            .await?;
             return Ok((client, saved.client_session));
-        }
-    }
-    #[cfg(any(target_os = "ios", target_os = "android"))]
-    if let Some((_, owner)) = reauth {
-        let stored = persistence::credential_state::load(persistence::session_file_path(&owner)).await?;
-        if matches!(stored.user_session, persistence::PersistedUserSession::OAuth { .. }) {
-            let (client,_) = persistence::restore_session_for_login(owner.clone()).await?;
-            crate::login::homeserver::oauth_browser_login(&client, false, open_browser).await?;
-            if client.user_id()!=Some(&owner) { bail!("Pasion returned another Matrix account"); }
-            return Ok((client,stored.client_session));
         }
     }
 
@@ -7904,22 +9711,26 @@ where
         title: "Connecting to your server".into(),
         status: "Checking browser sign-in support…".into(),
     });
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    let (client, session) = build_oauth_candidate(&homeserver_url).await?;
-    #[cfg(any(target_os = "ios", target_os = "android"))]
-    let (client, session) = build_client(&Cli {
-        homeserver: Some(homeserver_url), ..Default::default()
-    }, app_data_dir()).await?;
-    let methods = crate::login::homeserver::login_methods(&client).await?;
+    let (client, session, methods, oauth_metadata) = {
+        let (client, session) = prepare_oauth_candidate(&homeserver_url).await?;
+        let (preauth, methods_res) = tokio::join!(
+            persistence::credential_state::register_preauth(&client, session.clone()),
+            crate::login::homeserver::login_methods_with_metadata(&client),
+        );
+        preauth?;
+        let (methods, oauth_metadata) = methods_res?;
+        (client, session, methods, oauth_metadata)
+    };
     if methods.oauth {
-        crate::login::homeserver::oauth_browser_login(&client, register, |url| async move {
-            Cx::post_action(LoginAction::Status {
-                title: crate::i18n::tr("Continue in your browser").into(),
-                status: crate::i18n::tr("Finish signing in with Pasion in your browser, then return to Hagency.").into(),
-            });
-            open_browser(url).await
-        }).await?;
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        run_platform_oauth_login(
+            &client,
+            register,
+            None,
+            oauth_metadata,
+            true,
+            open_browser,
+        )
+        .await?;
         if let Some((_, owner)) = reauth.as_ref() && client.user_id() != Some(owner.as_ref()) {
             let _ = persistence::credential_state::retire_candidate(&client).await;
             bail!("Pasion returned another Matrix account");
@@ -7944,7 +9755,15 @@ where
     });
     #[cfg(not(target_os = "ios"))]
     crate::login::homeserver::browser_login(&client, provider_id.as_deref(), register, |sso_url| async move {
-        Uri::new(&sso_url).open().map_err(|_| Error::Io(io::Error::other("Unable to open your browser.")))
+        #[cfg(target_env = "ohos")]
+        {
+            crate::login::ohos_bridge::request_open_oauth_url(&sso_url)
+                .map_err(|_| Error::Io(io::Error::other("Unable to open your browser.")))
+        }
+        #[cfg(not(target_env = "ohos"))]
+        {
+            Uri::new(&sso_url).open().map_err(|_| Error::Io(io::Error::other("Unable to open your browser.")))
+        }
     }).await?;
     #[cfg(target_os = "ios")]
     run_ios_sso_flow(&client, provider_id.as_deref(), register).await?;
@@ -7966,9 +9785,9 @@ async fn warmup_homeserver_connection(client: &Client) -> matrix_sdk::HttpResult
     }
 }
 
-/// Drives iOS SSO via `ASWebAuthenticationSession`. Gets the SSO URL with a
-/// `rinx://` redirect, opens it in the auth sheet, and feeds the callback
-/// URL through `login_with_sso_callback` to finish.
+/// Drives iOS SSO via `ASWebAuthenticationSession`. Gets the SSO URL with an
+/// `org.hagency.hagency://` redirect, opens it in the auth sheet, and feeds
+/// the callback URL through `login_with_sso_callback` to finish.
 #[cfg(target_os = "ios")]
 async fn run_ios_sso_flow(
     client: &Client,
@@ -7980,10 +9799,10 @@ async fn run_ios_sso_flow(
 > {
     use tokio::sync::oneshot;
 
-    // Session-scoped scheme, so no Info.plist registration needed. Synapse
-    // doesn't validate redirectUrl, so the URL shape is up to us.
-    const REDIRECT_URL: &str = "rinx://login";
-    const CALLBACK_SCHEME: &str = "rinx";
+    const REDIRECT_URL: &str = "org.hagency.hagency://login";
+    const CALLBACK_SCHEME: &str = crate::login::homeserver::MOBILE_OAUTH_CALLBACK_SCHEME;
+
+    cancel_active_sso_auth_session();
 
     let auth = client.matrix_auth();
     let sso_url = auth
@@ -8003,9 +9822,7 @@ async fn run_ios_sso_flow(
 
     let handle = robius_web_auth_session::AuthSession::new(&sso_url, CALLBACK_SCHEME)
         .start(move |result| {
-            if let Ok(mut slot) = ACTIVE_SSO_AUTH_SESSION.lock() {
-                *slot = None;
-            }
+            clear_active_sso_auth_session_for(None);
             if let Some(tx) = tx.lock().unwrap().take() {
                 let _ = tx.send(result);
             }
@@ -8019,7 +9836,7 @@ async fn run_ios_sso_flow(
     // Publish the cancel handle so the modal's Cancel button can reach it.
     // Cleared by the completion callback above.
     if let Ok(mut slot) = ACTIVE_SSO_AUTH_SESSION.lock() {
-        *slot = Some(handle);
+        *slot = Some((None, handle));
     }
 
     let callback_url_str = rx
@@ -8138,7 +9955,7 @@ bitflags! {
         // const RoomPowerLevels = 1 << 49;
         // const RoomServerAcl = 1 << 50;
         // const RoomThirdPartyInvite = 1 << 51;
-        // const RoomTombstone = 1 << 52;
+        const RoomTombstone = 1 << 52;
         // const RoomTopic = 1 << 53;
         // const SpaceChild = 1 << 54;
         // const SpaceParent = 1 << 55;
@@ -8146,6 +9963,8 @@ bitflags! {
         // const CallMember = 1 << 57;
         // const MemberHints = 1 << 58;
         const ModOrAdmin = 1 << 59;
+        const ServicePowered = 1 << 60;
+        const ServiceRepairable = 1 << 61;
     }
 }
 impl UserPowerLevels {
@@ -8155,6 +9974,9 @@ impl UserPowerLevels {
         retval.set(Self::ModOrAdmin, matrix_sdk::room::RoomMemberRole::suggested_role_for_power_level(user_power) != matrix_sdk::room::RoomMemberRole::User);
         retval.set(UserPowerLevels::Ban, user_power >= power_levels.ban);
         retval.set(UserPowerLevels::Invite, user_power >= power_levels.invite);
+        let service = crate::home::agent_service::Access::for_levels(power_levels, user_id);
+        retval.set(Self::ServicePowered, service.powered);
+        retval.set(Self::ServiceRepairable, service.repairable);
         retval.set(UserPowerLevels::Kick, user_power >= power_levels.kick);
         retval.set(UserPowerLevels::Redact, user_power >= power_levels.redact);
         retval.set(UserPowerLevels::NotifyRoom, user_power >= power_levels.notifications.room);
@@ -8165,6 +9987,7 @@ impl UserPowerLevels {
         retval.set(UserPowerLevels::RoomRedaction, user_power >= power_levels.for_message(MessageLikeEventType::RoomRedaction));
         retval.set(UserPowerLevels::Sticker, user_power >= power_levels.for_message(MessageLikeEventType::Sticker));
         retval.set(UserPowerLevels::RoomPinnedEvents, user_power >= power_levels.for_state(StateEventType::RoomPinnedEvents));
+        retval.set(UserPowerLevels::RoomTombstone, user_power >= power_levels.for_state(StateEventType::RoomTombstone));
         retval
     }
 
@@ -8174,7 +9997,7 @@ impl UserPowerLevels {
     }
 
     pub fn assumed_until_fetched() -> Self {
-        Self::all() - (Self::Ban | Self::Invite | Self::Kick | Self::Redact | Self::ModOrAdmin)
+        Self::all() - (Self::ServicePowered | Self::ServiceRepairable | Self::Ban | Self::Invite | Self::Kick | Self::Redact | Self::ModOrAdmin | Self::RoomTombstone)
     }
 
     pub fn is_mod_or_admin(self) -> bool { self.contains(Self::ModOrAdmin) }
@@ -8185,6 +10008,13 @@ impl UserPowerLevels {
 
     pub fn can_unban(self) -> bool {
         self.can_ban() && self.can_kick()
+    }
+
+    pub(crate) fn agent_access(self) -> crate::home::agent_service::Access {
+        crate::home::agent_service::Access {
+            powered: self.contains(Self::ServicePowered),
+            repairable: self.contains(Self::ServiceRepairable),
+        }
     }
 
     pub fn can_invite(self) -> bool {
@@ -8232,6 +10062,10 @@ impl UserPowerLevels {
     pub fn can_pin(self) -> bool {
         self.contains(UserPowerLevels::RoomPinnedEvents)
     }
+
+    pub fn can_upgrade_room(self) -> bool {
+        self.contains(UserPowerLevels::RoomTombstone)
+    }
 }
 
 
@@ -8239,7 +10073,8 @@ impl UserPowerLevels {
 /// Keeps `REQUEST_SENDER` alive, and also the `matrix_worker_task
 /// which needs to keep running to receive the next login request.
 pub async fn clear_app_state(config: &LogoutConfig) -> Result<()> {
-    crate::hagency::backend::Service::stop_current().await.map_err(|code| anyhow!(code))?;
+    // perform_server_logout already drained the pinned owner before the epoch
+    // changed. Never resolve a second revocation target during UI cleanup.
     crate::account_session::close().await;
     let (done, ready) = tokio::sync::oneshot::channel();
     submit_async_request(MatrixRequest::ClearWorkerSession(done));
@@ -8250,6 +10085,8 @@ pub async fn clear_app_state(config: &LogoutConfig) -> Result<()> {
     set_blocked_users(HashSet::default());
     ALL_JOINED_ROOMS.lock().unwrap().clear();
     OWN_DISPLAY_NAME.lock().unwrap().take();
+    crate::persistence::startup_hydration::clear_runtime_cache();
+    crate::persistence::message_search_index::evict_if_owner_mismatch(None);
     LOGOUT_NOTIFY.notify_one();
 
     let on_clear_appstate = Arc::new(Notify::new());
@@ -8267,6 +10104,9 @@ pub async fn clear_app_state(config: &LogoutConfig) -> Result<()> {
 }
 
 
+// Serialize admission only. No guard may survive an await. The winning flag
+// remains set until that transition finishes draining the previous account.
+pub(crate) static ACCOUNT_TRANSITION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static ACCOUNT_CHANGING: AtomicBool = AtomicBool::new(false);
 pub fn account_changing() -> bool { ACCOUNT_CHANGING.load(Ordering::Acquire) }
 
@@ -8280,7 +10120,8 @@ pub fn request_reauthenticate() -> bool {
     request_account_change_inner(None, oauth)
 }
 fn request_account_change_inner(target: Option<OwnedUserId>, reauthenticate: bool) -> bool {
-    if is_logout_in_progress() || target.as_ref().is_some_and(|id| current_user_id().as_ref() == Some(id)) { return false; }
+    let _transition = ACCOUNT_TRANSITION.lock().unwrap_or_else(|e| e.into_inner());
+    if is_logout_in_progress() || (token_expired() && get_client().is_some()) || target.as_ref().is_some_and(|id| current_user_id().as_ref() == Some(id)) { return false; }
     // The experimental TSP wallet service still has process-wide identity state.
     // Refuse a switch until that independent service gains an account boundary.
     if cfg!(feature = "tsp") {
@@ -8289,6 +10130,7 @@ fn request_account_change_inner(target: Option<OwnedUserId>, reauthenticate: boo
     }
     if REQUEST_SENDER.lock().unwrap().is_none() { return false; }
     if ACCOUNT_CHANGING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() { return false; }
+    crate::login::homeserver::cancel_pending_mobile_oauth();
     #[cfg(target_os = "ios")]
     cancel_active_sso_auth_session();
     if reauthenticate {
@@ -8311,12 +10153,13 @@ async fn change_account_ui() -> Result<()> {
     set_blocked_users(HashSet::default());
     ALL_JOINED_ROOMS.lock().unwrap().clear();
     OWN_DISPLAY_NAME.lock().unwrap().take();
+    crate::persistence::startup_hydration::clear_runtime_cache();
+    crate::persistence::message_search_index::evict_if_owner_mismatch(None);
     let on_clear_appstate = Arc::new(Notify::new());
     Cx::post_action(LogoutAction::ClearAppState { on_clear_appstate: on_clear_appstate.clone() });
     tokio::time::timeout(Duration::from_secs(15), on_clear_appstate.notified()).await
         .map_err(|_| anyhow!("Timed out clearing the previous account. Please restart Rinx."))?;
     Cx::post_action(crate::home::navigation_tab_bar::NavigationBarAction::CloseSettings);
-    Cx::post_action(LoginAction::AccountPickerReady);
     Ok(())
 }
 
@@ -8334,8 +10177,8 @@ pub(crate) fn install_link_test_client(client: Option<Client>) {
 
 /// Direct media transport must reproduce the SDK's terminal-session notification.
 pub(crate) fn notify_invalid_matrix_session(client: &matrix_sdk::Client, epoch: u64, soft_logout: bool) -> bool {
-    if epoch != crate::account_session::epoch() || !crate::matrix_context::is_current(client) { return false; }
-    mark_token_expired();
+    let Some(session) = crate::matrix_context::SessionPin::capture(client) else { return false; };
+    if epoch != session.epoch() || !mark_token_expired(&session) { return false; }
     let msg = if soft_logout { "Your login session has expired.\n\nPlease log in again." }
         else { "Your login token is no longer valid.\n\nPlease log in again." };
     Cx::post_action(LoginAction::LoginFailure(msg.into()));
@@ -8355,3 +10198,300 @@ mod send_again_tests;
 
 #[cfg(test)]
 mod cross_signing_bootstrap_tests;
+
+#[cfg(test)]
+mod wave3_sync_tests {
+    use super::*;
+    use matrix_sdk::ruma::{
+        MilliSecondsSinceUnixEpoch, UInt, api::Direction, owned_event_id, owned_room_id,
+        owned_user_id, presence::PresenceState,
+    };
+    use serde_json::json;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{body_json, method, path_regex, query_param},
+    };
+
+    #[test]
+    fn delta_range_tracker_bounds_push_front_set_insert_remove_and_reset() {
+        // Pure back-pagination: 50 PushFronts on a 2000-item timeline scans only 0..50.
+        let mut d = DeltaRangeTracker::default();
+        for _ in 0..50 {
+            d.note_push_front();
+        }
+        assert_eq!(d.scan_range(2050), 0..50);
+
+        // Single Set near top of a 2000-item timeline scans strictly 3..4 (1 item).
+        let mut d = DeltaRangeTracker::default();
+        d.note_set(3);
+        assert_eq!(d.scan_range(2000), 3..4);
+
+        // Set at 3 followed by PushFront shifts the modified item to 4 and covers 0..5.
+        d.note_push_front();
+        assert_eq!(d.scan_range(2001), 0..5);
+
+        // Append 4 items at tail of 2000-item timeline scans 2000..2004.
+        let mut d = DeltaRangeTracker::default();
+        d.note_append(2000, 2004);
+        assert_eq!(d.scan_range(2004), 2000..2004);
+
+        // Insert at 7 scans only 7..8; subsequent Remove at 2 shifts it to 6..7.
+        let mut d = DeltaRangeTracker::default();
+        d.note_insert(7);
+        assert_eq!(d.scan_range(2000), 7..8);
+        d.note_remove(2);
+        assert_eq!(d.scan_range(1999), 6..7);
+
+        // Pure Remove leaves scan range empty (removals handled via removed_event_ids).
+        let mut d = DeltaRangeTracker::default();
+        d.note_remove(10);
+        assert_eq!(d.scan_range(1999), 0..0);
+
+        // Full rescan on Reset / Clear covers 0..len.
+        let mut d = DeltaRangeTracker::default();
+        d.note_set(5);
+        d.note_full_rescan();
+        assert_eq!(d.scan_range(150), 0..150);
+    }
+
+    #[test]
+    fn timeline_event_id_tracker_tracks_additions_duplicates_and_removals() {
+        let mut tracker = TimelineEventIdTracker::default();
+        let mut removed = Vec::new();
+        tracker.add_id("$a");
+        tracker.add_id("$b");
+        tracker.add_id("$a");
+        assert_eq!(tracker.count("$a"), 2);
+        assert_eq!(tracker.count("$b"), 1);
+
+        // Removing one duplicate keeps `$a` present and does not mark it removed.
+        tracker.remove_id("$a", &mut removed);
+        assert_eq!(tracker.count("$a"), 1);
+        assert!(removed.is_empty());
+
+        // Removing last copy marks it removed.
+        tracker.remove_id("$a", &mut removed);
+        assert!(!tracker.contains("$a"));
+        assert_eq!(removed, vec!["$a".to_owned()]);
+
+        // Re-adding in the same batch restores presence so caller filters it out.
+        tracker.add_id("$a");
+        assert!(tracker.contains("$a"));
+        assert_eq!(tracker.count("$a"), 1);
+    }
+
+    #[test]
+    fn closest_event_for_timestamp_binary_searches_backward_and_forward() {
+        let events = vec![
+            (owned_event_id!("$e300"), 300),
+            (owned_event_id!("$e100"), 100),
+            (owned_event_id!("$e200"), 200),
+        ];
+        // Backward: latest <= ts.
+        let (id, ts) = closest_event_for_timestamp(events.clone(), 250, Direction::Backward).unwrap();
+        assert_eq!(id.as_str(), "$e200");
+        assert_eq!(u64::from(ts.get()), 200);
+        // Exact match.
+        let (id, _) = closest_event_for_timestamp(events.clone(), 200, Direction::Backward).unwrap();
+        assert_eq!(id.as_str(), "$e200");
+        // Before earliest -> clamps to earliest.
+        let (id, _) = closest_event_for_timestamp(events.clone(), 50, Direction::Backward).unwrap();
+        assert_eq!(id.as_str(), "$e100");
+        // Forward: earliest >= ts.
+        let (id, ts) = closest_event_for_timestamp(events.clone(), 150, Direction::Forward).unwrap();
+        assert_eq!(id.as_str(), "$e200");
+        assert_eq!(u64::from(ts.get()), 200);
+        // After latest -> clamps to latest.
+        let (id, _) = closest_event_for_timestamp(events, 999, Direction::Forward).unwrap();
+        assert_eq!(id.as_str(), "$e300");
+        assert!(closest_event_for_timestamp(Vec::new(), 100, Direction::Backward).is_none());
+    }
+
+    #[tokio::test]
+    async fn msc3030_jump_to_timestamp_uses_server_endpoint_and_falls_back_locally() {
+        let server = MockServer::start().await;
+        let room_ok = owned_room_id!("!msc3030_ok:example.org");
+        let room_fb = owned_room_id!("!msc3030_fb:example.org");
+
+        // 1. Server implements MSC3030 `/timestamp_to_event`.
+        Mock::given(method("GET"))
+            .and(path_regex(".*/rooms/.*msc3030_ok.*timestamp_to_event$"))
+            .and(query_param("ts", "1700000500000"))
+            .and(query_param("dir", "b"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "event_id": "$server_hit",
+                "origin_server_ts": 1700000499000u64
+            })))
+            .mount(&server)
+            .await;
+
+        // 2. Server returns 404 M_UNRECOGNIZED on room_fb -> fallback to local EventCache.
+        Mock::given(method("GET"))
+            .and(path_regex(".*/rooms/.*msc3030_fb.*timestamp_to_event$"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+                "errcode": "M_UNRECOGNIZED",
+                "error": "Unrecognized request"
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path_regex(".*/sync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "next_batch": "s1",
+                "rooms": {
+                    "join": {
+                        "!msc3030_fb:example.org": {
+                            "state": {
+                                "events": [
+                                    {"type":"m.room.create","state_key":"","event_id":"$c1","sender":"@alice:example.org","origin_server_ts":1,"content":{"creator":"@alice:example.org","room_version":"10"}},
+                                    {"type":"m.room.member","state_key":"@alice:example.org","event_id":"$j1","sender":"@alice:example.org","origin_server_ts":2,"content":{"membership":"join"}}
+                                ]
+                            },
+                            "timeline": {
+                                "limited": false,
+                                "prev_batch": "p1",
+                                "events": [
+                                    {"type":"m.room.message","event_id":"$early","sender":"@alice:example.org","origin_server_ts":1000,"content":{"msgtype":"m.text","body":"early"}},
+                                    {"type":"m.room.message","event_id":"$mid","sender":"@alice:example.org","origin_server_ts":2000,"content":{"msgtype":"m.text","body":"mid"}},
+                                    {"type":"m.room.message","event_id":"$late","sender":"@alice:example.org","origin_server_ts":3000,"content":{"msgtype":"m.text","body":"late"}}
+                                ]
+                            }
+                        }
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let client = Client::builder()
+            .homeserver_url(server.uri())
+            .with_event_cache(true)
+            .server_versions([matrix_sdk::ruma::api::MatrixVersion::V1_11])
+            .build()
+            .await
+            .unwrap();
+        client
+            .matrix_auth()
+            .restore_session(
+                serde_json::from_value(json!({
+                    "access_token": "tok",
+                    "user_id": "@alice:example.org",
+                    "device_id": "DEV1"
+                }))
+                .unwrap(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        client
+            .sync_once(matrix_sdk::config::SyncSettings::default().timeout(Duration::ZERO))
+            .await
+            .unwrap();
+
+        let (hit_id, hit_ts) = resolve_event_by_timestamp(
+            &client,
+            &room_ok,
+            MilliSecondsSinceUnixEpoch(UInt::new_saturating(1700000500000)),
+            Direction::Backward,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hit_id.as_str(), "$server_hit");
+        assert_eq!(u64::from(hit_ts.get()), 1700000499000);
+
+        let (fb_back_id, fb_back_ts) = resolve_event_by_timestamp(
+            &client,
+            &room_fb,
+            MilliSecondsSinceUnixEpoch(UInt::new_saturating(2500)),
+            Direction::Backward,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fb_back_id.as_str(), "$mid");
+        assert_eq!(u64::from(fb_back_ts.get()), 2000);
+
+        let (fb_fwd_id, fb_fwd_ts) = resolve_event_by_timestamp(
+            &client,
+            &room_fb,
+            MilliSecondsSinceUnixEpoch(UInt::new_saturating(2500)),
+            Direction::Forward,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fb_fwd_id.as_str(), "$late");
+        assert_eq!(u64::from(fb_fwd_ts.get()), 3000);
+    }
+
+    #[tokio::test]
+    async fn matrix_presence_set_and_get_hit_standard_v3_endpoints() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path_regex(".*/presence/.*alice.*/status$"))
+            .and(body_json(json!({
+                "presence": "unavailable",
+                "status_msg": "In deep focus"
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path_regex(".*/presence/.*bob.*/status$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "presence": "online",
+                "currently_active": true,
+                "last_active_ago": 1500,
+                "status_msg": "Available"
+            })))
+            .mount(&server)
+            .await;
+
+        let client = Client::builder()
+            .homeserver_url(server.uri())
+            .server_versions([matrix_sdk::ruma::api::MatrixVersion::V1_11])
+            .build()
+            .await
+            .unwrap();
+        client
+            .matrix_auth()
+            .restore_session(
+                serde_json::from_value(json!({
+                    "access_token": "tok",
+                    "user_id": "@alice:example.org",
+                    "device_id": "DEV2"
+                }))
+                .unwrap(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+
+        let set_action = send_set_presence(
+            &client,
+            PresenceState::Unavailable,
+            Some("In deep focus".to_owned()),
+        )
+        .await;
+        assert_eq!(
+            set_action,
+            PresenceAction::Updated {
+                presence: PresenceState::Unavailable,
+                status_msg: Some("In deep focus".to_owned()),
+            }
+        );
+
+        let bob = owned_user_id!("@bob:example.org");
+        let get_action = send_get_presence(&client, bob.clone()).await;
+        assert_eq!(
+            get_action,
+            PresenceAction::Fetched {
+                user_id: bob,
+                presence: PresenceState::Online,
+                status_msg: Some("Available".to_owned()),
+                currently_active: Some(true),
+                last_active_ago: Some(Duration::from_millis(1500)),
+            }
+        );
+    }
+}

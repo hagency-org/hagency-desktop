@@ -410,29 +410,52 @@ pub fn command_outcome(outcome: &CommandOutcome) -> CommandResult {
     }
 }
 
-/// Connection status for a failure to read a snapshot.
-pub fn status_for_error(error: &ErrorBody) -> ConnectionStatus {
+/// Whether this target platform ships the background owner hosting daemon.
+pub const HOSTING_DAEMON_SUPPORTED: bool = cfg!(target_os = "macos");
+
+/// Connection status for a failure to read a snapshot on a given platform capability.
+pub fn status_for_error_for_platform(error: &ErrorBody, daemon_supported: bool) -> ConnectionStatus {
     match error.code.as_str() {
         "owner_scope_mismatch" | "daemon_owner_root_conflict" => ConnectionStatus::OwnerMismatch,
-        "owner_daemon_unavailable" => ConnectionStatus::DaemonUnavailable,
+        "owner_daemon_platform_unsupported" => ConnectionStatus::UnsupportedPlatform,
+        "owner_daemon_unavailable" => {
+            if daemon_supported {
+                ConnectionStatus::DaemonUnavailable
+            } else {
+                ConnectionStatus::UnsupportedPlatform
+            }
+        }
         "unsupported_version" => ConnectionStatus::Incompatible { daemon_version: None },
         "auth_expired" | "reauthentication_required" => ConnectionStatus::AuthExpired,
         code => ConnectionStatus::Failed { message: code.to_owned() },
     }
 }
 
-pub fn status_for_transport(error: &TransportError) -> ConnectionStatus {
+/// Connection status for a failure to read a snapshot.
+pub fn status_for_error(error: &ErrorBody) -> ConnectionStatus {
+    status_for_error_for_platform(error, HOSTING_DAEMON_SUPPORTED)
+}
+
+/// Connection status for a transport failure on a given platform capability.
+pub fn status_for_transport_for_platform(error: &TransportError, daemon_supported: bool) -> ConnectionStatus {
     match error {
-        #[cfg(unix)]
-        TransportError::Unavailable => ConnectionStatus::DaemonUnavailable,
-        #[cfg(not(unix))]
-        TransportError::Unavailable => ConnectionStatus::UnsupportedPlatform,
+        TransportError::Unavailable => {
+            if daemon_supported {
+                ConnectionStatus::DaemonUnavailable
+            } else {
+                ConnectionStatus::UnsupportedPlatform
+            }
+        }
         TransportError::Incompatible { version } => ConnectionStatus::Incompatible { daemon_version: *version },
         TransportError::Unsafe => ConnectionStatus::Failed { message: "daemon_socket_not_private".into() },
         TransportError::PeerRejected => ConnectionStatus::Failed { message: "daemon_peer_rejected".into() },
         TransportError::Uncertain => ConnectionStatus::Failed { message: "daemon_no_reply".into() },
         TransportError::Protocol => ConnectionStatus::Failed { message: "daemon_reply_invalid".into() },
     }
+}
+
+pub fn status_for_transport(error: &TransportError) -> ConnectionStatus {
+    status_for_transport_for_platform(error, HOSTING_DAEMON_SUPPORTED)
 }
 
 // ----- nonblocking connector ----------------------------------------------

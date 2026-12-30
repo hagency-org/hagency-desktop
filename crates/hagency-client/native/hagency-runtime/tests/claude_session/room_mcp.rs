@@ -348,19 +348,16 @@ async fn claude_room_mcp_uses_common_operations_and_keeps_owner_configuration() 
 
 #[tokio::test]
 async fn claude_room_mcp_rejects_wrong_room_method_and_unbound_native_identity() {
-    let mut malformed = vec![
-        call(
-            "bad",
-            "read_room_history",
-            json!({"cursor":null,"room_id":"!foreign:example.test"}),
-        ),
-        call("bad", "Bash", json!({"command":"forbidden"})),
-        call(
-            "bad",
-            "receive_file",
-            json!({"event_id":"https://private.example.test"}),
-        ),
-    ];
+    for frame in [
+        call("bad","read_room_history",json!({"cursor":null,"room_id":"!foreign:example.test"})),
+        call("bad","receive_file",json!({"event_id":"https://private.example.test"})),
+    ] {
+        let (mut driver,mut peer)=active().await;
+        event(&mut driver,&mut peer,frame).await.unwrap();
+        assert!(matches!(driver.room_tool_request("bad").unwrap().operation(),Some(RoomOperation::Invalid{..})));
+        answer(&mut driver,&mut peer,"bad").await;
+    }
+    let mut malformed = vec![call("bad","Bash",json!({"command":"forbidden"}))];
     let mut foreign = call("bad", "read_room_history", json!({"cursor":null}));
     foreign["request"]["server_name"] = "owner-plugin".into();
     malformed.push(foreign);

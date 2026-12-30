@@ -1,4 +1,4 @@
-use super::crypto_settings::CryptoSettingsWidgetExt;
+use super::crypto_settings::{CryptoSettingsFocusTarget, CryptoSettingsWidgetExt};
 
 #[cfg(test)]
 #[path = "account_settings/profile_retry_tests.rs"]
@@ -12,7 +12,7 @@ use makepad_widgets::{text::selection::Cursor, *};
 use matrix_sdk::encryption::{identities::Device, VerificationState};
 use url::Url;
 
-use crate::{app::ConfirmDeleteAction, avatar_cache::{self}, logout::logout_confirm_modal::{LogoutAction, LogoutConfirmModalAction}, profile::user_profile::UserProfile, settings::PopulateMode, shared::{avatar::{AvatarState, AvatarWidgetExt}, confirmation_modal::ConfirmationModalContent, file_upload_modal::{FileUploadMetadata, PendingUpload, handle_picked_file, handle_picker_launch_errors}, popup_list::{PopupKind, enqueue_popup_notification}}, sliding_sync::{get_client, submit_async_request, AccountDataAction, MatrixRequest}, utils, verification::VerificationStateAction};
+use crate::{app::ConfirmDeleteAction, logout::logout_confirm_modal::{LogoutAction, LogoutConfirmModalAction}, profile::user_profile::UserProfile, settings::PopulateMode, shared::{avatar::{AvatarState, AvatarWidgetExt}, confirmation_modal::ConfirmationModalContent, file_upload_modal::{FileUploadMetadata, PendingUpload, handle_picked_file, handle_picker_launch_errors}, popup_list::{PopupKind, enqueue_popup_notification}}, sliding_sync::{get_client, submit_async_request, AccountDataAction, MatrixRequest}, utils, verification::VerificationStateAction};
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -179,7 +179,7 @@ script_mod! {
                         text: #(crate::i18n::tr("Upload Avatar")) i18n_text: "Upload Avatar"
                     }
 
-                    upload_avatar_spinner := LoadingSpinner {
+                    upload_avatar_spinner := PacedLoadingSpinner {
                         width: 16, height: 16
                         visible: false
                         draw_bg.color: (COLOR_ACTIVE_PRIMARY)
@@ -202,7 +202,7 @@ script_mod! {
                         text: #(crate::i18n::tr("Delete Avatar")) i18n_text: "Delete Avatar"
                     }
 
-                    delete_avatar_spinner := LoadingSpinner {
+                    delete_avatar_spinner := PacedLoadingSpinner {
                         width: 16, height: 16
                         visible: false
                         draw_bg.color: (COLOR_ACTIVE_PRIMARY)
@@ -260,7 +260,7 @@ script_mod! {
                 text: #(crate::i18n::tr("Save Name")) i18n_text: "Save Name"
             }
 
-            save_name_spinner := LoadingSpinner {
+            save_name_spinner := PacedLoadingSpinner {
                 width: 16, height: 16
                 margin: Inset{left: 5, top: 13} // vertically center with buttons
                 visible: false
@@ -436,12 +436,10 @@ impl MatchEvent for AccountSettings {
             return;
         }
         if self.awaiting_profile {
-            crate::profile::user_profile_cache::process_user_profile_updates(cx);
             if let Some(profile) = crate::home::navigation_tab_bar::get_own_profile(cx) {
                 self.complete_pending_profile(cx, profile);
             }
         }
-        avatar_cache::process_avatar_updates(cx);
 
         let avatar_arrived = self.own_profile.as_mut().is_some_and(|p|
             // the avatar URI is only set while we're still waiting on the image to arrive.
@@ -1031,6 +1029,17 @@ impl AccountSettings {
             }
         });
     }
+    /// Focuses the recovery key input or opens the confirmed reset warning in `CryptoSettings`.
+    pub(crate) fn focus_crypto_settings(
+        &mut self,
+        cx: &mut Cx,
+        pin: crate::matrix_context::SessionPin,
+        target: CryptoSettingsFocusTarget,
+    ) {
+        self.view
+            .crypto_settings(cx, ids!(encryption_recovery))
+            .focus_target(cx, pin, target);
+    }
 }
 
 impl AccountSettingsRef {
@@ -1044,6 +1053,17 @@ impl AccountSettingsRef {
     pub fn restore_after_reapply(&self, cx: &mut Cx) {
         let Some(mut inner) = self.borrow_mut() else { return };
         inner.restore_after_reapply(cx);
+    }
+
+    /// See [`AccountSettings::focus_crypto_settings()`].
+    pub(crate) fn focus_crypto_settings(
+        &self,
+        cx: &mut Cx,
+        pin: crate::matrix_context::SessionPin,
+        target: CryptoSettingsFocusTarget,
+    ) {
+        let Some(mut inner) = self.borrow_mut() else { return };
+        inner.focus_crypto_settings(cx, pin, target);
     }
 }
 

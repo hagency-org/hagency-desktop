@@ -78,7 +78,7 @@ script_mod! {
                         }
                     }
 
-                    card_spinner := LoadingSpinner {
+                    card_spinner := PacedLoadingSpinner {
                         visible: false,
                         width: 18, height: 18,
                         draw_bg.color: (RBX_ACCENT),

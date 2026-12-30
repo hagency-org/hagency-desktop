@@ -2,25 +2,24 @@ use crate::settings::device_sessions::DeviceSessionsWidgetExt;
 
 use makepad_widgets::*;
 
-use crate::{app::AppState, home::navigation_tab_bar::{NavigationBarAction, SelectedTab, get_own_profile}, profile::user_profile::UserProfile, settings::{PopulateMode, account_settings::AccountSettingsWidgetExt, app_settings::AppSettingsWidgetExt, privacy_settings::PrivacySettingsWidgetExt}};
+use crate::{app::AppState, home::navigation_tab_bar::{NavigationBarAction, SelectedTab, get_own_profile}, profile::user_profile::UserProfile, settings::{PopulateMode, account_settings::AccountSettingsWidgetExt, app_settings::AppSettingsWidgetExt, crypto_settings::CryptoSettingsAction, notification_settings::NotificationSettingsWidgetExt, privacy_settings::PrivacySettingsWidgetExt}};
 
-/// Teal "selected" style for a settings category tab (solid RBX_ACCENT + white
-/// text), matching robrix2's segmented-tab look.
+/// Accent "selected" style for a settings category tab.
 fn apply_settings_tab_selected(cx: &mut Cx, button: &mut ButtonRef) {
     script_apply_eval!(cx, button, {
         draw_bg +: {
-            color: mod.widgets.RBX_ACCENT,
-            color_hover: mod.widgets.RBX_ACCENT_HOVER,
-            color_down: mod.widgets.RBX_ACCENT_PRESSED,
+            color: mod.widgets.RINX_ACCENT,
+            color_hover: mod.widgets.RINX_ACCENT_HOVER,
+            color_down: mod.widgets.RINX_ACCENT_DOWN,
             border_size: 0.0,
             border_color: #0000,
             border_color_hover: #0000,
             border_color_down: #0000,
         }
         draw_text +: {
-            color: mod.widgets.RBX_FG_ON_ACCENT,
-            color_hover: mod.widgets.RBX_FG_ON_ACCENT,
-            color_down: mod.widgets.RBX_FG_ON_ACCENT,
+            color: mod.widgets.RINX_ON_ACCENT,
+            color_hover: mod.widgets.RINX_ON_ACCENT,
+            color_down: mod.widgets.RINX_ON_ACCENT,
         }
     });
 }
@@ -31,17 +30,17 @@ fn apply_settings_tab_unselected(cx: &mut Cx, button: &mut ButtonRef) {
     script_apply_eval!(cx, button, {
         draw_bg +: {
             color: #0000,
-            color_hover: mod.widgets.RBX_BG_HOVER,
-            color_down: mod.widgets.RBX_BG_PRESSED,
+            color_hover: mod.widgets.RINX_HOVER,
+            color_down: mod.widgets.RINX_PRESSED,
             border_size: 0.0,
             border_color: #0000,
             border_color_hover: #0000,
             border_color_down: #0000,
         }
         draw_text +: {
-            color: mod.widgets.RBX_FG_SECONDARY,
-            color_hover: mod.widgets.RBX_FG_SECONDARY,
-            color_down: mod.widgets.RBX_FG_SECONDARY,
+            color: mod.widgets.RINX_INK_SECONDARY,
+            color_hover: mod.widgets.RINX_INK_SECONDARY,
+            color_down: mod.widgets.RINX_INK_SECONDARY,
         }
     });
 }
@@ -54,11 +53,11 @@ script_mod! {
     // Selected/unselected colours are applied at runtime (see the two fns above).
     mod.widgets.SettingsCategoryTab = RobrixNeutralIconButton {
         width: Fit, height: Fit,
-        padding: Inset{top: (mod.widgets.SPACE_SM), bottom: (mod.widgets.SPACE_SM), left: (mod.widgets.SPACE_MD), right: (mod.widgets.SPACE_MD)}
+        padding: Inset{top: mod.widgets.RINX_SPACE_2, bottom: mod.widgets.RINX_SPACE_2, left: mod.widgets.RINX_SPACE_3, right: mod.widgets.RINX_SPACE_3}
         spacing: 0,
         icon_walk: Walk{width: 0, height: 0, margin: 0}
-        draw_bg +: { border_radius: (mod.widgets.RBX_RADIUS_XS) }
-        draw_text +: { text_style: (mod.widgets.RBX_TEXT_BODY_STRONG) }
+        draw_bg +: { border_radius: mod.widgets.RINX_RADIUS_XS }
+        draw_text +: { text_style: theme.font_bold { font_size: mod.widgets.RINX_FONT_MD, line_spacing: 1.35 } }
         text: ""
     }
 
@@ -70,16 +69,16 @@ script_mod! {
 
         main_content := SolidView {
             show_bg: true
-            draw_bg.color: (mod.widgets.RBX_BG_CANVAS)
-            padding: Inset{top: (mod.widgets.SPACE_SM), left: (mod.widgets.SETTINGS_CONTENT_PADDING), right: (mod.widgets.SETTINGS_CONTENT_PADDING) },
+            draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
+            padding: Inset{top: mod.widgets.RINX_SPACE_2, left: mod.widgets.RINX_SPACE_4, right: mod.widgets.RINX_SPACE_4 },
             flow: Down
 
             // Header: "Settings" title + close button.
             settings_header := View {
                 flow: Right,
                 width: Fill, height: Fit
-                margin: Inset{top: (mod.widgets.SPACE_SM), left: 0, right: (mod.widgets.SPACE_XS)}
-                spacing: (mod.widgets.SPACE_SM),
+                margin: Inset{top: mod.widgets.RINX_SPACE_2, left: 0, right: mod.widgets.RINX_SPACE_1}
+                spacing: mod.widgets.RINX_SPACE_2,
                 align: Align{y: 0.5}
 
                 settings_header_title := TitleLabel {
@@ -88,8 +87,8 @@ script_mod! {
                     margin: 0,
                     text: #(crate::i18n::tr("Settings")) i18n_text: "Settings"
                     draw_text +: {
-                        text_style: (mod.widgets.RBX_TEXT_PAGE_TITLE),
-                        color: (mod.widgets.RBX_FG_PRIMARY)
+                        text_style: theme.font_bold { font_size: mod.widgets.RINX_FONT_XL, line_spacing: 1.25 },
+                        color: mod.widgets.RINX_INK
                     }
                 }
 
@@ -99,35 +98,36 @@ script_mod! {
                     height: Fit,
                     spacing: 0,
                     margin: 0,
-                    padding: (mod.widgets.SPACE_MD),
+                    padding: mod.widgets.RINX_SPACE_3,
                     draw_bg +: {
                         color: #0000
-                        color_hover: (mod.widgets.RBX_BG_HOVER)
-                        color_down: (mod.widgets.RBX_BG_PRESSED)
+                        color_hover: mod.widgets.RINX_HOVER
+                        color_down: mod.widgets.RINX_PRESSED
                         border_size: 0.0
                         border_color: #0000
                         border_color_hover: #0000
                         border_color_down: #0000
-                        border_radius: (mod.widgets.RBX_RADIUS_XS)
+                        border_radius: mod.widgets.RINX_RADIUS_XS
                     }
-                    draw_icon +: { svg: (ICON_CLOSE), color: (mod.widgets.RBX_FG_SECONDARY) }
+                    draw_icon +: { svg: (ICON_CLOSE), color: mod.widgets.RINX_INK_SECONDARY }
                     icon_walk: Walk{width: 14, height: 14}
                 }
             }
 
-            header_divider := LineH { padding: 0, margin: Inset{top: (mod.widgets.SPACE_SM), bottom: (mod.widgets.SPACE_SM)} }
+            header_divider := LineH { padding: 0, margin: Inset{top: mod.widgets.RINX_SPACE_2, bottom: mod.widgets.RINX_SPACE_2} }
 
             // Account, device security and application preferences.
             settings_category_tabs := View {
                 width: Fill, height: Fit
                 flow: Flow.Right{wrap: true}
                 align: Align{y: 0.5}
-                spacing: (mod.widgets.SPACE_SM)
-                wrap_spacing: (mod.widgets.SPACE_SM)
-                margin: Inset{left: (mod.widgets.SPACE_XS), right: (mod.widgets.SPACE_XS), bottom: (mod.widgets.SPACE_SM)}
+                spacing: mod.widgets.RINX_SPACE_2
+                wrap_spacing: mod.widgets.RINX_SPACE_2
+                margin: Inset{left: mod.widgets.RINX_SPACE_1, right: mod.widgets.RINX_SPACE_1, bottom: mod.widgets.RINX_SPACE_2}
 
                 category_account_button := mod.widgets.SettingsCategoryTab { text: #(crate::i18n::tr("Account")) i18n_text: "Account" }
                 category_devices_button := mod.widgets.SettingsCategoryTab { text: #(crate::i18n::tr("Devices and sessions")) i18n_text: "Devices and sessions" }
+                category_notifications_button := mod.widgets.SettingsCategoryTab { text: #(crate::i18n::tr("Notifications")) i18n_text: "Notifications" }
                 category_preferences_button := mod.widgets.SettingsCategoryTab { text: #(crate::i18n::tr("Preferences")) i18n_text: "Preferences" }
                 category_privacy_button := mod.widgets.SettingsCategoryTab { text: #(crate::i18n::tr("Privacy")) i18n_text: "Privacy" }
                 category_about_button := mod.widgets.SettingsCategoryTab { text: #(crate::i18n::tr("About")) i18n_text: "About" }
@@ -153,6 +153,13 @@ script_mod! {
                 devices_settings_page := ScrollYView {
                     width: Fill height: Fill flow: Down
                     device_sessions := DeviceSessions {}
+                }
+                notifications_settings_page := ScrollYView {
+                    width: Fill, height: Fill
+                    flow: Down
+                    padding: Inset{right: 12}
+                    notification_settings := NotificationSettings {}
+                    View { width: Fill, height: 20 }
                 }
                 preferences_settings_page := ScrollYView {
                     width: Fill, height: Fill
@@ -195,6 +202,7 @@ enum SettingsCategory {
     #[default]
     Account,
     Devices,
+    Notifications,
     Preferences,
     Privacy,
     About,
@@ -228,12 +236,49 @@ impl Widget for SettingsScreen {
             } else if self.view.button(cx, ids!(category_devices_button)).clicked(actions) {
                 self.set_selected_category(cx, SettingsCategory::Devices);
                 self.view.device_sessions(cx, ids!(device_sessions)).refresh(cx);
+            } else if self.view.button(cx, ids!(category_notifications_button)).clicked(actions) {
+                self.set_selected_category(cx, SettingsCategory::Notifications);
+                if let Some(app_state) = scope.data.get::<AppState>() {
+                    self.view.notification_settings(cx, ids!(notification_settings)).populate(cx, &app_state.app_prefs);
+                }
             } else if self.view.button(cx, ids!(category_preferences_button)).clicked(actions) {
                 self.set_selected_category(cx, SettingsCategory::Preferences);
+                if let Some(app_state) = scope.data.get::<AppState>() {
+                    self.view.app_settings(cx, ids!(app_settings)).populate(cx, &app_state.app_prefs);
+                }
             } else if self.view.button(cx, ids!(category_privacy_button)).clicked(actions) {
                 self.set_selected_category(cx, SettingsCategory::Privacy);
+                if let Some(app_state) = scope.data.get::<AppState>() {
+                    self.view.privacy_settings(cx, ids!(privacy_settings)).populate(cx, &app_state.app_prefs);
+                }
             } else if self.view.button(cx, ids!(category_about_button)).clicked(actions) {
                 self.set_selected_category(cx, SettingsCategory::About);
+            }
+            for action in actions {
+                if let Some(focus) = action.downcast_ref::<CryptoSettingsAction>()
+                    && focus.pin.is_current()
+                {
+                    let switched_tab = self.selected_category != SettingsCategory::Account;
+                    if switched_tab {
+                        self.set_selected_category(cx, SettingsCategory::Account);
+                        self.view
+                            .account_settings(cx, ids!(account_settings))
+                            .focus_crypto_settings(cx, focus.pin.clone(), focus.target);
+                    }
+                    let page = self.view.view(cx, ids!(account_settings_page));
+                    let recovery_rect = page
+                        .widget(cx, ids!(account_settings.encryption_recovery))
+                        .area()
+                        .rect(cx);
+                    if recovery_rect.size.y > 0.0 {
+                        if let Some(mut inner) = page.borrow_mut() {
+                            inner.scroll_into_view_abs(cx, recovery_rect);
+                        }
+                    } else {
+                        page.set_scroll_pos(cx, dvec2(0.0, 0.0));
+                    }
+                    self.redraw(cx);
+                }
             }
         }
 
@@ -347,11 +392,18 @@ impl SettingsScreen {
         match mode {
             PopulateMode::Initial => {
                 self.view.account_settings(cx, ids!(account_settings)).populate(cx, profile);
+                self.view.notification_settings(cx, ids!(notification_settings)).populate(cx, &app_state.app_prefs);
                 self.view.app_settings(cx, ids!(app_settings)).populate(cx, &app_state.app_prefs);
-                self.view.privacy_settings(cx, ids!(privacy_settings)).populate(cx);
+                self.view.privacy_settings(cx, ids!(privacy_settings)).populate(cx, &app_state.app_prefs);
             }
             PopulateMode::AfterReapply => {
                 self.view.account_settings(cx, ids!(account_settings)).restore_after_reapply(cx);
+                self.view
+                    .notification_settings(cx, ids!(notification_settings))
+                    .restore_after_reapply(cx, &app_state.app_prefs);
+                self.view
+                    .privacy_settings(cx, ids!(privacy_settings))
+                    .restore_after_reapply(cx, &app_state.app_prefs);
             }
         }
     }
@@ -366,6 +418,7 @@ impl SettingsScreen {
         let page = match self.selected_category {
             SettingsCategory::Account => id!(account_settings_page),
             SettingsCategory::Devices => id!(devices_settings_page),
+            SettingsCategory::Notifications => id!(notifications_settings_page),
             SettingsCategory::Preferences => id!(preferences_settings_page),
             SettingsCategory::Privacy => id!(privacy_settings_page),
             SettingsCategory::About => id!(about_settings_page),
@@ -375,6 +428,7 @@ impl SettingsScreen {
         let tabs = [
             (SettingsCategory::Account, ids!(category_account_button)),
             (SettingsCategory::Devices, ids!(category_devices_button)),
+            (SettingsCategory::Notifications, ids!(category_notifications_button)),
             (SettingsCategory::Preferences, ids!(category_preferences_button)),
             (SettingsCategory::Privacy, ids!(category_privacy_button)),
             (SettingsCategory::About, ids!(category_about_button)),

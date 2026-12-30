@@ -12,7 +12,14 @@ pub(crate) async fn events_of_type(client: &Client, room_id: &RoomId, event_type
         .send(get_state_events::v3::Request::new(room_id.to_owned()))
         .await
         .map_err(|error| crate::i18n::format("Room memory is unavailable right now: {reason}", &[("reason", error.to_string())]))?;
-    Ok(of_type(response.room_state.iter().filter_map(|raw| serde_json::from_str(raw.json().get()).ok()), event_type))
+    Ok(of_type(
+        response
+            .room_state
+            .iter()
+            .filter(|raw| raw.json().get().contains(event_type))
+            .filter_map(|raw| serde_json::from_str(raw.json().get()).ok()),
+        event_type,
+    ))
 }
 
 /// The events of one type from a full state listing.

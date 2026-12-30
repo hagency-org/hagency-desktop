@@ -1,6 +1,7 @@
 //! Native Moments surfaces; content comes from the active Matrix account.
-use std::{collections::{BTreeSet, HashMap}, path::PathBuf};
+use std::{collections::{BTreeSet, HashMap}, path::{Path, PathBuf}, sync::{Arc, Mutex}};
 use makepad_widgets::*;
+use crate::shared::file_upload_modal::{current_selection, load_file_metadata, local_selection};
 use ruma::{OwnedUserId, OwnedRoomId, OwnedEventId, TransactionId};
 use crate::{
     sliding_sync::{current_user_id, spawn_async_task},
@@ -140,8 +141,87 @@ struct Completed {
 struct Picked {
     owner: OwnedUserId,
     session: u64,
-    result: Result<PathBuf, String>,
+    epoch: u64,
+    result: Result<Arc<DraftMedia>, String>,
 }
+
+/// A picker callback may arrive after the composer or account has closed.
+/// Only a composer that accepts the action takes ownership of the draft.
+#[derive(Debug)]
+struct DraftMedia(Mutex<Option<PathBuf>>);
+
+impl Drop for DraftMedia {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.get_mut().unwrap().take() {
+            let _ = std::fs::remove_file(&path);
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
+    }
+}
+
+fn stage_media(
+    root: &Path,
+    epoch: u64,
+    source: robius_file_picker::LocalFile,
+) -> Result<Arc<DraftMedia>, String> {
+    let (file, _) = load_file_metadata(epoch, source)?;
+    if file.size > 25 * 1024 * 1024 {
+        return Err(crate::i18n::tr("Each photo or video must be at most 25 MB.").into());
+    }
+    let mime = file.mime_type.as_str();
+    if !(mime.starts_with("image/") || mime.starts_with("video/")) {
+        return Err(crate::i18n::tr("Choose an image or video.").into());
+    }
+    // Saved drafts contain paths only. Keep the selected media type through
+    // restore and retry, even when the native picker returned a cache key.
+    let mut name = PathBuf::from(file.file_name());
+    if mime_guess::from_path(&name).first_raw() != Some(mime) {
+        let extension = match mime {
+            "image/jpg" | "image/jpeg" | "image/pjpeg" => "jpg",
+            "video/quicktime" => "mov",
+            _ => mime_guess::get_mime_extensions_str(mime)
+                .and_then(|exts| exts.iter().copied().find(|ext| mime_guess::from_ext(ext).first_raw() == Some(mime)))
+                .ok_or_else(|| crate::i18n::tr("Choose an image or video.").to_string())?,
+        };
+        name.set_extension(extension);
+        if name.as_os_str().len() > 255 {
+            name = PathBuf::from(format!("media.{extension}"));
+        }
+    }
+    let dir = root.join("moments-drafts").join(TransactionId::new().as_str());
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(name);
+    let staged = Arc::new(DraftMedia(Mutex::new(Some(path.clone()))));
+    // Use ordinary reads and writes here too. Kernel file-copy shortcuts
+    // can be blocked by the HarmonyOS application sandbox.
+    use std::io::{Read, Write};
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut output = options.open(&path).map_err(|e| e.to_string())?;
+    let mut input = std::fs::File::open(file.path()).map_err(|e| e.to_string())?.take(file.size);
+    let mut buffer = [0u8; 64 * 1024];
+    while input.limit() > 0 {
+        let count = input.limit().min(buffer.len() as u64) as usize;
+        input.read_exact(&mut buffer[..count]).map_err(|e| e.to_string())?;
+        output.write_all(&buffer[..count]).map_err(|e| e.to_string())?;
+    }
+    Ok(staged)
+}
+
 /// The gap between photos in a Moments photo grid.
 const ALBUM_GAP: f64 = 3.0;
 const CAPTION: f64 = if cfg!(target_os = "macos") { 28.0 } else { 0.0 };
@@ -164,8 +244,8 @@ script_mod! {
     let Cell = View {width: Fill height: Fill}
     mod.widgets.MomentsPanel = #(MomentsPanel::register_widget(vm)) {
         ..mod.widgets.SolidView
-        width: Fill height: Fill flow: Down draw_bg.color: mod.widgets.RINX_PAGE
-        padding: Inset{top: SAFE_INSET_PAD_TOP + #(CAPTION) bottom: SAFE_INSET_PAD_BOTTOM}
+        width: Fill height: Fill flow: Down draw_bg +: {color: instance(mod.widgets.RINX_PAGE)}
+        padding: Inset{top: SAFE_INSET_PAD_TOP + #(CAPTION) left: SAFE_INSET_PAD_LEFT right: SAFE_INSET_PAD_RIGHT bottom: SAFE_INSET_PAD_BOTTOM}
         header := DetailHeader {title.text: #(crate::i18n::tr("Moments")) title.i18n_text: "Moments"}
         moments_status := Hint {margin: Inset{left: 16 right: 16 top: 6 bottom: 6}}
         feed_page := View {width: Fill height: Fill flow: Down
@@ -177,12 +257,17 @@ script_mod! {
             }
             moments_feed := PortalList {width: Fill height: Fill
                 Cover := SolidView {width: Fill height: 158 flow: Down padding: 22 align: Align{y: 1.0} spacing: 8
-                    draw_bg.color: mod.widgets.RINX_FIELD
+                    draw_bg +: {color: instance(mod.widgets.RINX_FIELD)}
                     cover_name := Label {width: Fill flow: Flow.Right{wrap: true} draw_text +: {color: mod.widgets.RINX_INK text_style: theme.font_bold{font_size: (19 * mod.widgets.RINX_TEXT_SCALE)}}}
                     Label {text: #(crate::i18n::tr("Small moments, shared with friends")) i18n_text: "Small moments, shared with friends" draw_text +: {color: mod.widgets.RINX_MUTED text_style: theme.font_regular{font_size: (10 * mod.widgets.RINX_TEXT_SCALE)}}}
                 }
                 Post := NavigationBarButton {width: Fill height: Fit flow: Right padding: 16 spacing: 12 align: Align{x: 0.0 y: 0.0}
-                    draw_bg +: {color_hover: mod.widgets.RINX_HOVER border_radius: 0 get_color: fn() -> vec4{return mod.widgets.RINX_ON_ACCENT.mix(self.color_hover,self.hover)}}
+                    draw_bg +: {
+                        color_rest: instance(mod.widgets.RINX_SURFACE)
+                        color_hover: instance(mod.widgets.RINX_HOVER)
+                        border_radius: 0
+                        get_color: fn() -> vec4 {return self.color_rest.mix(self.color_hover, max(self.hover, self.focus))}
+                    }
                     post_avatar := MobileAvatar {width: 38 height: 38}
                     View {width: Fill height: Fit flow: Down spacing: 10
                     post_author := Label {width: Fill max_lines: 1 text_overflow: Ellipsis draw_text +: {color: mod.widgets.RINX_ACCENT text_style: theme.font_bold{font_size: (12 * mod.widgets.RINX_TEXT_SCALE)}}}
@@ -196,10 +281,10 @@ script_mod! {
                     }
                     post_meta := Hint {}
                     post_interactions := Hint {draw_text.color: mod.widgets.RINX_ACCENT}
-                    SolidView {width: Fill height: 0.5 draw_bg.color: mod.widgets.RINX_BORDER}
+                    SolidView {width: Fill height: 0.5 draw_bg +: {color: instance(mod.widgets.RINX_BORDER)}}
                     }
                 }
-                Filler := SolidView {width: Fill height: 100 draw_bg.color: mod.widgets.RINX_SURFACE}
+                Filler := SolidView {width: Fill height: 100 draw_bg +: {color: instance(mod.widgets.RINX_SURFACE)}}
                 Empty := View {width: Fill height: Fit padding: 24
                     empty_text := Body {text: #(crate::i18n::tr("No posts yet. Post your first moment, or accept a friend's timeline invitation.")) i18n_text: "No posts yet. Post your first moment, or accept a friend's timeline invitation."}
                 }
@@ -261,7 +346,8 @@ script_mod! {
                 }
             }
             editor_hint := Hint {visible: false margin: Inset{left: 16 right: 16}}
-            View {width: Fill height: 54 flow: Right padding: 8 spacing: 8
+            // The panel's RINX_PAGE surface continues through the bottom inset.
+            comment_bar := View {width: Fill height: 54 flow: Right padding: 8 spacing: 8
                 moments_comment := TextInput {width: Fill height: Fill empty_text: #(crate::i18n::tr("Comment")) i18n_empty_text: "Comment"}
                 moments_comment_send := RobrixPositiveIconButton {text: #(crate::i18n::tr("Send")) i18n_text: "Send" width: Fit{min: FitBound.Abs(60.0)} height: Fill padding: Inset{left: 14 right: 14 top: 0 bottom: 0} spacing: 0 icon_walk: Walk{width: 0 height: 0}}
             }
@@ -272,22 +358,30 @@ script_mod! {
                 Body {width: Fill text: #(crate::i18n::tr("Share with everyone I chat with 1-on-1")) i18n_text: "Share with everyone I chat with 1-on-1"}
                 share_dm_contacts := ToggleFlat {
                     width: 46 height: 28 padding: 0 text: "" label_walk: Walk{width: 0 height: 0}
-                    draw_bg +: {pixel: fn() {
-                        let sdf = Sdf2d.viewport(self.pos * self.rect_size)
-                        sdf.box(0.0, 0.0, 46.0, 28.0, 14.0)
-                        sdf.fill((mod.widgets.RINX_PRESSED).mix(mod.widgets.RINX_ACCENT, self.active))
-                        sdf.circle(14.0 + 18.0 * self.active, 14.0, 12.0)
-                        sdf.fill(mod.widgets.RINX_SURFACE)
-                        return sdf.result
-                    }}
+                    draw_bg +: {
+                        track_off: instance(mod.widgets.RINX_PRESSED)
+                        track_on: instance(mod.widgets.RINX_ACCENT)
+                        knob: instance(mod.widgets.RINX_SURFACE)
+                        pixel: fn() {
+                            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                            sdf.box(0.0, 0.0, 46.0, 28.0, 14.0)
+                            sdf.fill(self.track_off.mix(self.track_on, self.active))
+                            sdf.circle(14.0 + 18.0 * self.active, 14.0, 12.0)
+                            sdf.fill(self.knob)
+                            return sdf.result
+                        }
+                    }
                 }
             }
-            Hint {text: #(crate::i18n::tr("DM contacts who use Rinx and share this way join your audience automatically, and you join theirs. On by default; your Matrix profile shows that you share this way.")) i18n_text: "DM contacts who use Rinx and share this way join your audience automatically, and you join theirs. On by default; your Matrix profile shows that you share this way."}
-            Hint {text: #(crate::i18n::tr("One audience for all your posts. Viewers see each other's comments, likes and membership. Removing a viewer prevents future access after sync; it cannot recall content already received.")) i18n_text: "One audience for all your posts. Viewers see each other's comments, likes and membership. Removing a viewer prevents future access after sync; it cannot recall content already received."}
-            audience_name := Body {draw_text.color: mod.widgets.RINX_ACCENT}
-            setup_recovery := View {visible: false width: Fill height: Fit flow: Down spacing: 6
-                Hint {text: #(crate::i18n::tr("If earlier setup never completed, retry after reconnecting. Any duplicate timelines stay separate; their audiences will never be merged.")) i18n_text: "If earlier setup never completed, retry after reconnecting. Any duplicate timelines stay separate; their audiences will never be merged."}
-                moments_retry_setup := ActionButton {text: #(crate::i18n::tr("Retry timeline setup")) i18n_text: "Retry timeline setup"}
+            // Keep long audience notices from pushing the invitation field below the keyboard.
+            ScrollYView {width: Fill height: Fit{max: FitBound.Rel{base: Base.Full, factor: 0.4}} flow: Down spacing: 12
+                Hint {text: #(crate::i18n::tr("DM contacts who use Rinx and share this way join your audience automatically, and you join theirs. On by default; your Matrix profile shows that you share this way.")) i18n_text: "DM contacts who use Rinx and share this way join your audience automatically, and you join theirs. On by default; your Matrix profile shows that you share this way."}
+                Hint {text: #(crate::i18n::tr("One audience for all your posts. Viewers see each other's comments, likes and membership. Removing a viewer prevents future access after sync; it cannot recall content already received.")) i18n_text: "One audience for all your posts. Viewers see each other's comments, likes and membership. Removing a viewer prevents future access after sync; it cannot recall content already received."}
+                audience_name := Body {draw_text.color: mod.widgets.RINX_ACCENT}
+                setup_recovery := View {visible: false width: Fill height: Fit flow: Down spacing: 6
+                    Hint {text: #(crate::i18n::tr("If earlier setup never completed, retry after reconnecting. Any duplicate timelines stay separate; their audiences will never be merged.")) i18n_text: "If earlier setup never completed, retry after reconnecting. Any duplicate timelines stay separate; their audiences will never be merged."}
+                    moments_retry_setup := ActionButton {text: #(crate::i18n::tr("Retry timeline setup")) i18n_text: "Retry timeline setup"}
+                }
             }
             audience_list := PortalList {width: Fill height: Fill
                 Member := View {width: Fill height: Fit flow: Down padding: Inset{top: 8 bottom: 8} spacing: 5
@@ -334,6 +428,8 @@ pub struct MomentsPanel {
     source: ScriptObjectRef,
     #[deref]
     view: View,
+    #[rust]
+    compose_focus: crate::home::mobile::FormFocus,
     #[rust]
     owner: Option<OwnedUserId>,
     #[rust]
@@ -428,6 +524,39 @@ fn composer_draft_from_bytes(bytes: Option<&[u8]>) -> ComposerDraft {
 #[cfg(test)]
 mod draft_tests {
     use super::*;
+
+    #[test]
+    fn picked_upload_moments_draft_retains_type_and_cleans_unclaimed_copies() {
+        let root = tempfile::tempdir().unwrap();
+        let epoch = crate::account_session::epoch();
+        for (mime, accept) in [("video/mp4", false), ("image/jpeg", true)] {
+            let source = robius_file_picker::LocalFile::from_bytes("cache", Some(mime), b"media").unwrap();
+            let temporary = source.path().to_owned();
+            let staged = stage_media(root.path(), epoch, source).unwrap();
+            assert!(!temporary.exists());
+            let path = staged.0.lock().unwrap().as_ref().unwrap().clone();
+            assert_eq!(std::fs::read(&path).unwrap(), b"media");
+            assert_eq!(mime_guess::from_path(&path).first_raw(), Some(mime));
+            if accept {
+                assert_eq!(staged.0.lock().unwrap().take().unwrap(), path);
+            }
+            drop(staged);
+            assert_eq!(path.exists(), accept);
+            assert_eq!(path.parent().unwrap().exists(), accept);
+        }
+        #[cfg(unix)]
+        {
+            let long_name = "a".repeat(255);
+            let long_source = robius_file_picker::LocalFile::from_bytes(&long_name, Some("image/jpeg"), b"media").unwrap();
+            let long_staged = stage_media(root.path(), epoch, long_source).unwrap();
+            let long_path = long_staged.0.lock().unwrap().as_ref().unwrap().clone();
+            assert_eq!(long_path.file_name().unwrap(), "media.jpg");
+            drop(long_staged);
+            assert!(!long_path.exists());
+        }
+        let document = robius_file_picker::LocalFile::from_bytes("notes.txt", None, b"text").unwrap();
+        assert!(stage_media(root.path(), epoch, document).is_err());
+    }
 
     #[test]
     fn switching_to_account_without_draft_clears_previous_composer() {
@@ -774,44 +903,15 @@ impl MomentsPanel {
             return;
         };
         let session = self.session;
+        let epoch = crate::account_session::epoch();
         let result = robius_file_picker::FileDialog::new().pick_image_or_video(move |picked| {
-            let result = (|| -> Result<Option<PathBuf>, String> {
-                let Some(file) = picked.map_err(|e| e.to_string())? else {
-                    return Ok(None);
-                };
-                let local = file.into_local_file().map_err(|e| e.to_string())?;
-                let size = std::fs::metadata(local.path())
-                    .map_err(|e| e.to_string())?
-                    .len();
-                if size > 25 * 1024 * 1024 {
-                    return Err(crate::i18n::tr("Each photo or video must be at most 25 MB.").into());
-                }
-                let dir = crate::persistence::persistent_state_dir(&owner)
-                    .join("moments-drafts")
-                    .join(TransactionId::new().as_str());
-                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                let path = dir.join(local.path().file_name().unwrap_or_default());
-                std::fs::copy(local.path(), &path).map_err(|e| e.to_string())?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-                        .map_err(|e| e.to_string())?;
-                }
-                Ok(Some(path))
-            })();
-            match result {
-                Ok(None) => {}
-                Ok(Some(path)) => Cx::post_action(Picked {
-                    owner,
-                    session,
-                    result: Ok(path),
-                }),
-                Err(e) => Cx::post_action(Picked {
-                    owner,
-                    session,
-                    result: Err(e),
-                }),
+            let result = match local_selection(epoch, picked) {
+                Ok(None) => return,
+                Err(e) => Err(e),
+                Ok(Some(local)) => stage_media(&crate::persistence::persistent_state_dir(&owner), epoch, local),
+            };
+            if current_selection(epoch) {
+                Cx::post_action(Picked { owner, session, epoch, result });
             }
         });
         if let Err(e) = result {
@@ -894,6 +994,12 @@ impl Widget for MomentsPanel {
             self.back(cx);
             return;
         }
+        if matches!(event, Event::Background) {
+            cx.stop_timer(self.timer);
+            self.timer = Timer::empty();
+        } else if matches!(event, Event::Foreground) && self.owner.is_some() && self.timer.is_empty() {
+            self.timer = cx.start_interval(12.0);
+        }
         if self.timer.is_event(event).is_some()
             && !self.busy
             && matches!(self.page, Page::Feed | Page::Details)
@@ -907,9 +1013,6 @@ impl Widget for MomentsPanel {
             );
         }
         self.view.handle_event(cx, event, scope);
-        if matches!(event, Event::Signal) {
-            crate::avatar_cache::process_avatar_updates(cx);
-        }
         let Event::Actions(actions) = event else {
             return;
         };
@@ -1024,10 +1127,14 @@ impl Widget for MomentsPanel {
                 self.redraw(cx);
             }
             if let Some(picked) = action.downcast_ref::<Picked>() {
-                if Some(&picked.owner) == self.owner.as_ref() && picked.session == self.session {
+                if Some(&picked.owner) == self.owner.as_ref() && picked.session == self.session
+                    && current_selection(picked.epoch) && self.page == Page::Compose
+                    && self.paths.len() < MAX_MEDIA
+                {
                     match &picked.result {
-                        Ok(path) => {
-                            self.paths.push(path.clone());
+                        Ok(media) => {
+                            let Some(path) = media.0.lock().unwrap().take() else { continue };
+                            self.paths.push(path);
                             self.save_draft(cx);
                         }
                         Err(e) => self.status = e.clone(),
@@ -1636,6 +1743,7 @@ impl Widget for MomentsPanel {
                 Self::show_media(cx, &preview, asset, cache, true);
             }
         }
+        let walk = crate::home::mobile::modal_walk(cx, walk, self.view.layout.padding.bottom);
         while let Some(step) = self.view.draw_walk(cx, scope, walk).step() {
             let Some(mut list) = step.borrow_mut::<PortalList>() else {
                 continue;
@@ -1814,6 +1922,8 @@ impl Widget for MomentsPanel {
                 self.view.area().redraw(cx);
             }
         }
+        let compose = self.view(cx, ids!(compose_page));
+        self.compose_focus.reveal(cx, compose, &[id!(moments_body)]);
         DrawStep::done()
     }
 }
@@ -1950,6 +2060,67 @@ mod navigation_tests {
             content: super::super::model::post_content("Published text", &[]),
             edited: false,
         }
+    }
+
+    #[test]
+    fn moments_keyboard_keeps_header_and_comment_bar_inside_the_visible_window() {
+        use makepad_widgets::{event::Ease, makepad_draw::cx_draw::CxDraw};
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let root = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::app::register_widgets(vm);
+            vm.bx.captured_errors = Some(Vec::new());
+            let value = script_eval!(vm, {
+                use mod.prelude.widgets.*
+                mod.widgets.KeyboardView {
+                    keyboard_resize: true
+                    modal := mod.widgets.Modal {
+                        content := mod.widgets.MomentsPanel {padding: Inset{top: 44 bottom: 34}}
+                    }
+                }
+            });
+            let root = WidgetRef::script_from_value(vm, value);
+            root.register_as_ui_root(vm);
+            assert!(vm.take_errors().is_empty());
+            root
+        });
+        let panel = root.widget(&cx, ids!(modal.content));
+        panel.borrow_mut::<MomentsPanel>().unwrap().page = Page::Details;
+        root.modal(&cx, ids!(modal)).open(&mut cx);
+        let size = dvec2(390.0, 844.0);
+        let pass = DrawPass::new(&mut cx);
+        pass.set_size(&mut cx, size);
+        let mut list = DrawList2d::new(&mut cx);
+        let overlay = cx.with_vm(|vm| Overlay::script_new(vm));
+        for height in [0.0, 310.0, 368.0, 0.0] {
+            let vk = if height > 0.0 {
+                VirtualKeyboardEvent::WillShow {time: 0.0, height, duration: 0.0, ease: Ease::Linear}
+            } else {
+                VirtualKeyboardEvent::WillHide {time: 0.0, height, duration: 0.0, ease: Ease::Linear}
+            };
+            root.handle_event(&mut cx, &Event::VirtualKeyboard(vk), &mut Scope::empty());
+            {
+                let event = DrawEvent {redraw_all: true, ..DrawEvent::default()};
+                let mut draw = CxDraw::new(&mut cx, &event);
+                let mut cx = Cx2d::new(&mut draw);
+                cx.begin_pass(&pass, None);
+                list.begin_always(&mut cx);
+                overlay.begin(&mut cx);
+                cx.begin_root_turtle(size, Layout::flow_overlay());
+                root.draw_all(&mut cx, &mut Scope::empty());
+                cx.end_pass_sized_turtle();
+                overlay.end(&mut cx);
+                list.end(&mut cx);
+                cx.end_pass(&pass);
+            }
+            let header = panel.widget(&cx, ids!(header)).area().rect(&cx);
+            let bar = panel.widget(&cx, ids!(comment_bar)).area().rect(&cx);
+            let bottom = size.y - height.max(34.0);
+            assert!((header.pos.y - 44.0).abs() < 0.5, "{header:?}");
+            assert!((bar.pos.y + bar.size.y - bottom).abs() < 0.5, "{bar:?} expected {bottom}");
+            assert!(bar.size.y >= 54.0 && header.size.y > 0.0);
+        }
+        root.modal(&cx, ids!(modal)).close(&mut cx);
     }
 
     #[test]

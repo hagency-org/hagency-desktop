@@ -1,4 +1,4 @@
-use std::{ops::Deref, sync::{Arc, Mutex}};
+use std::{ops::Deref, sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}}};
 use hashbrown::{hash_map::RawEntryMut, HashMap};
 use makepad_widgets::{error, SignalToUI};
 use matrix_sdk::{media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings}, ruma::{events::room::MediaSource, OwnedMxcUri}, Error, HttpError};
@@ -30,6 +30,139 @@ pub enum MediaCacheEntry {
 pub type MediaCacheEntryRef = Arc<Mutex<MediaCacheEntry>>;
 
 
+// Evict the least recently accessed completed previews across room caches.
+// A renderer, decoder or viewer holding another Arc keeps its bytes charged.
+struct PreviewSlot {
+    entry: std::sync::Weak<Mutex<MediaCacheEntry>>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct Previews {
+    entries: HashMap<usize, PreviewSlot>,
+    generation: u64,
+}
+
+impl Previews {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn touch(&mut self, entry: &MediaCacheEntryRef) {
+        let key = Arc::as_ptr(entry) as usize;
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        if let Some(slot) = self.entries.get_mut(&key) {
+            if slot.entry.strong_count() == 0 {
+                slot.entry = Arc::downgrade(entry);
+            }
+            slot.last_used = generation;
+            return;
+        }
+        if self.entries.len() >= 512 {
+            self.entries.retain(|_, slot| slot.entry.strong_count() != 0);
+        }
+        self.entries.insert(
+            key,
+            PreviewSlot {
+                entry: Arc::downgrade(entry),
+                last_used: generation,
+            },
+        );
+    }
+}
+
+static PREVIEWS: std::sync::LazyLock<Mutex<Previews>> =
+    std::sync::LazyLock::new(|| Mutex::new(Previews::new()));
+static LOADED_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn touch(entry: &MediaCacheEntryRef) {
+    PREVIEWS.lock().unwrap().touch(entry);
+}
+
+fn evict(previews: &mut Previews) -> bool {
+    for _ in 0..8 {
+        let mut dead = Vec::new();
+        let mut oldest: Option<(usize, u64, MediaCacheEntryRef)> = None;
+        for (&key, slot) in &previews.entries {
+            let Some(entry) = slot.entry.upgrade() else {
+                dead.push(key);
+                continue;
+            };
+            if let Some((_, best_gen, _)) = &oldest && slot.last_used >= *best_gen {
+                continue;
+            }
+            let Ok(value) = entry.try_lock() else { continue };
+            if matches!(&*value, MediaCacheEntry::Loaded(data) if Arc::strong_count(data) == 1) {
+                drop(value);
+                oldest = Some((key, slot.last_used, entry));
+            }
+        }
+        for key in dead {
+            previews.entries.remove(&key);
+        }
+        let Some((key, _, entry)) = oldest else {
+            return false;
+        };
+        if let Ok(mut value) = entry.try_lock()
+            && matches!(&*value, MediaCacheEntry::Loaded(data) if Arc::strong_count(data) == 1)
+        {
+            *value = MediaCacheEntry::NotCached;
+            previews.entries.remove(&key);
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn release_oldest_preview() -> bool {
+    evict(&mut PREVIEWS.lock().unwrap())
+}
+
+/// A skeleton is cacheable once its row watches the actual in-flight entry.
+/// Weak references neither extend media lifetimes nor count as fetch owners.
+pub(crate) struct PendingRows<T> {
+    pub row: Option<usize>,
+    waiting: std::collections::BTreeMap<usize, Vec<(std::sync::Weak<Mutex<T>>, std::time::Instant)>>,
+}
+impl<T> PendingRows<T> {
+    pub const fn new() -> Self {
+        Self { row: None, waiting: std::collections::BTreeMap::new() }
+    }
+    pub fn watch(&mut self, entry: &Arc<Mutex<T>>) {
+        let Some(row) = self.row else { return };
+        let entries = self.waiting.entry(row).or_default();
+        if !entries.iter().any(|(weak, _)| weak.as_ptr() == Arc::as_ptr(entry)) {
+            entries.push((Arc::downgrade(entry), std::time::Instant::now()));
+        }
+    }
+    pub fn pending(&self) -> bool { !self.waiting.is_empty() }
+    pub fn forget(&mut self, range: std::ops::Range<usize>) {
+        self.waiting.retain(|row, _| !range.contains(row));
+    }
+    pub fn settle(&mut self, drawn: &mut rangemap::RangeSet<usize>, pending: impl Fn(&mut T, bool) -> bool) -> bool {
+        self.settle_with_deadline(drawn, Some(90), pending)
+    }
+    fn settle_with_deadline(&mut self, drawn: &mut rangemap::RangeSet<usize>, seconds: Option<u64>, pending: impl Fn(&mut T, bool) -> bool) -> bool {
+        let mut changed = false;
+        self.waiting.retain(|row, entries| {
+            let ready = entries.iter().any(|(weak, since)| {
+                let Some(entry) = weak.upgrade() else { return true };
+                // Only the cache and this temporary reference remain after
+                // cancellation. A lost update or a hung worker also has a bound.
+                let abandoned = Arc::strong_count(&entry) <= 2 || seconds.is_some_and(|limit| since.elapsed().as_secs() >= limit);
+                !pending(&mut *entry.lock().unwrap(), abandoned)
+            });
+            if ready {
+                drawn.remove(*row..*row + 1);
+                changed = true;
+            }
+            !ready
+        });
+        changed
+    }
+}
+
 /// A cache of fetched media, indexed by Matrix URI.
 ///
 /// A single Matrix URI may have multiple media formats associated with it,
@@ -42,6 +175,9 @@ pub struct MediaCache {
     /// A channel to send updates to a particular timeline when a media request has completed.
     timeline_update_sender: Option<crate::timeline_updates::Sender>,
     clock: u64,
+    last_trimmed_loaded_gen: u64,
+    has_uncounted_pending: bool,
+    pub(crate) rows: PendingRows<MediaCacheEntry>,
 }
 impl Deref for MediaCache {
     type Target = HashMap<OwnedMxcUri, MediaCacheValue>;
@@ -51,6 +187,9 @@ impl Deref for MediaCache {
 }
 
 impl MediaCache {
+    const MAX_BYTES: usize = 32 * 1024 * 1024;
+    const MAX_ENTRIES: usize = 128;
+
     /// Creates a new media cache that will use the given media format
     /// when fetching media from the server.
     ///
@@ -63,6 +202,9 @@ impl MediaCache {
             cache: HashMap::new(),
             timeline_update_sender,
             clock: 0,
+            last_trimmed_loaded_gen: LOADED_GENERATION.load(Ordering::Acquire),
+            has_uncounted_pending: false,
+            rows: PendingRows::new(),
         }
     }
 
@@ -105,19 +247,78 @@ impl MediaCache {
         requested_format: MediaFormat,
         allow_network: bool,
     ) -> (MediaCacheEntry, MediaFormat) {
+        let full = matches!(requested_format, MediaFormat::File);
+        let result = self.lookup(source, requested_format, allow_network);
+        if matches!(result.0, MediaCacheEntry::Loaded(_))
+            && let Some(value) = self.cache.get(media_source_mxc(source))
+        {
+            let entry = match result.1 {
+                MediaFormat::File => value.full_file.as_ref(),
+                MediaFormat::Thumbnail(_) => value.thumbnail.as_ref().map(|(entry, _)| entry),
+            };
+            if let Some(entry) = entry { touch(entry); }
+        }
+        if self.rows.row.is_some() && let Some(value) = self.cache.get(media_source_mxc(source)) {
+            // A file request can return an already loaded thumbnail while it waits.
+            let entry = match result.1 {
+                MediaFormat::File => value.full_file.as_ref(),
+                MediaFormat::Thumbnail(_) if full => value.full_file.as_ref(),
+                MediaFormat::Thumbnail(_) => value.thumbnail.as_ref().map(|(entry, _)| entry),
+            };
+            if let Some(entry) = entry && (matches!(result.0, MediaCacheEntry::Requested)
+                || (full && matches!(result.1, MediaFormat::Thumbnail(_)))) {
+                self.rows.watch(entry);
+            }
+        }
+        result
+    }
+
+    pub(crate) fn settle_rows(&mut self, drawn: &mut rangemap::RangeSet<usize>) -> bool {
+        // A live media worker owns its deadline after acquiring a download
+        // slot. Only cancellation should release its reservation here.
+        self.rows.settle_with_deadline(drawn, None, |entry, abandoned| {
+            if abandoned && matches!(entry, MediaCacheEntry::Requested) {
+                *entry = MediaCacheEntry::NotCached;
+            }
+            matches!(entry, MediaCacheEntry::Requested)
+        })
+    }
+
+    fn maybe_trim(&mut self, pinned: Option<&OwnedMxcUri>, inserting_new: bool) {
+        let needed_len = self.cache.len() + usize::from(inserting_new);
+        let loaded_gen = LOADED_GENERATION.load(Ordering::Acquire);
+        if needed_len > Self::MAX_ENTRIES
+            || (self.has_uncounted_pending && loaded_gen != self.last_trimmed_loaded_gen)
+        {
+            self.trim(pinned);
+        }
+    }
+
+    fn lookup(&mut self, source: &MediaSource, requested_format: MediaFormat, allow_network: bool) -> (MediaCacheEntry, MediaFormat) {
         let requested_format = crate::media_transport::canonical_format(source, &requested_format);
         let mxc_uri = media_source_mxc(source);
         self.clock = self.clock.saturating_add(1);
-        if let Some(value) = self.cache.get_mut(mxc_uri) {
+        let exists = if let Some(value) = self.cache.get_mut(mxc_uri) {
             value.last_used = self.clock;
-        }
-        self.trim(Some(mxc_uri));
+            true
+        } else {
+            false
+        };
+        self.maybe_trim(Some(mxc_uri), !exists);
         let mut post_request_retval = (MediaCacheEntry::Requested, requested_format.clone());
         let entry_ref_to_fetch: MediaCacheEntryRef;
 
-        if !self.cache.contains_key(mxc_uri) && self.cache.len() >= 128 {
+        if !exists && self.cache.len() >= Self::MAX_ENTRIES {
             return if allow_network {
-                post_request_retval
+                // Every slot is in flight after trim. Retry the skeleton
+                // when an existing reservation finishes, without growing the cache.
+                if let Some(pending) = self.cache.values().flat_map(|v| v.full_file.iter()
+                    .chain(v.thumbnail.iter().map(|(entry, _)| entry)))
+                    .find(|entry| matches!(*entry.lock().unwrap(), MediaCacheEntry::Requested))
+                {
+                    self.rows.watch(pending);
+                }
+                (MediaCacheEntry::Requested, requested_format)
             } else {
                 (MediaCacheEntry::NotCached, requested_format)
             };
@@ -208,6 +409,7 @@ impl MediaCache {
         }
 
         if allow_network {
+            self.has_uncounted_pending = true;
             sliding_sync::submit_async_request(MatrixRequest::FetchMedia {
                 media_request: MediaRequestParameters {
                     source: source.clone(),
@@ -227,6 +429,7 @@ impl MediaCache {
             let update_sender = self.timeline_update_sender.clone();
             let scope = MediaFetchScope::capture();
             if let Some(client) = sliding_sync::get_client() {
+                self.has_uncounted_pending = true;
                 crate::account_session::spawn(async move {
                     let result =
                         crate::media_transport::fetch_cache_only(&client, &media_request).await;
@@ -245,10 +448,13 @@ impl MediaCache {
     pub fn force_fetch_full_file(&mut self, source: &MediaSource) {
         let mxc_uri = media_source_mxc(source);
         self.clock = self.clock.saturating_add(1);
-        if let Some(value) = self.cache.get_mut(mxc_uri) {
+        let exists = if let Some(value) = self.cache.get_mut(mxc_uri) {
             value.last_used = self.clock;
-        }
-        self.trim(Some(mxc_uri));
+            true
+        } else {
+            false
+        };
+        self.maybe_trim(Some(mxc_uri), !exists);
 
         let entry_ref_to_fetch = match self.cache.raw_entry_mut().from_key(mxc_uri) {
             RawEntryMut::Occupied(mut occupied) => {
@@ -281,6 +487,7 @@ impl MediaCache {
             }
         };
 
+        self.has_uncounted_pending = true;
         sliding_sync::submit_async_request(MatrixRequest::FetchMedia {
             media_request: MediaRequestParameters {
                 source: source.clone(),
@@ -342,14 +549,32 @@ impl MediaCache {
             // Keep the top-level entry only if at least one sub-entry remains.
             value.full_file.is_some() || value.thumbnail.is_some()
         });
+        self.has_uncounted_pending = false;
     }
 
     /// Drop old completed media; leave in-flight entries in place to deduplicate requests.
     /// The current asset is pinned for this draw, including a single oversized asset.
     pub fn trim(&mut self, pinned: Option<&OwnedMxcUri>) {
-        const MAX_BYTES: usize = 32 * 1024 * 1024;
-        const MAX_ENTRIES: usize = 128;
+        // Capture generation before scanning so any concurrent background completion
+        // observed after this point triggers a follow-up trim on the next lookup.
+        let observed_gen = LOADED_GENERATION.load(Ordering::Acquire);
+        let pinned_missing = usize::from(pinned.is_some_and(|uri| !self.cache.contains_key(uri)));
         let mut bytes = 0usize;
+        let mut any_pending = false;
+        for value in self.cache.values() {
+            for entry in value.full_file.iter().chain(value.thumbnail.iter().map(|(entry, _)| entry)) {
+                match &*entry.lock().unwrap() {
+                    MediaCacheEntry::Loaded(data) => bytes = bytes.saturating_add(data.len()),
+                    MediaCacheEntry::Requested => any_pending = true,
+                    MediaCacheEntry::NotCached | MediaCacheEntry::Failed(_) => {}
+                }
+            }
+        }
+        self.last_trimmed_loaded_gen = observed_gen;
+        self.has_uncounted_pending = any_pending;
+        if bytes <= Self::MAX_BYTES && self.cache.len() + pinned_missing <= Self::MAX_ENTRIES {
+            return;
+        }
         let mut candidates = Vec::new();
         for (uri, value) in &self.cache {
             let mut size = 0usize;
@@ -358,26 +583,35 @@ impl MediaCache {
                 match &*entry.lock().unwrap() {
                     MediaCacheEntry::Loaded(data) => size = size.saturating_add(data.len()),
                     MediaCacheEntry::Requested => pending = true,
-                    MediaCacheEntry::NotCached | MediaCacheEntry::Failed(_) => {},
+                    MediaCacheEntry::NotCached | MediaCacheEntry::Failed(_) => {}
                 }
             }
-            bytes = bytes.saturating_add(size);
-            if !pending && pinned != Some(uri) { candidates.push((value.last_used, uri.clone(), size)); }
+            if !pending && pinned != Some(uri) {
+                candidates.push((value.last_used, uri.clone(), size));
+            }
         }
         candidates.sort_unstable_by_key(|(used, _, _)| *used);
         for (_, uri, size) in candidates {
-            if bytes <= MAX_BYTES && self.cache.len() <= MAX_ENTRIES { break }
+            if bytes <= Self::MAX_BYTES && self.cache.len() + pinned_missing <= Self::MAX_ENTRIES {
+                break;
+            }
             self.cache.remove(&uri);
             bytes = bytes.saturating_sub(size);
         }
     }
 
-    pub fn clear(&mut self) { self.cache.clear(); }
+    pub fn clear(&mut self) {
+        self.cache.clear();
+        self.has_uncounted_pending = false;
+    }
 
 }
 
 /// Converts a Matrix SDK error to a MediaCacheEntry::Failed with appropriate status codes.
 pub(crate) fn error_to_media_cache_entry(error: Error, _request: &MediaRequestParameters) -> MediaCacheEntry {
+    // Transport already backed off. Let the next visible network-enabled
+    // lookup upgrade this entry instead of pinning a permanent error.
+    if crate::media_transport::retryable(&error) { return MediaCacheEntry::NotCached; }
     match error {
         Error::Http(http_error) => {
             // Sometimes http errors are wrapped in the `Cached` variant.
@@ -421,7 +655,7 @@ pub(crate) fn error_to_media_cache_entry(error: Error, _request: &MediaRequestPa
 
 /// Insert data into a previously-requested media cache entry.
 fn insert_into_cache<D: Into<Arc<[u8]>>>(
-    value_ref: &Mutex<MediaCacheEntry>,
+    value_ref: &MediaCacheEntryRef,
     request: MediaRequestParameters,
     data: matrix_sdk::Result<D>,
     update_sender: Option<crate::timeline_updates::Sender>,
@@ -433,12 +667,34 @@ fn insert_into_cache<D: Into<Arc<[u8]>>>(
             let data = data.into();
             if crate::memory_budget::admit_encoded(&data) {
                 MediaCacheEntry::Loaded(data)
-            } else { MediaCacheEntry::Failed(StatusCode::PAYLOAD_TOO_LARGE) }
+            } else if data.len() > crate::memory_budget::IMAGE_FILE_BYTES {
+                MediaCacheEntry::Failed(StatusCode::PAYLOAD_TOO_LARGE)
+            } else {
+                // Leave the skeleton reserved during backoff. Never retain the
+                // rejected bytes or issue network requests from this timer.
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    let destination = Arc::clone(value_ref);
+                    runtime.spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        if !scope.is_current() { return; }
+                        *destination.lock().unwrap() = MediaCacheEntry::NotCached;
+                        if let Some(sender) = update_sender { let _ = sender.send(TimelineUpdate::MediaFetched(request)); }
+                        SignalToUI::set_ui_signal();
+                    });
+                    return;
+                }
+                MediaCacheEntry::NotCached
+            }
         }
         Err(e) => error_to_media_cache_entry(e, &request)
     };
 
+    let loaded = matches!(new_value, MediaCacheEntry::Loaded(_));
     *value_ref.lock().unwrap() = new_value;
+    if loaded {
+        LOADED_GENERATION.fetch_add(1, Ordering::Release);
+        touch(value_ref);
+    }
 
     if let Some(sender) = update_sender {
         let _ = sender.send(TimelineUpdate::MediaFetched(request));
@@ -455,6 +711,56 @@ mod tests {
             thumbnail: None, last_used: used }
     }
     #[test]
+    fn global_pressure_releases_oldest_unbound_preview_and_keeps_fetches() {
+        let active = loaded(10, 1).full_file.unwrap();
+        let pinned = active.lock().unwrap().clone();
+        let pending = Arc::new(Mutex::new(MediaCacheEntry::Requested));
+        let oldest = loaded(10, 2).full_file.unwrap();
+        let latest = loaded(10, 3).full_file.unwrap();
+        let mut previews = Previews::new();
+        for entry in [&active, &pending, &oldest, &latest] {
+            previews.touch(entry);
+        }
+        assert!(evict(&mut previews));
+        assert!(matches!(*oldest.lock().unwrap(), MediaCacheEntry::NotCached));
+        assert!(matches!(*latest.lock().unwrap(), MediaCacheEntry::Loaded(_)));
+        assert!(matches!(*pending.lock().unwrap(), MediaCacheEntry::Requested));
+        drop(pinned);
+        assert!(evict(&mut previews));
+        assert!(matches!(*active.lock().unwrap(), MediaCacheEntry::NotCached));
+    }
+
+    #[test]
+    fn preview_touch_updates_generation_in_o1_and_evicts_least_recently_used() {
+        let first = loaded(10, 1).full_file.unwrap();
+        let second = loaded(10, 2).full_file.unwrap();
+        let mut previews = Previews::new();
+        previews.touch(&first);
+        previews.touch(&second);
+        // Touching `first` again makes `second` the least recently used preview.
+        previews.touch(&first);
+        assert!(evict(&mut previews));
+        assert!(matches!(*second.lock().unwrap(), MediaCacheEntry::NotCached));
+        assert!(matches!(*first.lock().unwrap(), MediaCacheEntry::Loaded(_)));
+    }
+
+    #[test]
+    fn cache_hit_skips_trim_until_capacity_or_background_completion() {
+        let mut cache = MediaCache::new(None);
+        let hit_uri = uri(400);
+        let other_uri = uri(401);
+        cache.cache.insert(hit_uri.clone(), loaded(16, 1));
+        cache.cache.insert(other_uri.clone(), loaded(16, 2));
+        // Hold another entry's mutex while doing a cache hit on `hit_uri`: if `lookup`
+        // tried to scan/lock unrelated entries via `trim()`, this would deadlock or fail.
+        let other_entry = Arc::clone(cache.cache[&other_uri].full_file.as_ref().unwrap());
+        let other_guard = other_entry.lock().unwrap();
+        let (entry, _) = cache.try_get_media_or_fetch(&MediaSource::Plain(hit_uri), MediaFormat::File);
+        assert!(matches!(entry, MediaCacheEntry::Loaded(_)));
+        drop(other_guard);
+    }
+
+    #[test]
     fn byte_budget_evicts_old_media_and_pins_the_current_asset() {
         let mut cache = MediaCache::new(None);
         cache.cache.insert(uri(1), loaded(20 * 1024 * 1024, 1));
@@ -463,6 +769,48 @@ mod tests {
         assert!(!cache.cache.contains_key(&uri(1)));
         assert!(cache.cache.contains_key(&uri(2)));
     }
+    #[test]
+    fn pending_rows_release_only_their_consumers_on_completion_failure_or_cancellation() {
+        let mut cache = MediaCache::new(None);
+        let mut drawn = rangemap::RangeSet::new();
+        drawn.insert(0..6);
+        let pending = Arc::new(Mutex::new(MediaCacheEntry::Requested));
+        cache.cache.insert(uri(200), MediaCacheValue { full_file: Some(pending.clone()), thumbnail: None, last_used: 0 });
+        for row in [1, 3, 5] {
+            cache.rows.row = Some(row);
+            cache.try_get_media_or_fetch(&MediaSource::Plain(uri(200)), MediaFormat::File);
+        }
+        cache.rows.forget(5..6);
+        assert!(!cache.settle_rows(&mut drawn));
+        *pending.lock().unwrap() = MediaCacheEntry::Failed(StatusCode::NOT_FOUND);
+        assert!(cache.settle_rows(&mut drawn));
+        assert!(!drawn.contains(&1) && !drawn.contains(&3) && drawn.contains(&5));
+        *pending.lock().unwrap() = MediaCacheEntry::Requested;
+        cache.rows.watch(&pending);
+        drop(pending);
+        assert!(cache.settle_rows(&mut drawn));
+        assert!(!drawn.contains(&5) && drawn.contains(&2));
+    }
+
+    #[test]
+    fn capacity_waiters_redraw_when_a_slot_is_released() {
+        let mut cache = MediaCache::new(None);
+        let pending = Arc::new(Mutex::new(MediaCacheEntry::Requested));
+        for n in 0..128 {
+            cache.cache.insert(uri(n), MediaCacheValue { full_file: Some(pending.clone()), thumbnail: None, last_used: n as u64 });
+        }
+        cache.rows.row = Some(3);
+        let result = cache.try_get_media_or_fetch(&MediaSource::Plain(uri(128)), MediaFormat::File);
+        assert!(matches!(result.0, MediaCacheEntry::Requested));
+        assert_eq!(cache.cache.len(), 128);
+        let mut drawn = rangemap::RangeSet::new();
+        drawn.insert(0..6);
+        assert!(!cache.settle_rows(&mut drawn));
+        *pending.lock().unwrap() = MediaCacheEntry::NotCached;
+        assert!(cache.settle_rows(&mut drawn));
+        assert!(!drawn.contains(&3) && drawn.contains(&2));
+    }
+
     #[test]
     fn pending_media_stays_deduplicated_and_completed_entries_are_bounded() {
         let mut cache = MediaCache::new(None);

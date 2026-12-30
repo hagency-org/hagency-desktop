@@ -229,26 +229,43 @@ async fn pick_configuration(
         let callback_account = account.clone();
         let picked =
             move |picked: robius_file_picker::Result<Option<robius_file_picker::PickedFile>>| {
-                std::thread::spawn(move || {
-                    let value = (|| {
-                        callback_lease.check(&callback_account)?;
-                        let Some(file) =
-                            picked.map_err(|_| "connection_file_unavailable".to_owned())?
-                        else {
-                            return Ok(None);
-                        };
-                        let file = file
-                            .into_local_file()
-                            .map_err(|_| "connection_file_unavailable".to_owned())?;
-                        let text = read_configuration(file.path(), || {
-                            callback_lease.check(&callback_account)
-                        })?;
-                        Ok(Some(text))
-                    })();
+                if let Err(error) = callback_lease.check(&callback_account) {
+                    // Drop immediately so any picker-owned temporary copy (e.g. OHOS/iOS)
+                    // is deleted without spawning a worker or copying a URI-backed selection.
+                    drop(picked);
                     if let Some(tx) = callback_result.lock().ok().and_then(|mut v| v.take()) {
-                        let _ = tx.send(value);
+                        let _ = tx.send(Err(error));
                     }
-                });
+                    return;
+                }
+                let thread_result = callback_result.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("web-connection-import".into())
+                    .spawn(move || {
+                        let value = (|| {
+                            callback_lease.check(&callback_account)?;
+                            let Some(file) =
+                                picked.map_err(|_| "connection_file_unavailable".to_owned())?
+                            else {
+                                return Ok(None);
+                            };
+                            let file = file
+                                .into_local_file()
+                                .map_err(|_| "connection_file_unavailable".to_owned())?;
+                            let text = read_configuration(file.path(), || {
+                                callback_lease.check(&callback_account)
+                            })?;
+                            Ok(Some(text))
+                        })();
+                        if let Some(tx) = thread_result.lock().ok().and_then(|mut v| v.take()) {
+                            let _ = tx.send(value);
+                        }
+                    });
+                if spawned.is_err() {
+                    if let Some(tx) = callback_result.lock().ok().and_then(|mut v| v.take()) {
+                        let _ = tx.send(Err("connection_file_unavailable".to_owned()));
+                    }
+                }
             };
         let started = lease.check(&account).and_then(|_| {
             robius_file_picker::FileDialog::new()
