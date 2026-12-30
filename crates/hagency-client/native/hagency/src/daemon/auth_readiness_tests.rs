@@ -1,11 +1,12 @@
 use super::*;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct State {
     denied: usize,
     exchanges: AtomicUsize,
     refreshes: AtomicUsize,
+    reject_refresh: AtomicBool,
     identities: AtomicUsize,
     user: Mutex<String>,
     device: Mutex<String>,
@@ -33,6 +34,7 @@ impl Fixture {
             denied,
             exchanges: AtomicUsize::new(0),
             refreshes: AtomicUsize::new(0),
+            reject_refresh: AtomicBool::new(false),
             identities: AtomicUsize::new(0),
             user: Mutex::new("@owner:test".into()),
             device: Mutex::new("ORIGINAL_DEVICE".into()),
@@ -88,10 +90,16 @@ impl Fixture {
                         } else {
                             calls.exchanges.fetch_add(1, Ordering::SeqCst);
                         }
-                        (
-                            200,
-                            serde_json::json!({"access_token":"fixture-issued-token","refresh_token":"fixture-refresh","token_type":"Bearer","expires_in":3600}),
-                        )
+                        if request.contains("grant_type=refresh_token")
+                            && calls.reject_refresh.load(Ordering::SeqCst)
+                        {
+                            (400, serde_json::json!({"error":"invalid_grant"}))
+                        } else {
+                            (
+                                200,
+                                serde_json::json!({"access_token":"fixture-issued-token","refresh_token":"fixture-refresh","token_type":"Bearer","expires_in":3600}),
+                            )
+                        }
                     } else if path.ends_with("/account/whoami") {
                         let presented = request
                             .lines()
@@ -565,4 +573,87 @@ async fn preparing_enrollment_purges_stray_mismatched_session_and_reopens_browse
     );
     assert_eq!(custody.owner(), "@owner:test");
     custody.retire();
+}
+
+/// A restored custody that holds a refresh token, against `fixture`.
+async fn custody(fixture: &Fixture) -> (tempfile::TempDir, Arc<SdkCustody>) {
+    let temp = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let saved = Saved {
+        version: 1,
+        homeserver: fixture.origin.clone(),
+        owner: "@owner:test".into(),
+        oauth_client_id: "fixture-client".into(),
+        user: serde_json::from_value(serde_json::json!({
+            "user_id":"@owner:test","device_id":"ORIGINAL_DEVICE",
+            "access_token":"old-access","refresh_token":"old-refresh"
+        }))
+        .unwrap(),
+    };
+    write_saved(temp.path(), &saved).unwrap();
+    let custody = SdkCustody::restore(temp.path(), &fixture.origin, "@owner:test")
+        .await
+        .unwrap();
+    (temp, custody)
+}
+#[tokio::test]
+async fn refused_fresh_grant_waits_for_confirmation() {
+    let fixture = Fixture::new(usize::MAX).await;
+    let (_dir, custody) = custody(&fixture).await;
+    let tokens = custody.tokens();
+    for _ in 0..SUSPECT_COUNT {
+        assert_eq!(
+            tokens.access_token().await.unwrap_err().code,
+            "matrix_authorization_unavailable"
+        );
+        assert_eq!(custody.state(), AuthState::Unavailable);
+        assert!(custody.live());
+    }
+    assert!(fixture.state.refreshes.load(Ordering::SeqCst) >= 1);
+    // The count alone is not enough: the refusals must span the window.
+    {
+        let mut suspect = custody.suspect.lock().unwrap();
+        let (since, _) = suspect.as_mut().unwrap();
+        *since = since.checked_sub(SUSPECT_WINDOW).unwrap();
+    }
+    assert_eq!(
+        tokens.access_token().await.unwrap_err().code,
+        "matrix_authorization_required"
+    );
+    assert_eq!(custody.state(), AuthState::SignInRequired);
+    assert!(!custody.live());
+    assert_eq!(
+        tokens.access_token().await.unwrap_err().code,
+        "matrix_account_changed"
+    );
+}
+#[tokio::test]
+async fn answered_identity_clears_refusal_streak() {
+    let fixture = Fixture::new(2).await;
+    let (_dir, custody) = custody(&fixture).await;
+    let tokens = custody.tokens();
+    assert_eq!(
+        tokens.access_token().await.unwrap_err().code,
+        "matrix_authorization_unavailable"
+    );
+    assert!(custody.suspect.lock().unwrap().is_some());
+    assert!(tokens.access_token().await.is_ok());
+    assert_eq!(custody.state(), AuthState::Authorized);
+    assert!(custody.suspect.lock().unwrap().is_none());
+}
+#[tokio::test]
+async fn rejected_refresh_requires_sign_in_at_once() {
+    let fixture = Fixture::new(usize::MAX).await;
+    fixture.state.reject_refresh.store(true, Ordering::SeqCst);
+    let (_dir, custody) = custody(&fixture).await;
+    assert_eq!(
+        custody.tokens().access_token().await.unwrap_err().code,
+        "matrix_authorization_required"
+    );
+    assert_eq!(custody.state(), AuthState::SignInRequired);
+    assert!(!custody.live());
 }

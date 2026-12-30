@@ -946,6 +946,7 @@ async fn monitor(
         if state == AuthState::SignInRequired || owner_retired_itself(state, owner.is_retired()) {
             // Fence execution; keep native enrollment for an explicit
             // re-enrollment or sign-out decision by the owner.
+            tracing::error!(?state, code = "matrix_authorization_required", "Owner hosting fenced; workers stopped");
             inner.event(
                 ActivityState::Warning,
                 if state == AuthState::SignInRequired { "Owner authorization expired" } else { "Owner authorization ended" },

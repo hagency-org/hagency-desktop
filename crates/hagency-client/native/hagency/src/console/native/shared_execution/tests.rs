@@ -90,6 +90,7 @@ pub(crate) struct State {
     lose_work_result: bool,
     lose_completed_work_result: bool,
     refuse_next_reply_authorization: bool,
+    refuse_message_authorization: bool,
     work_recover_calls: usize,
     session_routes: usize,
     forged_work: bool,
@@ -164,6 +165,9 @@ pub(crate) fn management(path: &str, body: &Value, s: &mut super::State) -> Opti
         assert_eq!(body["workId"], s.shared.work.as_ref().unwrap().id);
         if std::mem::take(&mut s.shared.refuse_next_reply_authorization) {
             return Some(json!({"fixtureStatus":503, "code":"domain_writer_busy"}));
+        }
+        if s.shared.refuse_message_authorization {
+            return Some(json!({"fixtureStatus":401, "code":"shared_room_send_authority_changed"}));
         }
         return Some(json!({"observedAtMs":now()}));
     }
