@@ -174,6 +174,42 @@ async fn native_shared_encrypted_original_and_successor_keep_plaintext_local() {
 
 #[tokio::test]
 #[ignore = "requires explicit offline supervised runtime probe"]
+async fn native_shared_encrypted_refused_leftover_message_does_not_hold_the_receipt() {
+    use crate::console::owned_runtime::messages::Outbox;
+    use hagency_runtime::live_text::MessageSink;
+    let (f, t, c) = Box::pin(setup(false)).await;
+    let (t, sent) = t.with_crypto_fixture(Some(PROMPT.into()));
+    run(&f, &t, false).await;
+    let receipt = f.state.lock().unwrap().shared.receipts.values()
+        .find(|r| r.state == "completed").expect("encrypted request completes").clone();
+    let work = f.state.lock().unwrap().shared.work.clone().unwrap();
+    let card = || crate::agent_run_controls::Card::for_shared(&work, &receipt.call_id).unwrap();
+    let root = t.message_root_fixture(&work.assignment_id).await;
+    Outbox::open(&root, card()).unwrap().record("leftover", "Unsent progress").unwrap();
+    let recover = || t.recover_work(&f.registry, c.command_id.clone(), digest(&c).unwrap(),
+        receipt.work_id.clone(), Some(receipt.observation_id.clone()));
+
+    // A refusal that may pass keeps the report waiting for its message.
+    f.state.lock().unwrap().shared.refuse_next_reply_authorization = true;
+    assert_eq!(recover().await.err().unwrap().code, "shared_message_delivery_pending");
+
+    // A decided refusal does not: the report goes on and the message stays.
+    f.state.lock().unwrap().shared.refuse_message_authorization = true;
+    assert!(matches!(recover().await, Ok(SharedWorkRecoveryProgress::Recorded { .. })));
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    assert!(Outbox::open(&root, card()).unwrap().next().unwrap().is_some());
+
+    f.state.lock().unwrap().shared.refuse_message_authorization = false;
+    assert!(recover().await.is_ok());
+    assert!(recover().await.is_ok());
+    let sends = sent.lock().unwrap().clone();
+    assert_eq!(sends.iter().filter(|(_, text)| text == "Unsent progress").count(), 1);
+    assert_eq!(sends.len(), 2);
+    f.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires explicit offline supervised runtime probe"]
 async fn native_shared_encrypted_missing_keys_never_start_model() {
     for successor in [false, true] {
         let (f, t, _) = Box::pin(setup(successor)).await;

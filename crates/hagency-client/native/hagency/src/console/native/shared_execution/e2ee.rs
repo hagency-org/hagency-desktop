@@ -110,13 +110,29 @@ pub(super) fn message_root(io: &Io, b: &Bound, assignment: &str) -> Result<PathB
     crate::console::owned_runtime::e2ee::agent_root(&root(io, b)?, assignment)
         .map_err(|_| failure(503, "shared_message_storage_unavailable"))
 }
+/// The server's permission to publish one more message of this work. A
+/// refusal it decided is told apart from one that may pass, so recovery of an
+/// ended run does not wait for ever on a message it may never send.
+async fn authorize_message(io: &Io, work: &str) -> Result<(), NativeError> {
+    let pending = || failure(503, "shared_message_delivery_pending");
+    let b = io.bound().await.map_err(|_| pending())?;
+    let authorized: Result<Timed<Value>, NativeError> = b
+        .request(CryptoAction::Send { work: work.into() }.into(), false)
+        .await;
+    match authorized {
+        Ok(_) => Ok(()),
+        Err(e) if matches!(e.status, 401 | 403 | 409) && !e.passes() => {
+            Err(failure(409, "shared_room_send_authority_changed"))
+        }
+        Err(_) => Err(pending()),
+    }
+}
 pub(super) async fn send_message(
     io: &Io, b: &Bound, work: &SharedWorkItem,
     outbox: &crate::console::owned_runtime::messages::Outbox,
 ) -> Result<bool, NativeError> {
     let Some(pending) = outbox.next().map_err(|_| invalid())? else { return Ok(false); };
-    super::files::authorize(io, &work.id).await
-        .map_err(|_| failure(503, "shared_message_delivery_pending"))?;
+    authorize_message(io, &work.id).await?;
     // Only the Matrix boundary is substituted in supervised-process tests.
     #[cfg(test)]
     if let Some(fixture) = &io.crypto_fixture {
@@ -473,6 +489,11 @@ impl SharedExecutionTransport {
         }));
         (self, sent)
     }
+    /// Where an assignment's unsent messages are kept.
+    pub(in crate::console::native) async fn message_root_fixture(&self, assignment: &str) -> PathBuf {
+        let b = self.io.bound().await.unwrap();
+        message_root(&self.io, &b, assignment).unwrap()
+    }
     /// The fake homeserver accepts one event but loses its HTTP response.
     /// A retry of that transaction must return the same event, not post twice.
     pub(in crate::console::native) fn with_lost_message_response(self) -> Self {
@@ -608,7 +629,17 @@ pub(super) async fn wire_receipt(
             .map_err(|_| failure(503, "shared_message_storage_unavailable"))?;
         if messages.next().map_err(|_| invalid())?.is_some() {
             while messages.next().map_err(|_| invalid())?.is_some() {
-                send_message(io, b, w, &messages).await?;
+                match send_message(io, b, w, &messages).await {
+                    Ok(_) => {}
+                    // The receipt must still be reported: until it is, no
+                    // later attempt of any Agent gets past this one.
+                    Err(e) if e.code == "shared_room_send_authority_changed" => {
+                        tracing::warn!(work_id = %w.id, code = %e.code,
+                            "An ended run may no longer send its last messages; they stay in local custody");
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
     }
