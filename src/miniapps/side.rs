@@ -29,14 +29,16 @@ use crate::shared::web_browser::{WebBrowserAction, WebBrowserRef};
 use crate::article_app::ArticleAction;
 use crate::shared::navigation_bar_button::{NavigationBarButtonWidgetExt, NavigationBarButtonWidgetRefExt};
 
-/// The narrowest docked region: about the width at which the release probes
-/// review the Hagency app's narrow layout.
-pub const SIDE_MIN: f64 = 420.0;
+/// With the 76pt rail, default rooms pane and 4pt handle, all three
+/// columns fit in a 960pt desktop window.
+pub const SIDE_MIN: f64 = 300.0;
+/// Dragging below this width previews closing the dock until the pointer lifts.
+pub const SIDE_SNAP_CLOSE: f64 = 180.0;
 /// The docked region's width until the person drags it.
-pub const SIDE_DEFAULT: f64 = 440.0;
+pub const SIDE_DEFAULT: f64 = 380.0;
 /// The chat keeps at least this much beside a docked region. Narrower, the
 /// region shows over the chat instead of squeezing it.
-pub const CHAT_MIN: f64 = 400.0;
+pub const CHAT_MIN: f64 = 280.0;
 /// The draggable strip between the chat and the region.
 pub const HANDLE: f64 = crate::shared::pane_splitter::WIDTH;
 /// Where the rooms list ends, when the dock cannot say.
@@ -510,6 +512,12 @@ pub struct MiniAppsSideRegion {
     /// The width a drag started from, while one is under way.
     #[rust]
     drag_from: Option<f64>,
+    /// Keep the handle captured while the rest of the region steps aside.
+    #[rust]
+    snap_preview: bool,
+    /// A released snap keeps the tabs alive until an item is selected again.
+    #[rust]
+    snapped_closed: bool,
     #[rust]
     layout_mode: SideLayout,
     /// Overlay only: the person went back to the chat. Opening anything clears it.
@@ -556,25 +564,35 @@ impl Widget for MiniAppsSideRegion {
             .view
             .widget(cx, ids!(handle))
             .borrow_mut::<MiniAppsSideHandle>()
-            .map(|mut handle| (handle.drag, std::mem::take(&mut handle.released)))
+            .map(|mut handle| {
+                let released = std::mem::take(&mut handle.released);
+                let drag = if released { handle.drag.take() } else { handle.drag };
+                (drag, released)
+            })
             .unwrap_or_default();
         if let Some(dx) = drag {
-            let from = *self.drag_from.get_or_insert(self.width);
-            let width = (from - dx).clamp(SIDE_MIN, self.max_width.max(SIDE_MIN));
-            if width != self.width {
+            // A narrow window can clamp the saved width. Start at the visible
+            // edge so dragging right shrinks the pane immediately.
+            let from = *self.drag_from.get_or_insert(self.width.min(self.max_width));
+            let raw = from - dx;
+            let preview = raw < SIDE_SNAP_CLOSE;
+            let width = if preview { self.width } else { raw.clamp(SIDE_MIN, self.max_width.max(SIDE_MIN)) };
+            if preview != self.snap_preview || width != self.width {
+                self.snap_preview = preview;
                 self.width = width;
-                // The chat beside the region resizes with it.
                 cx.redraw_all();
             }
-        }
-        if released {
-            if let Some(mut handle) = self.view.widget(cx, ids!(handle)).borrow_mut::<MiniAppsSideHandle>() {
-                handle.drag = None;
-            }
-            self.drag_from = None;
-            // Kept with the layout state, so the next session docks it this wide.
-            if let Some(state) = scope.data.get_mut::<crate::app::AppState>() {
-                state.mini_apps_width = Some(self.width);
+            if released {
+                self.drag_from = None;
+                if std::mem::take(&mut self.snap_preview) {
+                    self.snapped_closed = true;
+                    self.width = from.clamp(SIDE_MIN, self.max_width.max(SIDE_MIN));
+                    self.view.visible = false;
+                    self.view.walk.width = Size::Fixed(0.0);
+                    cx.redraw_all();
+                } else if let Some(state) = scope.data.get_mut::<crate::app::AppState>() {
+                    state.mini_apps_width = Some(self.width);
+                }
             }
         }
 
@@ -700,9 +718,16 @@ impl MiniAppsSideRegion {
         if mode == SideLayout::Overlay && self.layout_mode == SideLayout::Docked {
             self.dismissed = true;
         }
+        // A resize into overlay mode can remove the handle before FingerUp.
+        if mode != SideLayout::Docked && self.drag_from.take().is_some() {
+            self.snap_preview = false;
+            if let Some(mut handle) = self.view.widget(cx, ids!(handle)).borrow_mut::<MiniAppsSideHandle>() {
+                handle.drag = None;
+            }
+        }
         self.layout_mode = mode;
         self.max_width = room.max(SIDE_MIN);
-        let shown = match mode {
+        let shown = !self.snapped_closed && match mode {
             SideLayout::Hidden => false,
             SideLayout::Docked => true,
             SideLayout::Overlay => !self.dismissed,
@@ -714,7 +739,8 @@ impl MiniAppsSideRegion {
             // still give a hidden Fill region half the width: take none.
             _ => Size::Fixed(0.0),
         };
-        self.view.widget(cx, ids!(handle)).set_visible(cx, mode == SideLayout::Docked);
+        self.view.widget(cx, ids!(handle)).set_visible(cx, shown && mode == SideLayout::Docked);
+        self.view.widget(cx, ids!(frame)).set_visible(cx, shown && !self.snap_preview);
         self.view.widget(cx, ids!(frame.header.back)).set_visible(cx, mode == SideLayout::Overlay);
         if self.view.visible != shown {
             self.view.visible = shown;
@@ -728,7 +754,10 @@ impl MiniAppsSideRegion {
     /// The width the region takes beside the chat, when the last
     /// [`Self::prepare`] docked it.
     fn docked_width(&self) -> Option<f64> {
-        (self.layout_mode == SideLayout::Docked).then(|| self.width.min(self.max_width) + HANDLE)
+        if self.layout_mode != SideLayout::Docked || self.snapped_closed {
+            return None;
+        }
+        Some(if self.snap_preview { HANDLE } else { self.width.min(self.max_width) + HANDLE })
     }
 
     fn select(&mut self, cx: &mut Cx, id: LiveId) {
@@ -738,6 +767,7 @@ impl MiniAppsSideRegion {
         self.selected = Some(id);
         self.deck(cx).set_front(cx, Some(id));
         self.dismissed = false;
+        self.snapped_closed = false;
         // Routing actions can be dispatched before the next layout/draw.
         // Make the selected surface active before its queued Restore arrives.
         self.view.visible = true;
@@ -956,7 +986,7 @@ impl MiniAppsSideRegion {
 
     /// Tells each tab's app whether it is in front of the person.
     fn sync_visibility(&mut self, cx: &mut Cx) {
-        let shown = self.view.visible && self.foreground && self.host_visible;
+        let shown = self.view.visible && !self.snap_preview && self.foreground && self.host_visible;
         let deck = self.deck(cx);
         for id in &self.tabs {
             deck.surface(*id).set_host_visible(cx, shown && Some(*id) == self.selected);
