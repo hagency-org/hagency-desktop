@@ -46,13 +46,26 @@ impl SessionAuthority {
         &self, lease: &Lease, account: &str, services: &BTreeSet<String>,
         rooms: &BTreeSet<String>, expires: Instant,
     ) -> Option<Lease> {
-        let now = Instant::now();
-        if !Arc::ptr_eq(&self.0, &lease.authority) || now < lease.expires || expires <= now
-            || services != &lease.services || rooms != &lease.rooms
-        {
+        if Instant::now() < lease.expires || services != &lease.services || rooms != &lease.rooms {
+            return None;
+        }
+        self.renew_preserving_scope(lease, account, expires)
+    }
+
+    /// Rotate only the expiry of an active instance. Queued work retains
+    /// its original deadline, while both leases still share revocation.
+    pub fn renew_preserving_scope(
+        &self,
+        lease: &Lease,
+        account: &str,
+        expires: Instant,
+    ) -> Option<Lease> {
+        if !Arc::ptr_eq(&self.0, &lease.authority) {
             return None;
         }
         let renewed = Lease { expires, ..lease.clone() };
+        // Check the new deadline, account, epoch and shared revocation flag.
+        // Natural expiry of the previous deadline is allowed.
         renewed.check(account).ok()?;
         Some(renewed)
     }
@@ -337,6 +350,47 @@ mod tests {
             Instant::now() + Duration::from_secs(60),
         )
     }
+    #[test]
+    fn renewal_preserves_reviewed_scope_and_the_deadline_of_queued_work() {
+        let authority = SessionAuthority::default();
+        let template = lease();
+        let account = template.identity.account.as_str();
+        let deadline = Instant::now() + Duration::from_secs(600);
+        for initial in [Instant::now(), template.expires] {
+            let original = authority.issue(
+                template.identity.clone(),
+                template.services.clone(),
+                template.rooms.clone(),
+                initial,
+            );
+            let renewed = authority.renew_preserving_scope(&original, account, deadline).unwrap();
+            assert_eq!(renewed.expires(), deadline);
+            assert_eq!(original.expires(), initial);
+            assert_eq!(renewed.identity(), original.identity());
+            assert!(renewed.same_session(&original));
+            assert!(renewed.authorize(account, "matrix.read_messages", Some("!allowed:example.org")).is_ok());
+            assert!(renewed.authorize(account, "matrix.read_messages", Some("!other:example.org")).is_err());
+            assert!(renewed.authorize(account, "matrix.send_message", None).is_err());
+            original.revoke();
+            assert!(renewed.check(account).is_err());
+            assert!(authority.renew_preserving_scope(&renewed, account, deadline).is_none());
+        }
+    }
+
+    #[test]
+    fn renewal_rejects_foreign_authorities_accounts_old_epochs_and_invalid_deadlines() {
+        let original = lease();
+        let authority = SessionAuthority(original.authority.clone());
+        let account = original.identity.account.as_str();
+        let deadline = Instant::now() + Duration::from_secs(600);
+        assert!(SessionAuthority::default().renew_preserving_scope(&original, account, deadline).is_none());
+        assert!(authority.renew_preserving_scope(&original, "@bob:example.org", deadline).is_none());
+        assert!(authority.renew_preserving_scope(&original, account, Instant::now()).is_none());
+        assert!(authority.renew_expired(&original, account, &original.services, &original.rooms, deadline).is_none());
+        authority.invalidate();
+        assert!(authority.renew_preserving_scope(&original, account, deadline).is_none());
+    }
+
     #[test]
     fn queued_work_observes_revocation_and_account_changes() {
         let original = lease();

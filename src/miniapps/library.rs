@@ -9,11 +9,20 @@ use std::path::PathBuf;
 
 #[derive(Clone, Debug)]
 pub enum LibraryAction {
-    Back,
-    Developer,
-    Launch(VerifiedBundle, Option<String>, String),
-    Article,
-    SpacePulse,
+    Back(WidgetUid),
+    Developer(WidgetUid),
+    OpenHubApp { source: WidgetUid, app: App, account: String },
+    Launch(WidgetUid, VerifiedBundle, Option<String>, String),
+    Article(WidgetUid),
+    SpacePulse(WidgetUid),
+}
+impl LibraryAction {
+    pub(super) fn source(&self) -> WidgetUid {
+        match self {
+            Self::Back(uid) | Self::Developer(uid) | Self::Article(uid) | Self::SpacePulse(uid)
+            | Self::Launch(uid, ..) | Self::OpenHubApp { source: uid, .. } => *uid,
+        }
+    }
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Tab {
@@ -31,9 +40,124 @@ fn is_builtin_space_pulse(id: &str) -> bool {
     id == SPACE_PULSE_ID || id == crate::system_apps::SPACE_PULSE_ID
 }
 
-fn account_library_root(account: &str) -> PathBuf {
+// A malformed entry must never bypass the explicit review path.
+fn app_needs_conversation_grant(app: &App) -> bool {
+    if app.needs_conversation_grant {
+        return true;
+    }
+    let Ok(entry) = serde_json::from_str::<serde_json::Value>(&app.consent) else {
+        return true;
+    };
+    let Some(manifest) = entry.get("manifest").filter(|v| v.is_object()) else {
+        return true;
+    };
+    match manifest.get("capabilities") {
+        None => false,
+        Some(serde_json::Value::Array(caps)) => caps.iter().any(|cap| {
+            cap.as_str().is_none_or(|name| name.starts_with("matrix."))
+        }),
+        _ => true,
+    }
+}
+
+pub(super) fn account_library_root(account: &str) -> PathBuf {
     let key: String = account.bytes().map(|b| format!("{b:02x}")).collect();
     crate::app_data_dir().join("miniapps/library").join(key)
+}
+
+const REFRESH_WARNING: &str =
+    "Could not refresh App Hub. Using verified local information if available. ";
+
+// Remote reports HTTP failures as "{url}: {cause}". Match the cause only, so
+// a mirror name or an unrelated verification or disk error cannot pick a reason.
+fn catalog_transport_message(cause: &str) -> Option<&'static str> {
+    let lower = cause.to_ascii_lowercase();
+    let error = lower.strip_prefix("io: ").unwrap_or(&lower);
+    if error.starts_with("connection refused") {
+        Some("Hagency App Hub refused the connection.")
+    } else if error.starts_with("timeout")
+        || error.starts_with("timed out")
+        || error.starts_with("connection timed out")
+        || error.starts_with("operation timed out")
+        || error.starts_with("request timed out")
+    {
+        Some("The connection to Hagency App Hub timed out.")
+    } else if error.starts_with("dns")
+        || error.starts_with("host not found")
+        || error.starts_with("failed to lookup address")
+    {
+        Some("Could not find the Hagency App Hub server.")
+    } else if error.starts_with("tls")
+        || error.starts_with("rustls:")
+        || error.starts_with("native-tls:")
+    {
+        Some("Could not establish a secure connection to Hagency App Hub.")
+    } else if error.starts_with("http status") || error.starts_with("status code") {
+        Some("Hagency App Hub is temporarily unavailable.")
+    } else if lower.starts_with("io:")
+        || error.starts_with("connection failed")
+        || error.starts_with("connect proxy failed")
+    {
+        Some("Could not connect to Hagency App Hub.")
+    } else {
+        None
+    }
+}
+
+// Keep signed-catalog refresh diagnostics intact. A launch can also fail
+// inside a package, where the raw error may include hashes or local paths.
+fn launch_error_message(error: &str) -> &str {
+    let cause = if error.starts_with("https://") || error.starts_with("http://") {
+        error.split_once(": ").map(|(_, cause)| cause).unwrap_or("")
+    } else {
+        error
+    };
+    let lower = cause.to_ascii_lowercase();
+    if lower.contains("signature") || lower.contains("attestation") || lower.contains("not signed") {
+        "Could not verify the app or catalog signature. The app was not opened."
+    } else if lower.starts_with("bundle digest") || lower.contains("manifest differs")
+        || lower.contains("manifest is not the one")
+    {
+        "The app files do not match the verified catalog. The app was not opened."
+    } else if error != cause {
+        catalog_transport_message(cause).unwrap_or("Could not download the app. Try again later.")
+    } else if lower.contains("os error") || lower.contains("://") || lower.contains('/') {
+        "Could not open the app. Check local storage and try again."
+    } else {
+        cause
+    }
+}
+
+fn translate_catalog_status_in(language: crate::i18n::Language, text: &str) -> String {
+    let refresh = text.strip_prefix(REFRESH_WARNING);
+    let mut detail = refresh.unwrap_or(text);
+    if (detail.starts_with("https://") || detail.starts_with("http://"))
+        && let Some((_, cause)) = detail.split_once(": ")
+    {
+        if let Some(message) = catalog_transport_message(cause) {
+            let reason = crate::i18n::text_for(language, message).to_owned();
+            // Install errors can arrive without the refresh wrapper. Only a
+            // refresh can fall back to a previously verified catalog.
+            if refresh.is_none() {
+                return reason;
+            }
+            return crate::i18n::format_in(
+                language,
+                "{reason} Using a verified local catalog if available. Check your network or proxy and try again.",
+                &[("reason", reason)],
+            );
+        }
+        detail = cause;
+    }
+    let translated = translate_catalog_text_in(language, detail);
+    if refresh.is_some() {
+        return crate::i18n::format_in(
+            language,
+            "Could not refresh App Hub. Using verified local information if available. {detail}",
+            &[("detail", translated)],
+        );
+    }
+    translated
 }
 
 fn translate_catalog_text_in(language: crate::i18n::Language, text: &str) -> String {
@@ -72,15 +196,6 @@ fn translate_catalog_text_in(language: crate::i18n::Language, text: &str) -> Str
             return tr("Rinx does not yet support shared WebAssembly components");
         }
         _ => {}
-    }
-    if let Some(detail) =
-        text.strip_prefix("Could not refresh App Hub. Using verified local information if available. ")
-    {
-        return crate::i18n::format_in(
-            language,
-            "Could not refresh App Hub. Using verified local information if available. {detail}",
-            &[("detail", detail.to_owned())],
-        );
     }
     if let Some(reason) = text.strip_prefix("Withdrawn: ") {
         return crate::i18n::format_in(language, "Withdrawn: {reason}", &[("reason", reason.to_owned())]);
@@ -284,6 +399,12 @@ pub struct MiniAppLibrary {
     #[rust]
     busy: bool,
     #[rust]
+    refreshing: Option<u64>,
+    #[rust]
+    user_selected_tab: bool,
+    #[rust]
+    launch_failed: bool,
+    #[rust]
     job: u64,
     #[rust]
     icons: HashMap<WidgetUid, String>,
@@ -302,7 +423,7 @@ impl ScriptHook for MiniAppLibrary {
         self.applied_tab_style = None;
         if apply.is_script_reapply() {
             let cx = vm.cx_mut();
-            let text = translate_catalog_text(&self.status_raw);
+            let text = translate_catalog_status_in(crate::i18n::language(), &self.status_raw);
             self.view.label(cx, ids!(status)).set_text(cx, &text);
             self.view.label(cx, ids!(status)).set_visible(cx, !text.is_empty());
             if !self.room_labels.is_empty() {
@@ -322,7 +443,7 @@ impl ScriptHook for MiniAppLibrary {
 impl MiniAppLibrary {
     fn status(&mut self, cx: &mut Cx, raw: &str) {
         self.status_raw = raw.to_owned();
-        let translated = translate_catalog_text(raw);
+        let translated = translate_catalog_status_in(crate::i18n::language(), raw);
         self.view.label(cx, ids!(status)).set_text(cx, &translated);
         self.view
             .label(cx, ids!(status))
@@ -331,6 +452,10 @@ impl MiniAppLibrary {
     fn reset_for_account(&mut self, cx: &mut Cx, owner: Option<String>) {
         self.worker = None;
         self.snapshot = Snapshot::default();
+        self.refreshing = None;
+        self.launch_failed = false;
+        self.user_selected_tab = false;
+        self.tab = Tab::Mine;
         self.snapshot_rev = self.snapshot_rev.wrapping_add(1);
         self.selected = None;
         self.query.clear();
@@ -348,6 +473,7 @@ impl MiniAppLibrary {
         self.job += 1;
         self.busy = false;
         self.worker = None;
+        self.refreshing = None;
         self.view.redraw(cx);
     }
     fn ensure_worker(&mut self) {
@@ -358,9 +484,11 @@ impl MiniAppLibrary {
         }
     }
     fn request(&mut self, cx: &mut Cx, command: Command) {
-        if self.busy {
+        let refresh = matches!(command, Command::Refresh);
+        if self.busy || (refresh && self.refreshing.is_some()) {
             return;
         }
+        self.launch_failed = false;
         self.job += 1;
         match self
             .worker
@@ -368,6 +496,12 @@ impl MiniAppLibrary {
             .ok_or_else(|| "Log in to Matrix to browse mini apps".to_string())
             .and_then(|w| w.request(self.job, command))
         {
+            Ok(()) if refresh => {
+                self.refreshing = Some(self.job);
+                self.status(cx, if self.snapshot.apps.is_empty() && !self.snapshot.verified {
+                    "Loading App Hub…"
+                } else { "" });
+            }
             Ok(()) => {
                 self.busy = true;
                 self.status(cx, "Working…");
@@ -386,7 +520,7 @@ impl MiniAppLibrary {
         }
         self.ensure_worker();
         self.selected = None;
-        self.job += 1;
+        self.launch_failed = false;
         self.busy = false;
         self.request(cx, Command::Refresh);
         self.view.redraw(cx);
@@ -410,20 +544,7 @@ impl MiniAppLibrary {
         if current != account {
             return;
         }
-        if self.owner.as_deref() == Some(account)
-            && let Some(worker) = &self.worker
-            && worker.request(0, Command::Record(id.into())).is_ok()
-        {
-            return;
-        }
-        // Recording a recent app click when the library worker is not open only
-        // needs `recent.json` under the account root — avoid opening and
-        // Sigstore-verifying the entire catalog cache on every click.
-        let root = account_library_root(account);
-        let id = id.to_owned();
-        crate::sliding_sync::backend_runtime().spawn_blocking(move || {
-            let _ = rinx_miniapp_catalog::Client::record_recent_only(root, &id);
-        });
+        let _ = Worker::new(account_library_root(account)).request(0, Command::Record(id.into()));
     }
     fn back(&mut self, cx: &mut Cx) {
         if self.selected.take().is_some() {
@@ -436,7 +557,7 @@ impl MiniAppLibrary {
             self.status(cx, "");
             self.view.redraw(cx);
         } else {
-            cx.action(LibraryAction::Back);
+            cx.action(LibraryAction::Back(self.widget_uid()));
         }
     }
     fn select(&mut self, cx: &mut Cx, id: &str) {
@@ -444,24 +565,33 @@ impl MiniAppLibrary {
             return;
         }
         if is_builtin_article(id) {
-            if let Some(account) = self.owner.clone() {
-                self.record_open_for(&account, ARTICLE_ID);
-            }
-            cx.action(LibraryAction::Article);
+            cx.action(LibraryAction::Article(self.widget_uid()));
             return;
         }
         if is_builtin_space_pulse(id) {
-            if let Some(account) = self.owner.clone() {
-                self.record_open_for(&account, SPACE_PULSE_ID);
-            }
-            cx.action(LibraryAction::SpacePulse);
+            cx.action(LibraryAction::SpacePulse(self.widget_uid()));
             return;
         }
-        self.selected = self.snapshot.apps.iter().find(|a| a.id == id).cloned();
+        let Some(app) = self.snapshot.apps.iter().find(|a| a.id == id).cloned() else { return };
+        self.launch_failed = false;
+        if !matches!(app.status, Status::Unavailable(_))
+            && !app_needs_conversation_grant(&app)
+            && let Some(account) = self.owner.clone()
+        {
+            cx.action(LibraryAction::OpenHubApp { source: self.widget_uid(), app, account });
+            return;
+        }
+        self.show_details(cx, app);
+    }
+
+    fn show_details(&mut self, cx: &mut Cx, app: App) {
+        let needs_room = app_needs_conversation_grant(&app);
+        self.view.view(cx, ids!(details.room_group)).set_visible(cx, needs_room);
+        self.selected = Some(app);
         self.rooms.clear();
         self.rooms.push(String::new());
         self.room_grant = None;
-        let mut joined: Vec<_> = crate::sliding_sync::get_client()
+        let mut joined: Vec<_> = needs_room.then(crate::sliding_sync::get_client).flatten()
             .map(|c| {
                 c.joined_rooms()
                     .into_iter()
@@ -493,6 +623,16 @@ impl MiniAppLibrary {
         self.status(cx, "");
         self.view.redraw(cx);
     }
+    fn update_default_tab(&mut self) {
+        if !self.user_selected_tab {
+            self.tab = if self.snapshot.apps.iter().any(|app| app.installed) {
+                Tab::Mine
+            } else {
+                Tab::Browse
+            };
+        }
+    }
+
     fn pump(&mut self, cx: &mut Cx) {
         let owner = crate::sliding_sync::current_user_id().map(|u| u.to_string());
         if self.owner != owner {
@@ -506,6 +646,10 @@ impl MiniAppLibrary {
             .unwrap_or_default();
         for reply in replies {
             self.snapshot = reply.snapshot;
+            self.update_default_tab();
+            if self.refreshing == Some(reply.job) || (reply.job == 0 && reply.result.is_err()) {
+                self.refreshing = None;
+            }
             self.snapshot_rev = self.snapshot_rev.wrapping_add(1);
             if reply.job == self.job || (reply.job == 0 && reply.result.is_err()) {
                 self.busy = false;
@@ -518,14 +662,18 @@ impl MiniAppLibrary {
                     Ok(Outcome::Opened(bundle)) => {
                         if let Some(account) = &self.owner {
                             cx.action(LibraryAction::Launch(
+                                self.widget_uid(),
                                 bundle,
                                 self.room_grant.clone(),
                                 account.clone(),
                             ));
                         }
                     }
+                    Ok(Outcome::Prepared(_)) => {}
                     Ok(Outcome::Updated) => {
-                        if reply.job == self.job || !self.busy {
+                        if !self.launch_failed && !self.busy && !(self.refreshing.is_some()
+                            && !self.snapshot.verified && self.snapshot.apps.is_empty())
+                        {
                             let warning = self.snapshot.warning.clone().unwrap_or_default();
                             self.status(cx, &warning);
                         }
@@ -631,7 +779,7 @@ impl Widget for MiniAppLibrary {
                 .button(cx, ids!(header.developer))
                 .clicked(actions)
             {
-                cx.action(LibraryAction::Developer);
+                cx.action(LibraryAction::Developer(self.widget_uid()));
             }
             if self.view.button(cx, ids!(header.refresh)).clicked(actions) {
                 self.refresh(cx);
@@ -642,6 +790,7 @@ impl Widget for MiniAppLibrary {
                 (ids!(tabs.browse), Tab::Browse),
             ] {
                 if self.view.button(cx, path).clicked(actions) {
+                    self.user_selected_tab = true;
                     self.tab = tab;
                     self.view
                         .portal_list(cx, ids!(list))
@@ -843,7 +992,7 @@ impl Widget for MiniAppLibrary {
             self.visible = self.filtered();
             self.visible_filter_key = Some(filter_key);
         }
-        let empty = !details && !self.busy && self.visible.is_empty();
+        let empty = !details && !self.busy && self.refreshing.is_none() && self.visible.is_empty();
         self.view.label(cx, ids!(empty)).set_visible(cx, empty);
         if empty {
             let message = if !self.query.is_empty() {
@@ -874,9 +1023,7 @@ impl Widget for MiniAppLibrary {
                             app.name.clone(),
                             translate_catalog_text(&app.subtitle),
                             match app.status {
-                                Status::Available => crate::i18n::tr("Add"),
-                                Status::Installed => crate::i18n::tr("Open"),
-                                Status::Update => crate::i18n::tr("Update"),
+                                Status::Available | Status::Update | Status::Installed => crate::i18n::tr("Open"),
                                 Status::Unavailable(_) => crate::i18n::tr("Unavailable"),
                             },
                         )
@@ -931,6 +1078,25 @@ impl Widget for MiniAppLibrary {
     }
 }
 impl MiniAppLibraryRef {
+    pub(super) fn is_list(&self) -> bool {
+        self.borrow().is_some_and(|inner| inner.selected.is_none() && !inner.busy)
+    }
+    pub(super) fn repository(&self, id: &str) -> Option<String> {
+        self.borrow()?.snapshot.apps.iter().find(|a| a.id == id).map(|a| a.repository.clone())
+    }
+    pub(super) fn about(&self, cx: &mut Cx, id: &str) {
+        if let Some(mut inner) = self.borrow_mut() {
+            if let Some(app) = inner.snapshot.apps.iter().find(|a| a.id == id).cloned() {
+                inner.show_details(cx, app);
+            }
+        }
+    }
+    pub(super) fn launch_error(&self, cx: &mut Cx, error: &str) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.launch_failed = true;
+            inner.status(cx, launch_error_message(error));
+        }
+    }
     pub fn begin(&self, cx: &mut Cx) {
         if let Some(mut inner) = self.borrow_mut() {
             inner.begin(cx);
@@ -1038,6 +1204,7 @@ mod tests {
             publisher: "Test publisher".into(),
             repository: "https://example.invalid/app".into(),
             permissions: vec!["Read your profile".into()],
+            needs_conversation_grant: false,
             icon: None,
             status: if installed {
                 Status::Installed
@@ -1047,6 +1214,62 @@ mod tests {
             installed,
             consent: "test".into(),
         }
+    }
+
+    #[test]
+    fn launch_failures_keep_network_and_verification_separate() {
+        use crate::i18n::Language::Chinese;
+        let translated = |error| translate_catalog_status_in(Chinese, launch_error_message(error));
+        assert_eq!(
+            translated("https://apphub.hagency.org/demo.pack.json: io: Connection refused (os error 61)"),
+            "Hagency 应用中心拒绝了连接。"
+        );
+        assert_eq!(
+            translated("catalog attestation cryptographic verification failed"),
+            "无法验证应用或目录的签名，已阻止打开应用。"
+        );
+        assert_eq!(
+            translated("bundle digest abc does not match the manifest's def"),
+            "应用文件与已验证的目录不符，已阻止打开应用。"
+        );
+    }
+
+    #[test]
+    fn cached_apps_open_during_refresh_and_manual_tab_wins() {
+        let (mut cx, mut panel) = library();
+        panel.owner = Some("@reader:example.org".into());
+        let mut weather = app("weather", false);
+        weather.consent = r#"{"manifest":{"capabilities":["net"]}}"#.into();
+        panel.snapshot.apps = vec![weather.clone()];
+        panel.refreshing = Some(7);
+        panel.update_default_tab();
+        assert!(panel.tab == Tab::Browse);
+        for status in [Status::Available, Status::Update, Status::Installed] {
+            panel.snapshot.apps[0].status = status;
+            let actions = cx.capture_actions(|cx| MiniAppLibrary::select(&mut panel, cx, "weather"));
+            assert!(actions.iter().any(|a| matches!(
+                a.downcast_ref::<LibraryAction>(),
+                Some(LibraryAction::OpenHubApp { app, account, .. })
+                    if app.id == "weather" && account == "@reader:example.org"
+            )));
+            assert!(panel.selected.is_none());
+        }
+        panel.snapshot.apps[0].installed = true;
+        panel.update_default_tab();
+        assert!(panel.tab == Tab::Mine);
+        panel.tab = Tab::Recent;
+        panel.user_selected_tab = true;
+        panel.update_default_tab();
+        assert!(panel.tab == Tab::Recent);
+        panel.snapshot.apps[0].status = Status::Unavailable("Withdrawn".into());
+        MiniAppLibrary::select(&mut panel, &mut cx, "weather");
+        assert!(panel.selected.is_some());
+        assert!(!panel.view.view(&cx, ids!(details.room_group)).visible());
+        weather.consent = r#"{"manifest":{"capabilities":["net","matrix.profile"]}}"#.into();
+        panel.snapshot.apps = vec![weather];
+        MiniAppLibrary::select(&mut panel, &mut cx, "weather");
+        assert!(panel.selected.is_some());
+        assert!(panel.view.view(&cx, ids!(details.room_group)).visible());
     }
 
     #[test]
@@ -1100,7 +1323,7 @@ mod tests {
         assert!(
             cx.new_actions
                 .iter()
-                .any(|action| matches!(action.downcast_ref::<LibraryAction>(), Some(LibraryAction::SpacePulse))),
+                .any(|action| matches!(action.downcast_ref::<LibraryAction>(), Some(LibraryAction::SpacePulse(_)))),
             "selecting built-in Space Pulse must emit LibraryAction::SpacePulse"
         );
 
@@ -1174,6 +1397,109 @@ mod tests {
         panel.record_open_for("@other:example.org", ARTICLE_ID);
         drop(panel.worker.take());
         assert!(!root.join("recent.json").exists());
+    }
+
+    #[test]
+    fn refresh_transport_errors_hide_endpoints_and_system_errors_in_both_languages() {
+        use crate::i18n::Language::{Chinese, English};
+        for (detail, english, chinese) in [
+            (
+                "https://raw.githubusercontent.com/OctoSense-org/OctoSense-App-Hub/main/catalog-v2.json: io: Connection refused (os error 61)",
+                "Hagency App Hub refused the connection.",
+                "Hagency 应用中心拒绝了连接。",
+            ),
+            (
+                "https://apphub.hagency.org/catalog-v2.json: io: Connection timed out (os error 60)",
+                "The connection to Hagency App Hub timed out.",
+                "连接 Hagency 应用中心超时。",
+            ),
+            (
+                "http://localhost:8080/catalog-v2.json: timeout: global",
+                "The connection to Hagency App Hub timed out.",
+                "连接 Hagency 应用中心超时。",
+            ),
+            (
+                "https://apphub.hagency.org/catalog-v2.json: dns lookup failed",
+                "Could not find the Hagency App Hub server.",
+                "无法解析 Hagency 应用中心的服务器地址。",
+            ),
+            (
+                "https://apphub.hagency.org/catalog-v2.json: rustls: invalid peer certificate",
+                "Could not establish a secure connection to Hagency App Hub.",
+                "无法与 Hagency 应用中心建立安全连接。",
+            ),
+            (
+                "https://apphub.hagency.org/catalog-v2.json: http status: 503",
+                "Hagency App Hub is temporarily unavailable.",
+                "Hagency 应用中心暂时不可用。",
+            ),
+            (
+                "https://apphub.hagency.org/catalog-v2.json: io: Network is unreachable (os error 51)",
+                "Could not connect to Hagency App Hub.",
+                "无法连接 Hagency 应用中心。",
+            ),
+        ] {
+            let warning = format!("{REFRESH_WARNING}{detail}");
+            assert_eq!(
+                translate_catalog_status_in(English, &warning),
+                format!("{english} Using a verified local catalog if available. Check your network or proxy and try again.")
+            );
+            assert_eq!(
+                translate_catalog_status_in(Chinese, &warning),
+                format!("{chinese}如有已验证的本地目录，将继续使用。请检查网络或代理设置后重试。")
+            );
+            assert_eq!(translate_catalog_status_in(English, detail), english);
+            assert_eq!(translate_catalog_status_in(Chinese, detail), chinese);
+        }
+    }
+
+    #[test]
+    fn refresh_preserves_verification_freshness_and_storage_errors() {
+        use crate::i18n::Language::{Chinese, English};
+        let zh_prefix = "无法刷新应用中心，已回退使用本地已验证信息（如有）。";
+        for error in [
+            "the catalog's signature does not match its contents",
+            "catalog attestation cryptographic verification failed",
+            "No space left on device (os error 28)",
+        ] {
+            let warning = format!("{REFRESH_WARNING}{error}");
+            assert_eq!(translate_catalog_status_in(English, &warning), warning);
+            assert_eq!(translate_catalog_status_in(Chinese, &warning), format!("{zh_prefix}{error}"));
+        }
+        let signature = "the catalog's signature does not match its contents";
+        let warning = format!("{REFRESH_WARNING}https://apphub.hagency.org/catalog-v2.json: {signature}");
+        assert_eq!(
+            translate_catalog_status_in(English, &warning),
+            format!("{REFRESH_WARNING}{signature}")
+        );
+        let stale = format!(
+            "{REFRESH_WARNING}the catalog is 14 days old; installs pause until the hub is reachable again"
+        );
+        assert_eq!(
+            translate_catalog_status_in(English, &stale),
+            format!("{REFRESH_WARNING}The catalog is 14 days old; installs pause until the hub is reachable again")
+        );
+        assert_eq!(
+            translate_catalog_status_in(Chinese, &stale),
+            format!("{zh_prefix}当前目录已过期 14 天；在重新连接应用中心前暂不支持安装")
+        );
+        assert_eq!(
+            translate_catalog_status_in(Chinese, &format!("{REFRESH_WARNING}The verified catalog could not be saved")),
+            format!("{zh_prefix}无法保存已验证的目录")
+        );
+    }
+
+    #[test]
+    fn successful_refresh_hides_the_previous_warning() {
+        let (mut cx, mut panel) = library();
+        let warning = format!("{REFRESH_WARNING}https://apphub.hagency.org/catalog-v2.json: status code 503");
+        panel.status(&mut cx, &warning);
+        let status = panel.view.label(&cx, ids!(status));
+        assert!(status.visible());
+        assert!(status.text().starts_with("Hagency App Hub is temporarily unavailable."));
+        panel.status(&mut cx, Snapshot::default().warning.as_deref().unwrap_or_default());
+        assert!(!status.visible());
+        assert!(status.text().is_empty());
     }
 
     #[test]

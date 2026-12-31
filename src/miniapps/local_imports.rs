@@ -4,6 +4,8 @@
 //! account's private data directory together with the reviewed metadata
 //! (`manifest.id`, `version`, `capabilities`, `bundle_blake3`, full directory
 //! `blake3` digest, original source folder path, and approved Matrix room).
+//! A separate fingerprint covers all signed manifest fields and the approved
+//! account and room. Older records remain visible until reviewed again.
 //! Re-opening checks both trees and the admitted digest before launching; tampering
 //! on disk fails closed and requires re-importing and reviewing the bundle.
 use super::package::{Package, copy_bundle_dir};
@@ -27,6 +29,8 @@ pub struct ImportedApp {
     pub capabilities: Vec<String>,
     pub bundle_blake3: String,
     pub snapshot_digest: String,
+    #[serde(default)]
+    pub policy_digest: String,
     pub bundle_key: String,
     pub updated_at_ms: u64,
 }
@@ -44,6 +48,24 @@ fn account_dir(base: &Path, account: &str) -> PathBuf {
 
 fn bundle_key_for(app_id: &str) -> String {
     blake3::hash(app_id.as_bytes()).to_hex().to_string()
+}
+
+const REVIEW_REQUIRED: &str = "Import this local app again and review its permissions.";
+
+// digest_dir excludes manifest.json. Bind the full canonical policy and
+// the approved account/room separately from the content digest.
+fn policy_digest(
+    manifest: &octosense_app_contract::AppManifest,
+    account: &str,
+    room: Option<&str>,
+) -> Result<String, String> {
+    let scope = serde_json::to_vec(&(account, room)).map_err(|e| e.to_string())?;
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"rinx-local-import-v1\0");
+    hash.update(&scope);
+    hash.update(&[0]);
+    hash.update(&manifest.signing_bytes()?);
+    Ok(hash.finalize().to_hex().to_string())
 }
 
 fn now_ms() -> u64 {
@@ -174,6 +196,8 @@ pub(crate) fn save_in(
         None => None,
     };
 
+    package.unchanged()?;
+    let reviewed_policy = policy_digest(&package.manifest, account, normalized_room.as_deref())?;
     let snapshot_digest = octosense_app_contract::digest_dir(&package.root)?;
     let bundle_key = bundle_key_for(&package.manifest.id);
     let bundles_dir = account_dir(base, account).join(BUNDLES_DIR);
@@ -183,7 +207,12 @@ pub(crate) fn save_in(
     std::fs::create_dir(&staging).map_err(|e| e.to_string())?;
     let copy_result = copy_bundle_dir(&package.root, &staging).and_then(|()| {
         let copied_digest = octosense_app_contract::digest_dir(&staging)?;
-        if copied_digest != snapshot_digest {
+        let copied = std::fs::read_to_string(staging.join("manifest.json")).map_err(|e| e.to_string())?;
+        let manifest = octosense_app_contract::AppManifest::parse(&copied)?;
+        if copied_digest != snapshot_digest
+            || !copied_digest.eq_ignore_ascii_case(&package.manifest.integrity.bundle_blake3)
+            || policy_digest(&manifest, account, normalized_room.as_deref())? != reviewed_policy
+        {
             return Err("Imported bundle changed while saving".into());
         }
         Ok(())
@@ -222,6 +251,7 @@ pub(crate) fn save_in(
         capabilities: package.manifest.capabilities.clone(),
         bundle_blake3: package.manifest.integrity.bundle_blake3.clone(),
         snapshot_digest,
+        policy_digest: reviewed_policy,
         bundle_key,
         updated_at_ms: now_ms(),
     };
@@ -252,6 +282,9 @@ pub(crate) fn load_in(
     if crate::system_apps::is_reserved(&entry.id) {
         return Err("This app id belongs to Rinx's built-in catalog".into());
     }
+    if entry.policy_digest.is_empty() {
+        return Err(REVIEW_REQUIRED.into());
+    }
     let expected_key = bundle_key_for(&entry.id);
     if entry.bundle_key != expected_key {
         return Err("Saved local import record is invalid; import and review it again.".into());
@@ -260,7 +293,11 @@ pub(crate) fn load_in(
     if !bundle_dir.is_dir() {
         return Err("Saved local mini-app files are missing; import and review it again.".into());
     }
-    let package = Package::load_saved(&bundle_dir, snapshots)?;
+    let package = Package::load_saved(&bundle_dir, snapshots)
+        .map_err(|error| format!("{error} {REVIEW_REQUIRED}"))?;
+    if policy_digest(&package.manifest, account, entry.room.as_deref())? != entry.policy_digest {
+        return Err(REVIEW_REQUIRED.into());
+    }
     // Admission already matched this digest against the frozen bytes.
     let actual_digest = package.manifest.integrity.bundle_blake3.to_ascii_lowercase();
     if package.manifest.id != entry.id
@@ -385,6 +422,63 @@ mod tests {
         std::fs::File::options().write(true).open(&script).unwrap().set_modified(mtime).unwrap();
         assert!(second.unchanged().is_err());
         assert!(open().is_err());
+    }
+
+    #[test]
+    fn stored_manifest_policy_and_room_changes_require_review() {
+        let base = tempfile::tempdir().unwrap();
+        let snapshots = base.path().join("snapshots");
+        let account = "@alice:example.org";
+        let source = base.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        copy_bundle_dir(&example_bundle(), &source).unwrap();
+        let manifest_path = source.join("manifest.json");
+        let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["capabilities"] = serde_json::json!(["net", "storage"]);
+        manifest["network"] = serde_json::json!({"hosts":["original.example.org"]});
+        std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+        let package = Package::load_in(&source, &snapshots).unwrap();
+        let saved = save_in(base.path(), account, &package, &source, Some("!room:example.org")).unwrap();
+        let stored = account_dir(base.path(), account).join(BUNDLES_DIR).join(&saved.bundle_key).join("manifest.json");
+        let reopen = || load_in(base.path(), account, &saved.id, &snapshots);
+        assert!(reopen().is_ok());
+        for (key, changed) in [
+            ("network", serde_json::json!({"hosts":["changed.example.org"]})),
+            ("storage", serde_json::json!({"max_bytes":8192})),
+            ("compute", serde_json::json!({"memory_bytes":16777216})),
+        ] {
+            let mut modified = manifest.clone();
+            modified[key] = changed;
+            std::fs::write(&stored, modified.to_string()).unwrap();
+            assert_eq!(reopen().err().unwrap(), REVIEW_REQUIRED, "{key}");
+        }
+        std::fs::write(&stored, manifest.to_string()).unwrap();
+        let mut index = read_index(base.path(), account);
+        index.apps[0].room = Some("!other:example.org".into());
+        write_index(base.path(), account, &index).unwrap();
+        assert_eq!(reopen().err().unwrap(), REVIEW_REQUIRED);
+        assert_ne!(
+            policy_digest(&package.manifest, "@bob:example.org", saved.room.as_deref()).unwrap(),
+            saved.policy_digest,
+        );
+    }
+
+    #[test]
+    fn legacy_entries_remain_listed_but_cannot_run_without_review() {
+        let base = tempfile::tempdir().unwrap();
+        let snapshots = base.path().join("snapshots");
+        let account = "@alice:example.org";
+        let source = example_bundle();
+        let package = Package::load_in(&source, &snapshots).unwrap();
+        let saved = save_in(base.path(), account, &package, &source, None).unwrap();
+        let mut legacy = serde_json::to_value(&saved).unwrap();
+        legacy.as_object_mut().unwrap().remove("policy_digest");
+        legacy["id"] = "old-import".into();
+        let index = serde_json::json!({"version":STORE_VERSION,"apps":[legacy,saved]});
+        std::fs::write(account_dir(base.path(), account).join(INDEX_FILE), index.to_string()).unwrap();
+        assert_eq!(list_in(base.path(), account).len(), 2);
+        assert_eq!(load_in(base.path(), account, "old-import", &snapshots).err().unwrap(), REVIEW_REQUIRED);
+        assert!(load_in(base.path(), account, &saved.id, &snapshots).is_ok());
     }
 
     #[test]

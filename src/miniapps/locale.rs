@@ -7,7 +7,9 @@ impl MiniAppsPanel {
             return;
         }
         if self.lease.is_none() {
-            self.sync_import_room_picker(cx);
+            if self.opening.is_none() && !self.is_builtin_panel() {
+                self.sync_import_room_picker(cx);
+            }
             return;
         }
         if self.package.as_ref().is_some_and(|package| package.script) {

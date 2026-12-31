@@ -17,8 +17,16 @@ impl NavigationTabBar {
         self.applied_view_mode = mode;
     }
 
-    /// Updates which navigation tab button is visually marked as selected,
-    /// enforcing mutual exclusion across all buttons (like a radio button group).
+    pub(in crate::home) fn set_agent_visibility(&mut self, cx: &mut Cx, active: bool, covers: bool) {
+        let covers_page = active && covers;
+        if self.agent_in_front != active || self.agent_covers_page != covers_page {
+            self.agent_in_front = active;
+            self.agent_covers_page = covers_page;
+            self.apply_selected_tab(cx, None);
+        }
+    }
+
+    /// Marks the selected main page and the visible desktop Agent panel.
     ///
     /// If `tab` is `None`, the existing selection is re-applied without changing it.
     pub(super) fn apply_selected_tab(&mut self, cx: &mut Cx, tab: Option<SelectedTab>) {
@@ -30,9 +38,11 @@ impl NavigationTabBar {
         let profile = self.view.profile_icon(cx, ids!(profile_icon));
         // Explore Rooms keeps Home marked: on desktop it is opened from the chat
         // list's "New or Join" menu, so it belongs to Home (as mobile marks Discover).
-        home.set_selected(cx, matches!(self.selected_tab, SelectedTab::Home | SelectedTab::AddRoom));
-        contacts.set_selected(cx, self.selected_tab == SelectedTab::Contacts);
-        profile.set_selected(cx, self.avatar_menu_open || matches!(self.selected_tab, SelectedTab::Settings | SelectedTab::Me));
+        self.view.navigation_bar_button(cx, ids!(agent_button)).set_selected(cx, self.agent_in_front);
+        let page_visible = !self.agent_covers_page;
+        home.set_selected(cx, page_visible && matches!(self.selected_tab, SelectedTab::Home | SelectedTab::AddRoom));
+        contacts.set_selected(cx, page_visible && self.selected_tab == SelectedTab::Contacts);
+        profile.set_selected(cx, self.avatar_menu_open || (page_visible && matches!(self.selected_tab, SelectedTab::Settings | SelectedTab::Me)));
         let chats_tab = self.view.navigation_bar_button(cx, ids!(chats_tab));
         let has_mobile_tabs = !chats_tab.is_empty();
         let palette = (chats_tab.widget_uid(), self.selected_tab.clone());

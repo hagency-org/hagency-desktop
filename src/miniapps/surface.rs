@@ -36,13 +36,18 @@ script_mod! {
         width: Fill height: Fill flow: Down
         // Back on the left and what the page holds on the right, on one
         // center line; the page's own title names it, so the hint does not.
-        management_navigation := View {
-            visible: false width: Fill height: Fit flow: Right spacing: 12
-            padding: Inset{left: 12 right: 20 top: 6 bottom: 6} align: Align{y: 0.5}
-            show_bg: true draw_bg.color: mod.widgets.RINX_PAGE
-            apps := ManagementTab {icon.draw_icon.svg: ICON_ARROW_BACK label.text: #(crate::i18n::tr("Back to Hagency")) label.i18n_text: "Back to Hagency"}
-            View {width: Fill height: 1}
-            context := RinxHint {width: Fit text: ""}
+        // In a tab the side header draws the same navigation widget. Retain
+        // ownership and event dispatch here, without allocating a second row.
+        management_row := View {
+            visible: false background_events: true width: Fill height: Fit
+            management_navigation := View {
+                visible: false width: Fill height: Fit flow: Right spacing: 12
+                padding: Inset{left: 12 right: 20 top: 6 bottom: 6} align: Align{y: 0.5}
+                show_bg: true draw_bg.color: mod.widgets.RINX_PAGE
+                apps := ManagementTab {icon.draw_icon.svg: ICON_ARROW_BACK label.text: #(crate::i18n::tr("Back to Hagency")) label.i18n_text: "Back to Hagency"}
+                spacer := View {width: Fill height: 1}
+                context := RinxHint {width: Fit max_lines: 1 text_overflow: Ellipsis text: ""}
+            }
         }
         owner_navigation := View {
             visible: false width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
@@ -52,14 +57,7 @@ script_mod! {
             hosting := ManagementTab {label.text: #(crate::i18n::tr("Hosting")) label.i18n_text: "Hosting"}
         }
         owner_host := OwnerDashboardHost {visible: false}
-        mini_apps_panel := MiniAppsPanel {
-            padding: 0
-            // A window's caption bar sits above the panel.
-            panel_chrome +: {
-                padding: Inset{top: 10 right: 16 bottom: 14 left: 16}
-                spacing: 8
-            }
-        }
+        mini_apps_panel := MiniAppsPanel {padding: 0}
         management_panel := HagencyPanel {visible: false}
         native_content := View {visible: false width: Fill height: Fill}
     }
@@ -156,6 +154,12 @@ impl Widget for MiniAppsSurface {
             }
         }
         let emitted = cx.capture_actions(|cx| self.view.handle_event(cx, event, scope));
+        if matches!(event, Event::Actions(_)) && self.agent_surface && !self.owner_page && self.management_page.is_none()
+            && self.panel(cx).left_agent()
+        {
+            self.agent_surface = false;
+            self.update_page(cx);
+        }
         for action in emitted {
             if action.downcast_ref::<ShowHosting>().is_some() {
                 self.show_hosting(cx);
@@ -187,6 +191,12 @@ impl MiniAppsSurface {
         self.view.mini_apps_panel(cx, ids!(mini_apps_panel))
     }
 
+    fn set_header_navigation(&mut self, cx: &mut Cx, hosted: bool) {
+        self.header_navigation = hosted;
+        self.panel(cx).set_tab_hosted(cx, hosted);
+        self.update_page(cx);
+    }
+
     fn update_page(&mut self, cx: &mut Cx) {
         let owner_available = self.is_agent(cx) && self.management_page.is_none() && self.native.is_none();
         let owner_visible = owner_available && self.owner_page;
@@ -196,7 +206,27 @@ impl MiniAppsSurface {
         self.view.widget(cx, ids!(owner_host)).set_visible(cx, owner_visible);
         self.view.widget(cx, ids!(mini_apps_panel)).set_visible(cx, self.management_page.is_none() && self.native.is_none() && !owner_visible);
         self.view.widget(cx, ids!(management_panel)).set_visible(cx, self.management_page.is_some());
+        self.view.view(cx, ids!(management_row)).set_visible(cx, !self.header_navigation && self.management_page.is_some());
         self.view.view(cx, ids!(management_navigation)).set_visible(cx, self.management_page.is_some());
+        if self.header_navigation && self.management_page.is_some() {
+            if let Some(mut nav) = self.view.view(cx, ids!(management_navigation)).borrow_mut() {
+                nav.layout.padding = Inset::default();
+                nav.layout.spacing = 2.;
+                nav.show_bg = false;
+            }
+            if let Some(mut back) = self.view.navigation_bar_button(cx, ids!(management_navigation.apps)).borrow_mut() {
+                back.view.walk.width = Size::Fixed(28.);
+                back.view.walk.height = Size::Fixed(28.);
+                back.view.layout.padding = Inset::default();
+                back.view.layout.align.x = 0.5;
+                back.set_tooltip_text(crate::i18n::tr("Back to Hagency"));
+            }
+            self.view.widget(cx, ids!(management_navigation.apps.label)).set_visible(cx, false);
+            self.view.widget(cx, ids!(management_navigation.spacer)).set_visible(cx, false);
+            if let Some(mut hint) = self.view.label(cx, ids!(management_navigation.context)).borrow_mut() {
+                hint.walk.width = Size::fill();
+            }
+        }
         self.view.label(cx, ids!(management_navigation.context)).set_text(cx, crate::i18n::tr(
             if self.management_page == Some(true) { "Device and room settings" }
             else { "Rooms, members and access" }
@@ -220,7 +250,7 @@ impl MiniAppsSurface {
         self.update_page(cx);
     }
 
-    /// Only the Hagency app listens, and only while its apps page is in front.
+    /// Track visibility even before the script has finished mounting.
     fn sync_script_visibility(&mut self, cx: &mut Cx) {
         let available = self.host_visible && self.management_page.is_none() && self.native.is_none();
         let owner_visible = available && self.owner_page && self.is_agent(cx);
@@ -370,6 +400,28 @@ impl MiniAppsSurface {
 }
 
 impl MiniAppsSurfaceRef {
+    pub(super) fn management_navigation(&self, cx: &Cx) -> Option<WidgetRef> {
+        let inner = self.borrow()?;
+        inner.management_page.map(|_| inner.view.widget(cx, ids!(management_navigation)))
+    }
+
+    pub(super) fn active_panel(&self, cx: &mut Cx) -> Option<MiniAppsPanelRef> {
+        let inner = self.borrow()?;
+        (inner.management_page.is_none() && inner.native.is_none()
+            && !(inner.owner_page && inner.is_agent(cx))).then(|| inner.panel(cx))
+    }
+    pub(super) fn can_step_back(&self, cx: &mut Cx) -> bool {
+        self.borrow().is_some_and(|inner| inner.management_page.is_some())
+            || self.active_panel(cx).is_some_and(|panel| panel.can_step_back(cx))
+    }
+    pub(super) fn step_back(&self, cx: &mut Cx) {
+        if let Some(mut inner) = self.borrow_mut() && inner.management_page.is_some() {
+            inner.show_apps(cx);
+        } else if let Some(panel) = self.active_panel(cx) {
+            panel.step_back(cx);
+        }
+    }
+
     pub fn hosting_state(&self, cx: &mut Cx) -> Option<bool> {
         let inner = self.borrow()?;
         (inner.is_agent(cx) && inner.management_page.is_none() && inner.native.is_none()).then_some(inner.owner_page)
@@ -586,9 +638,33 @@ impl WidgetNode for MiniAppsSurfaceDeck {
     }
 }
 
+fn background_event(event: &Event) -> bool {
+    matches!(event, Event::Signal | Event::Timer(_) | Event::NextFrame(_) | Event::Actions(_)
+        | Event::Background | Event::Foreground | Event::NetworkResponses(_) | Event::Storage(_))
+}
+
+#[test]
+fn hidden_surfaces_cannot_receive_keyboard_confirmation_or_pointer_events() {
+    for key_code in [KeyCode::Tab, KeyCode::ReturnKey, KeyCode::Space] {
+        let key = KeyEvent { key_code, ..Default::default() };
+        assert!(!background_event(&Event::KeyDown(key)));
+        assert!(!background_event(&Event::KeyUp(key)));
+    }
+    assert!(!background_event(&Event::MouseDown(MouseDownEvent {
+        abs: dvec2(20., 30.), window_id: WindowId(0, 0), button: MouseButton::PRIMARY,
+        modifiers: KeyModifiers::default(), time: 1., handled: Default::default(),
+    })));
+    assert!(!background_event(&Event::TextCopy(makepad_widgets::event::TextClipboardEvent {
+        response: Default::default(),
+    })));
+    assert!(background_event(&Event::Signal));
+    assert!(background_event(&Event::Actions(ActionsBuf::new())));
+}
+
 impl Widget for MiniAppsSurfaceDeck {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        let input = event.requires_visibility();
+        // requires_visibility() alone allows keyboard and clipboard events.
+        let input = !background_event(event);
         if input && !self.visible {
             return;
         }
@@ -660,12 +736,12 @@ impl MiniAppsSurfaceDeck {
     /// Adds an existing surface (one moving in from another host) in front.
     fn insert(&mut self, cx: &mut Cx, id: LiveId, surface: WidgetRef) {
         if let Some(mut inner) = surface.borrow_mut::<MiniAppsSurface>() {
-            inner.header_navigation = true;
-            inner.update_page(cx);
+            inner.set_header_navigation(cx, true);
         }
         self.surfaces.retain(|(old, _)| *old != id);
         cx.widget_tree_insert_child_deep(self.uid, id, surface.clone());
         self.surfaces.push((id, surface));
+        if self.front.is_some() { cx.set_key_focus(Area::Empty); }
         self.front = Some(id);
         cx.widget_tree_mark_dirty(self.uid);
         self.redraw(cx);
@@ -677,6 +753,7 @@ impl MiniAppsSurfaceDeck {
         let (_, surface) = self.surfaces.remove(index);
         self.close_requests.retain(|request| *request != id);
         if self.front == Some(id) {
+            cx.set_key_focus(Area::Empty);
             self.front = None;
         }
         cx.widget_tree_mark_dirty(self.uid);
@@ -709,6 +786,7 @@ impl MiniAppsSurfaceDeckRef {
         if let Some(mut inner) = self.borrow_mut()
             && inner.front != id
         {
+            cx.set_key_focus(Area::Empty);
             inner.front = id;
             inner.redraw(cx);
         }

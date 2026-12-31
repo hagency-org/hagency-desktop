@@ -694,17 +694,35 @@ impl Widget for HomeScreen {
                         self.view.redraw(cx);
                     }
                 }
-                if matches!(action.downcast_ref(), Some(NavigationBarAction::GoToTab(_) | NavigationBarAction::GoToHome | NavigationBarAction::GoToAddRoom | NavigationBarAction::GoToSpace { .. } | NavigationBarAction::OpenSettings | NavigationBarAction::OpenOwnProfile)) || matches!(action.downcast_ref(), Some(crate::logout::logout_confirm_modal::LogoutAction::ClearAppState { .. })) {
-                    self.pending_new_chat = false;
+                let navigation = action.downcast_ref::<NavigationBarAction>();
+                if let Some(NavigationBarAction::GoToTab(_) | NavigationBarAction::GoToHome
+                    | NavigationBarAction::GoToAddRoom | NavigationBarAction::GoToSpace { .. }
+                    | NavigationBarAction::NewChat | NavigationBarAction::OpenSettings
+                    | NavigationBarAction::OpenOwnProfile) = navigation
+                {
+                    if !matches!(navigation, Some(NavigationBarAction::NewChat)) {
+                        self.pending_new_chat = false;
+                    }
+                    if effective_is_desktop(cx) {
+                        if matches!(navigation, Some(NavigationBarAction::OpenSettings | NavigationBarAction::OpenOwnProfile))
+                            && crate::settings::window::uses_native_window(cx)
+                        {
+                            continue;
+                        }
+                        // Reselecting the current page emits no TabSelected event.
+                        // Step the overlay aside even when the tab won't change.
+                        self.view.mini_apps_side_region(cx, ids!(mini_apps_side)).reveal_chat(cx);
+                    }
                 }
                 if matches!(action.downcast_ref(), Some(crate::logout::logout_confirm_modal::LogoutAction::ClearAppState { .. })) {
+                    self.pending_new_chat = false;
                     self.sidebar_collapsed = false;
                     let desktop_nav_rail = self.view.widget(cx, ids!(Desktop.desktop_nav_rail));
                     if !desktop_nav_rail.is_empty() {
                         desktop_nav_rail.set_visible(cx, true);
                     }
                 }
-                match action.downcast_ref() {
+                match navigation {
                     Some(NavigationBarAction::GoToTab(tab)) => {
                         self.switch_to_tab(cx, app_state, tab.clone());
                     }
@@ -732,9 +750,6 @@ impl Widget for HomeScreen {
                     }
                     // Only open the embedded settings page when not hosted in a native desktop window.
                     Some(NavigationBarAction::OpenSettings | NavigationBarAction::OpenOwnProfile) => {
-                        if crate::settings::window::uses_native_window(cx) && effective_is_desktop(cx) {
-                            continue;
-                        }
                         if !matches!(app_state.selected_tab, SelectedTab::Settings) {
                             self.previous_selection = std::mem::replace(&mut app_state.selected_tab, SelectedTab::Settings);
                             cx.action(NavigationBarAction::TabSelected(app_state.selected_tab.clone()));
@@ -984,6 +999,14 @@ impl HomeScreen {
                 .unwrap_or(ROOMS_DEFAULT)
         };
         let covers = side.prepare(cx, size.x - rail - inset, rooms, desktop, saved_width);
+        if desktop && let Some(mut bar) = self.view.widget(cx, ids!(navigation_tab_bar))
+            .borrow_mut::<crate::home::navigation_tab_bar::NavigationTabBar>()
+        {
+            let active = side.visible() && side.selected().is_some_and(|id| {
+                side.surface(cx, id).hosting_state(cx).is_some()
+            });
+            bar.set_agent_visibility(cx, active, covers);
+        }
         let allow_pop_out = desktop && crate::hagency::ui::SUPPORTS_LOCAL_HOSTING;
         self.view
             .widget(cx, ids!(mini_apps_side.frame.header.pop_out))
@@ -1987,6 +2010,81 @@ mod mini_apps_side_tests {
     fn click(cx: &mut Cx, home: &mut HomeScreen, state: &mut AppState, uid: WidgetUid) {
         let clicked = cx.capture_actions(|cx| cx.widget_action(uid, NavigationBarButtonAction::Clicked));
         deliver(cx, home, state, clicked);
+    }
+
+    #[test]
+    fn opening_agent_draws_once_in_its_own_tab_and_updates_the_rail() {
+        use crate::shared::navigation_bar_button::NavigationBarButtonWidgetExt;
+        let (mut cx, mut home, mut state) = home(1440.0);
+        frame(&mut cx, &mut home, &mut state, 1440.0);
+        let region = side(&mut cx, &home);
+        region.open(&mut cx, &MiniAppsAction::OpenAgent);
+        let id = region.selected().unwrap();
+        let surface = region.surface(&mut cx, id);
+        assert_eq!(surface.key(&mut cx), Some(SurfaceKey::App(crate::miniapps::palpo::APP_ID.into())));
+        assert_eq!(surface.title(&mut cx), crate::i18n::tr("Agent"));
+        region.open(&mut cx, &MiniAppsAction::OpenPalpo("link".into()));
+        region.open(&mut cx, &MiniAppsAction::OpenAgent);
+        assert_eq!(region.tabs(), vec![id]);
+        assert_eq!(region.selected(), Some(id));
+        frame(&mut cx, &mut home, &mut state, 1440.0);
+        assert_eq!(region.layout(), SideLayout::Docked);
+        let button = home.view.navigation_bar_button(&cx, ids!(agent_button));
+        let chats = home.view.navigation_bar_button(&cx, ids!(home_button));
+        assert!(chats.borrow().unwrap().is_selected(&cx));
+        assert!(button.borrow().unwrap().is_selected(&cx));
+        let loading = home.view.widget(&cx, ids!(mini_apps_side.builtin_loading));
+        assert!(loading.visible() && loading.area().rect(&cx).size.y > 0.0);
+        let contacts = cx.capture_actions(|cx| cx.action(NavigationBarAction::GoToTab(SelectedTab::Contacts)));
+        deliver(&mut cx, &mut home, &mut state, contacts);
+        frame(&mut cx, &mut home, &mut state, 1440.0);
+        assert!(region.visible() && button.borrow().unwrap().is_selected(&cx));
+        assert!(!chats.borrow().unwrap().is_selected(&cx));
+        assert!(home.view.navigation_bar_button(&cx, ids!(contacts_button)).borrow().unwrap().is_selected(&cx));
+        region.close_all(&mut cx);
+        frame(&mut cx, &mut home, &mut state, 1440.0);
+        assert!(!button.borrow().unwrap().is_selected(&cx));
+        assert!(!loading.visible());
+    }
+
+    #[test]
+    fn reselecting_chats_reveals_the_same_home_page_under_an_agent_overlay() {
+        use crate::shared::navigation_bar_button::NavigationBarButtonWidgetExt;
+        let width = 960.0;
+        let (mut cx, mut home, mut state) = home(width);
+        frame(&mut cx, &mut home, &mut state, width);
+        frame(&mut cx, &mut home, &mut state, width);
+        assert!(effective_is_desktop(&mut cx));
+        let region = side(&mut cx, &home);
+        let page = home.view.widget(&cx, ids!(Desktop.home_screen_page_flip));
+        let chats = home.view.navigation_bar_button(&cx, ids!(home_button));
+        let agent = home.view.navigation_bar_button(&cx, ids!(agent_button));
+        region.open(&mut cx, &MiniAppsAction::OpenAgent);
+        let tabs = region.tabs();
+        frame(&mut cx, &mut home, &mut state, width);
+        assert_eq!(region.layout(), SideLayout::Overlay);
+        assert!(region.visible() && !page.visible());
+        assert!(agent.borrow().unwrap().is_selected(&cx));
+        assert!(!chats.borrow().unwrap().is_selected(&cx));
+        assert_eq!(state.selected_tab, SelectedTab::Home);
+
+        click(&mut cx, &mut home, &mut state, chats.widget_uid());
+        frame(&mut cx, &mut home, &mut state, width);
+        assert!(page.visible() && !region.visible());
+        assert!(home.view.widget(&cx, ids!(Desktop.home_screen_page_flip.home_page)).visible());
+        assert!(chats.borrow().unwrap().is_selected(&cx));
+        assert!(!agent.borrow().unwrap().is_selected(&cx));
+        assert_eq!(region.tabs(), tabs);
+
+        // Widening keeps Agent visible, but it no longer covers Chats.
+        region.open(&mut cx, &MiniAppsAction::OpenAgent);
+        frame(&mut cx, &mut home, &mut state, width);
+        assert!(!chats.borrow().unwrap().is_selected(&cx));
+        frame(&mut cx, &mut home, &mut state, 1440.0);
+        assert_eq!(region.layout(), SideLayout::Docked);
+        assert!(agent.borrow().unwrap().is_selected(&cx));
+        assert!(chats.borrow().unwrap().is_selected(&cx));
+        region.close_all(&mut cx);
     }
 
     /// The Agent page's Open Hosting goes to the same Hosting page as the

@@ -73,6 +73,9 @@ pub struct NavigationTabBar {
 
     /// The tab currently visually marked as selected.
     #[rust] selected_tab: SelectedTab,
+    /// A docked Agent and the page beside it both have a selection on the rail.
+    #[rust] agent_in_front: bool,
+    #[rust] agent_covers_page: bool,
     #[rust] mobile_palette: Option<(WidgetUid, SelectedTab)>,
     /// Whether the Agent tab currently shows the pending-permission alert.
     #[rust] approval_alert: Option<bool>,

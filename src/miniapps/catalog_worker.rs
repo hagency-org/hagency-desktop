@@ -2,20 +2,26 @@
 //! process. Never block the native event loop on GitHub or share pending
 //! results between Matrix accounts; the on-disk `.lock` still excludes other
 //! processes from concurrent writes.
+use super::package::{Package, PreparedPackage, sweep_stale_snapshots};
 use makepad_widgets::SignalToUI;
 use rinx_miniapp_catalog::{Client, Consent, Snapshot, VerifiedBundle};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{
-        Arc, LazyLock, Mutex,
+        Arc, LazyLock, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
+    time::{Duration, Instant},
 };
 
 pub enum Command {
     Refresh,
     Install(Consent),
+    #[cfg_attr(not(test), allow(dead_code))]
+    Launch { consent: Consent },
+    PrepareLaunch { consent: Consent, snapshots_dir: PathBuf },
     Open(Consent),
     Remove(String),
     Record(String),
@@ -23,6 +29,7 @@ pub enum Command {
 pub enum Outcome {
     Updated,
     Opened(VerifiedBundle),
+    Prepared(PreparedPackage),
 }
 pub struct Reply {
     pub job: u64,
@@ -36,7 +43,29 @@ enum WorkItem {
         job: u64,
         command: Command,
     },
+    IconsWarmed,
     CheckIdle,
+}
+
+fn spawn_icon_warmer(client: &Client, warming: &Arc<AtomicBool>, weak: &Weak<SharedWorker>) {
+    if warming.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(warmer) = client.icon_warmer() else {
+        return;
+    };
+    if warming.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let warming = Arc::clone(warming);
+    let weak = Weak::clone(weak);
+    std::thread::spawn(move || {
+        let added = warmer(Instant::now() + Duration::from_secs(4));
+        warming.store(false, Ordering::Release);
+        if added && let Some(shared) = weak.upgrade() {
+            let _ = shared.send.send(WorkItem::IconsWarmed);
+        }
+    });
 }
 
 struct SharedState {
@@ -166,6 +195,7 @@ impl Worker {
                 }
             };
 
+            let icon_warming = Arc::new(AtomicBool::new(false));
             let initial = client.snapshot();
             let senders: Vec<Sender<Reply>> = {
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -181,9 +211,26 @@ impl Worker {
                 });
             }
             SignalToUI::set_ui_signal();
+            spawn_icon_warmer(&client, &icon_warming, &weak);
 
             while let Ok(item) = commands.recv() {
                 match item {
+                    WorkItem::IconsWarmed => {
+                        let snapshot = client.snapshot();
+                        let senders: Vec<Sender<Reply>> = {
+                            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.latest_snapshot = snapshot.clone();
+                            guard.subscribers.values().cloned().collect()
+                        };
+                        for tx in senders {
+                            let _ = tx.send(Reply {
+                                job: 0,
+                                snapshot: snapshot.clone(),
+                                result: Ok(Outcome::Updated),
+                            });
+                        }
+                        SignalToUI::set_ui_signal();
+                    }
                     WorkItem::CheckIdle => {
                         let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
                         let should_exit = {
@@ -214,13 +261,23 @@ impl Worker {
                         job,
                         command,
                     } => {
+                        let mut refreshed = false;
                         let result = match command {
                             Command::Refresh => {
-                                client.refresh();
+                                refreshed = client.refresh_catalog_only().warning.is_none();
                                 Ok(Outcome::Updated)
                             }
                             Command::Install(consent) => {
                                 client.install(&consent).map(|_| Outcome::Updated)
+                            }
+                            // Only a subsequent Record confirms a successful UI mount.
+                            Command::Launch { consent } => client.launch(&consent).map(Outcome::Opened),
+                            Command::PrepareLaunch { consent, snapshots_dir } => {
+                                client.launch(&consent).and_then(|bundle| {
+                                    sweep_stale_snapshots(&snapshots_dir, Duration::from_secs(24 * 3600));
+                                    let package = Package::load_verified(bundle, &snapshots_dir)?;
+                                    Ok(Outcome::Prepared(PreparedPackage(Arc::new(package))))
+                                })
                             }
                             Command::Open(consent) => client.open(&consent).map(Outcome::Opened),
                             Command::Remove(id) => client.remove(&id).map(|_| Outcome::Updated),
@@ -260,6 +317,9 @@ impl Worker {
                             });
                         }
                         SignalToUI::set_ui_signal();
+                        if refreshed {
+                            spawn_icon_warmer(&client, &icon_warming, &weak);
+                        }
                     }
                 }
             }
@@ -317,6 +377,86 @@ mod tests {
             .receive
             .recv_timeout(Duration::from_secs(5))
             .expect("worker reply")
+    }
+
+    #[test]
+    fn launch_and_offline_preparation_wait_for_mount_before_recording_recent() {
+        use octosense_app_contract::{AppManifest, digest_dir};
+        use rinx_miniapp_catalog::hub;
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let hub = dir.path().join("hub");
+        let root = hub.join("demo.bundle");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("main.splash"), r#"Label{text:"Demo"}"#).unwrap();
+        let mut manifest = AppManifest::parse(
+            r#"{"schema":1,"id":"demo","name":"Demo","version":"1.0.0","capabilities":[],"integrity":{"bundle_blake3":""}}"#
+        ).unwrap();
+        let file = root.join("manifest.json");
+        fs::write(&file, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        manifest.integrity.bundle_blake3 = digest_dir(&root).unwrap();
+        let publisher = HubKey::generate();
+        hub::sign_manifest(&publisher, &mut manifest, "demo-publisher").unwrap();
+        fs::write(file, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let entry = hub::Entry {
+            manifest, listing: None, tools: Default::default(),
+            artifact: "demo.bundle".into(), publisher: "demo-publisher".into(),
+            publisher_key: publisher.public_hex(),
+            source: hub::Source { repository: "https://example.invalid/demo".into(), commit: "fixture".into() },
+            status: hub::Status::Offered, admitted: hub::today(),
+        };
+        fs::write(hub.join("demo.bundle.pack.json"),
+            serde_json::to_vec(&hub::pack_dir(&root).unwrap()).unwrap()).unwrap();
+        let anchor = HubKey::generate();
+        let key = HubKey::generate();
+        let mut catalog = hub::Catalog::new(1, &hub::today(), vec![entry]);
+        key.sign_catalog(&mut catalog, &anchor.certify(&key.public_hex()).unwrap()).unwrap();
+        let index = hub.join("catalog.json");
+        fs::write(&index, serde_json::to_vec(&catalog).unwrap()).unwrap();
+        let worker = local_worker(dir.path().join("account"), hub, anchor.public_hex());
+        recv(&worker).result.unwrap();
+        worker.request(1, Command::Refresh).unwrap();
+        let snapshot = recv(&worker).snapshot;
+        assert!(snapshot.verified, "{:?}", snapshot.warning);
+        let app = &snapshot.apps[0];
+        assert!(!app.installed);
+        for job in [2, 3] {
+            if job == 3 {
+                fs::remove_file(&index).unwrap();
+            }
+            worker.request(job, Command::Launch {
+                consent: Consent { id: app.id.clone(), entry: app.consent.clone() }
+            }).unwrap();
+            let reply = recv(&worker);
+            assert_eq!(reply.job, job);
+            assert!(matches!(reply.result.unwrap(), Outcome::Opened(bundle) if bundle.manifest.id == "demo"));
+            assert!(reply.snapshot.recent.is_empty());
+            assert!(reply.snapshot.apps[0].installed);
+        }
+        let snapshots = dir.path().join("snapshots");
+        worker.request(4, Command::PrepareLaunch {
+            consent: Consent { id: app.id.clone(), entry: app.consent.clone() },
+            snapshots_dir: snapshots.clone(),
+        }).unwrap();
+        let reply = recv(&worker);
+        assert_eq!(reply.job, 4);
+        assert!(reply.snapshot.recent.is_empty());
+        let Outcome::Prepared(prepared) = reply.result.unwrap() else {
+            panic!("missing frozen launch package");
+        };
+        assert!(prepared.0.root.starts_with(&snapshots));
+        assert_eq!(prepared.0.manifest.id, app.id);
+        assert!(prepared.0.is_verified());
+        prepared.0.unchanged().unwrap();
+        assert!(!dir.path().join("account/recent.json").exists());
+        let mounted = prepared.clone();
+        drop(prepared);
+        assert!(mounted.0.root.is_dir());
+        worker.request(5, Command::Record(app.id.clone())).unwrap();
+        let recorded = recv(&worker);
+        recorded.result.unwrap();
+        assert_eq!(recorded.snapshot.recent, ["demo"]);
+        assert!(dir.path().join("account/recent.json").is_file());
     }
 
     #[test]

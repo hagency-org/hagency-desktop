@@ -2,7 +2,7 @@
 //! Ed25519 channel.
 //!
 //! Devices authorize one compiled workflow identity in
-//! `OctoSense-org/OctoSense-App-Hub`. Sigstore verifies certificates and
+//! `hagency-org/hagency-app-hub`. Sigstore verifies certificates and
 //! transparency evidence offline against the embedded public-good trust root;
 //! this module checks all 11 authenticated GitHub OIDC Fulcio claims, the exact
 //! DSSE in-toto SLSA v1 subject and workflow predicate, and catalog publisher
@@ -22,11 +22,11 @@ pub const MAX_PROOF_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_DOCUMENT_BYTES: usize = 14 * 1024 * 1024;
 pub const CATALOG_SUBJECT: &str = "catalog-v2.payload.json";
 pub const GITHUB_ISSUER: &str = "https://token.actions.githubusercontent.com";
-pub const GITHUB_WORKFLOW: &str = "https://github.com/OctoSense-org/OctoSense-App-Hub/.github/workflows/publish-catalog.yml@refs/heads/main";
-const REPOSITORY: &str = "https://github.com/OctoSense-org/OctoSense-App-Hub";
-const OWNER: &str = "https://github.com/OctoSense-org";
-const REPOSITORY_ID: &str = "1378439410";
-const OWNER_ID: &str = "328148893";
+pub const GITHUB_WORKFLOW: &str = "https://github.com/hagency-org/hagency-app-hub/.github/workflows/publish-catalog.yml@refs/heads/main";
+const REPOSITORY: &str = "https://github.com/hagency-org/hagency-app-hub";
+const OWNER: &str = "https://github.com/hagency-org";
+const REPOSITORY_ID: &str = "1516915385";
+const OWNER_ID: &str = "264587974";
 const ENVIRONMENT: &str = "app-hub-catalog";
 const MAX_ENTRIES: usize = 4096;
 
@@ -122,7 +122,7 @@ fn require_claim(actual: Option<&str>, expected: &str, label: &str) -> Result<()
     Ok(())
 }
 
-fn authorize_claims(claims: &sigstore_verify::crypto::FulcioCiClaims) -> Result<(), String> {
+fn authorize_claims(claims: &sigstore_verify::crypto::FulcioCiClaims) -> Result<&str, String> {
     for (actual, expected, name) in [
         (
             claims.build_signer_uri.as_deref(),
@@ -160,11 +160,6 @@ fn authorize_claims(claims: &sigstore_verify::crypto::FulcioCiClaims) -> Result<
             "workflow",
         ),
         (
-            claims.build_trigger.as_deref(),
-            "workflow_dispatch",
-            "trigger",
-        ),
-        (
             claims.runner_environment.as_deref(),
             "github-hosted",
             "runner",
@@ -182,7 +177,10 @@ fn authorize_claims(claims: &sigstore_verify::crypto::FulcioCiClaims) -> Result<
     ] {
         require_claim(actual, expected, name)?;
     }
-    Ok(())
+    match claims.build_trigger.as_deref() {
+        Some(trigger @ ("workflow_dispatch" | "schedule")) => Ok(trigger),
+        _ => Err("GitHub catalog has unauthorized trigger".into()),
+    }
 }
 
 pub(crate) fn verify_proof(
@@ -208,16 +206,20 @@ pub(crate) fn verify_proof(
     Ok(result)
 }
 
-fn verify_subject(bundle: &Bundle, digest: &str) -> Result<(), String> {
+fn verify_subject(bundle: &Bundle, digest: &str, trigger: &str) -> Result<(), String> {
     let SignatureContent::DsseEnvelope(envelope) = &bundle.content else {
         return Err("catalog requires an in-toto attestation".into());
     };
     let statement: serde_json::Value = serde_json::from_slice(envelope.payload.as_bytes())
         .map_err(|_| "invalid signed statement")?;
-    authorize_statement(&statement, digest)
+    authorize_statement(&statement, digest, trigger)
 }
 
-fn authorize_statement(statement: &serde_json::Value, digest: &str) -> Result<(), String> {
+fn authorize_statement(
+    statement: &serde_json::Value,
+    digest: &str,
+    trigger: &str,
+) -> Result<(), String> {
     if statement.get("_type").and_then(|v| v.as_str()) != Some("https://in-toto.io/Statement/v1")
         || statement.get("predicateType").and_then(|v| v.as_str())
             != Some("https://slsa.dev/provenance/v1")
@@ -257,7 +259,7 @@ fn authorize_statement(statement: &serde_json::Value, digest: &str) -> Result<()
         ),
         (
             "/predicate/buildDefinition/internalParameters/github/event_name",
-            "workflow_dispatch",
+            trigger,
         ),
         (
             "/predicate/buildDefinition/internalParameters/github/repository_id",
@@ -292,14 +294,14 @@ pub fn verify_parts(payload: &[u8], proof: &[u8]) -> Result<VerifiedCatalog, Str
         .map_err(|_| "catalog trust snapshot is invalid")?;
     let policy = VerificationPolicy::new(GITHUB_WORKFLOW, GITHUB_ISSUER);
     let result = verify_proof(payload, &bundle, &root, &policy)?;
-    authorize_claims(
+    let trigger = authorize_claims(
         &result
             .certificate()
             .ok_or("missing verified signing certificate")?
             .ci_claims,
     )?;
     let digest = hex::encode(Sha256::digest(payload));
-    verify_subject(&bundle, &digest)?;
+    verify_subject(&bundle, &digest, trigger)?;
     CatalogPublishers::from_catalog(&catalog)?;
     Ok(VerifiedCatalog { catalog, digest })
 }
@@ -328,8 +330,7 @@ pub fn verify_document(document: &[u8]) -> Result<VerifiedCatalog, String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn every_authenticated_github_claim_is_required() {
+    fn catalog_claims() -> sigstore_verify::crypto::FulcioCiClaims {
         let mut claims = sigstore_verify::crypto::FulcioCiClaims::default();
         claims.build_signer_uri = Some(GITHUB_WORKFLOW.into());
         claims.source_repository_uri = Some(REPOSITORY.into());
@@ -342,7 +343,13 @@ mod tests {
         claims.runner_environment = Some("github-hosted".into());
         claims.source_repository_visibility_at_signing = Some("public".into());
         claims.deployment_environment = Some(ENVIRONMENT.into());
-        assert!(authorize_claims(&claims).is_ok());
+        claims
+    }
+
+    #[test]
+    fn every_authenticated_github_claim_is_required() {
+        let claims = catalog_claims();
+        assert_eq!(authorize_claims(&claims).unwrap(), "workflow_dispatch");
         for i in 0..11 {
             let mut broken = claims.clone();
             let field = match i {
@@ -364,9 +371,20 @@ mod tests {
     }
 
     #[test]
-    fn attested_statement_must_name_one_exact_subject_and_workflow() {
-        let digest = "a".repeat(64);
-        let statement = serde_json::json!({
+    fn trust_is_pinned_to_hagency_main_catalog_workflow() {
+        assert_eq!(
+            GITHUB_WORKFLOW,
+            "https://github.com/hagency-org/hagency-app-hub/.github/workflows/publish-catalog.yml@refs/heads/main"
+        );
+        assert_eq!(REPOSITORY, "https://github.com/hagency-org/hagency-app-hub");
+        assert_eq!(OWNER, "https://github.com/hagency-org");
+        assert_eq!(REPOSITORY_ID, "1516915385");
+        assert_eq!(OWNER_ID, "264587974");
+        assert_eq!(ENVIRONMENT, "app-hub-catalog");
+    }
+
+    fn catalog_statement(digest: &str) -> serde_json::Value {
+        serde_json::json!({
             "_type": "https://in-toto.io/Statement/v1",
             "subject": [{"name": CATALOG_SUBJECT, "digest": {"sha256": digest}}],
             "predicateType": "https://slsa.dev/provenance/v1",
@@ -391,8 +409,37 @@ mod tests {
                     }
                 }
             }
-        });
-        assert!(authorize_statement(&statement, &digest).is_ok());
+        })
+    }
+
+    #[test]
+    fn only_matching_manual_or_scheduled_events_are_authorized() {
+        let mut claims = catalog_claims();
+        let mut statement = catalog_statement("digest");
+        let pointer = "/predicate/buildDefinition/internalParameters/github/event_name";
+        for trigger in ["workflow_dispatch", "schedule", "push", "pull_request"] {
+            claims.build_trigger = Some(trigger.into());
+            for event in ["workflow_dispatch", "schedule", "push", "pull_request"] {
+                *statement.pointer_mut(pointer).unwrap() = event.into();
+                let accepted = authorize_claims(&claims)
+                    .and_then(|verified| authorize_statement(&statement, "digest", verified));
+                assert_eq!(
+                    accepted.is_ok(),
+                    trigger == event && matches!(event, "workflow_dispatch" | "schedule"),
+                    "certificate {trigger}, statement {event}"
+                );
+            }
+        }
+        claims.build_trigger = None;
+        assert!(authorize_claims(&claims).is_err());
+    }
+
+    #[test]
+    fn attested_statement_must_name_one_exact_subject_and_workflow() {
+        let digest = "a".repeat(64);
+        let statement = catalog_statement(&digest);
+        let trigger = "workflow_dispatch";
+        assert!(authorize_statement(&statement, &digest, trigger).is_ok());
         for pointer in [
             "/subject/0/name",
             "/subject/0/digest/sha256",
@@ -405,14 +452,17 @@ mod tests {
         ] {
             let mut bad = statement.clone();
             *bad.pointer_mut(pointer).unwrap() = "wrong".into();
-            assert!(authorize_statement(&bad, &digest).is_err(), "{pointer}");
+            assert!(
+                authorize_statement(&bad, &digest, trigger).is_err(),
+                "{pointer}"
+            );
         }
         let mut multiple = statement.clone();
         multiple["subject"]
             .as_array_mut()
             .unwrap()
             .push(statement["subject"][0].clone());
-        assert!(authorize_statement(&multiple, &digest).is_err());
+        assert!(authorize_statement(&multiple, &digest, trigger).is_err());
     }
 
     #[test]

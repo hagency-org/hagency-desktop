@@ -28,8 +28,7 @@ impl MiniAppsPanel {
             return;
         }
         self.finish_pending_owner_approvals(cx, false);
-        let running = self.open && !self.showing_catalog && !self.showing_hub
-            && self.package.as_ref().and_then(Package::builtin_id) == Some(octosense_app_contract::hagency::APP_ID);
+        let running = self.opening_agent() || self.hagency_panel_running();
         self.open = true;
         self.direct_agent = true;
         if !running {
@@ -55,7 +54,7 @@ impl MiniAppsPanel {
         let Some(pending) = &self.owner_approvals else { return };
         let owner = crate::sliding_sync::current_user_id().map(|id| id.to_string()).unwrap_or_default();
         if !pending.matches(&owner, &pending.nonce)
-            || self.package.as_ref().and_then(Package::builtin_id) != Some(octosense_app_contract::hagency::APP_ID)
+            || !(self.opening_agent() || self.is_builtin_panel())
         {
             self.finish_pending_owner_approvals(cx, false);
             return;

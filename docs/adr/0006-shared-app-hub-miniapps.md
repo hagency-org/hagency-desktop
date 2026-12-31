@@ -50,7 +50,8 @@ formats, anchor and working-key signatures, publisher keys, freshness, install
 admission, withdrawal) is Rinx's own `rinx-miniapp-catalog::hub`, reading App
 Hub's unchanged publication format and anchor; it verifies a catalog over its
 bytes as received. The Splash sandbox is Rinx's own (`src/miniapps/sandbox.rs`),
-built from the contract's `AppPolicy` and never wider than it.
+built from the contract's `AppPolicy`. The Makepad pin determines which
+policy fields the runtime can enforce, as described below.
 
 Catalog acceptance persists the verified sequence before installation; stale or
 unverifiable refreshes do not replace trusted cached state. A verified withdrawal
@@ -141,3 +142,68 @@ lives under `src/miniapps`, alongside the existing built-in app catalog. Signed
 Hub launch and built-in launch both preserve frozen package verification; Hub
 packages cannot impersonate a reserved system-app identity. Back unwinds app,
 library details, Hub library, and the built-in catalog before closing the modal.
+
+## Amendment for Hagency App Hub (apphub.hagency.org)
+
+Hagency Desktop is moving its default catalog to
+[`hagency-org/hagency-app-hub`](https://github.com/hagency-org/hagency-app-hub).
+The primary distribution endpoint is <https://apphub.hagency.org/>. If a
+download fails, Desktop can retry through alternate sources for the same Hub.
+Every source is subject to the same catalog verification, rollback protection
+and freshness checks. The Hub can automatically re-sign the catalog each week
+to keep it fresh even when no apps have changed.
+
+Hagency and OctoSense continue to share the full `octosense-app-contract`
+package specification and Splash runtime. Publishers can sync apps in either
+direction between the two catalogs without repackaging or rewriting their
+Splash code. Each Hub reviews and publishes its own catalog, and each host
+still checks service availability and asks for permissions locally.
+
+## Amendment for launching apps from the library
+
+Signed-in users enter the library directly. It defaults to Browse until an
+external app is installed, and respects manual tab selection. A background
+refresh leaves cached rows interactive. Selecting a compatible standalone app
+opens its capsule while the account worker verifies the installed bundle or
+installs and verifies the exact catalog entry the user selected. Apps requesting
+`matrix.*` still go through conversation selection. The capsule menu offers
+**About & permissions** for publisher details, permissions and removal.
+
+Each pending launch has its own reply subscription, account and session
+revision. Leaving the screen discards that subscription. Installation may
+finish on disk, but a late reply cannot start an app. The desktop design
+keeps the title in the tab and groups host controls in one row. The Splash
+canvas fills the remaining area below that row.
+
+The account worker can prepare a launch by freezing the package and checking
+the publisher and bundle digest on that copy. On Unix, the host checks the
+source and snapshot directory trees for changes before mounting the app.
+Only a successful mount should trigger a separate write to Recents. Renewing
+a lease preserves its account, services and rooms. Revocation or a session
+epoch change invalidates the lease and prevents renewal.
+
+## Sandbox boundaries on Makepad 378947cb
+
+Scripts receive `mod.net` only with the `net` capability and a nonempty
+host declaration. Reviewers and users can inspect `network.hosts` at
+admission. This pin does not enforce individual host restrictions on URLs,
+sockets or media requests. The host omits the global `sys.*` and `agent.*`
+bindings that would let a script bypass the network grant. The isolate
+provides GestureView and a 64 MiB default HTTP response limit. Individual
+script evaluations have a two-second budget for external apps and ten
+seconds for system apps. The pin tracks cumulative instruction usage
+without enforcing a session-wide instruction limit.
+
+Start the loopback asset server only for scripts referencing `{{assets}}`
+or L0 cards whose data contains a local image path recognized by
+`rewrite_assets`. A listing icon alone requires no server. The host loads
+these resources independently of script networking. L0 cards may receive
+`rinx.event` even when they have no images or network capability.
+
+Without `storage`, the isolate has no writable directory and a zero quota.
+With that grant, built-in and verified apps retain their existing
+`miniapps/<account-hex>/<app-id>` directories. Unsigned developer imports
+use `miniapps/developer-storage/<account-hex>/<app-id>` so that matching
+app IDs cannot share storage across trust boundaries. Saved imports bind
+the canonical manifest, account and room in a BLAKE3 fingerprint. A missing
+or changed fingerprint requires a fresh permission review.

@@ -45,6 +45,7 @@ pub mod action_room;
 mod catalog_worker;
 mod consent;
 mod design;
+mod gesture_view;
 mod library;
 mod local_imports;
 mod native_panels;
@@ -70,6 +71,22 @@ pub fn script_mod(vm: &mut makepad_widgets::ScriptVm) {
         // JIT PORT: the fork's script VM ends an evaluation at an uncaught error; upstream's
         // reports it and runs on unless the host asks. Mini-app script is not ours: ask.
         makepad_widgets::widget_async::set_splash_bail_on_uncaught_error(true);
+        makepad_widgets::widget_async::register_splash_isolate_mod(|vm| {
+            // Script's numeric prototype defaults to zero, unlike HttpRequest::default.
+            // Keep an explicit 64 MiB ceiling without granting network access.
+            use makepad_widgets::*;
+            // The prototype is frozen to scripts. Supply the host default once
+            // during registration, preserving its identity for script_has_proto!.
+            let net = vm.module(id!(net));
+            if let Some(request) = vm.value(net, id!(HttpRequest)).as_object() {
+                vm.heap_mut().map_insert_own(
+                    request,
+                    id!(max_response_body_bytes).into(),
+                    67_108_864.0_f64.into(),
+                );
+            }
+            gesture_view::script_mod(vm);
+        });
         makepad_widgets::widget_async::register_splash_isolate_mod(crate::theme::script_mod);
         makepad_widgets::widget_async::register_splash_isolate_mod(crate::i18n::script_mod);
         makepad_widgets::widget_async::register_splash_isolate_mod(|vm| {
@@ -88,13 +105,13 @@ pub fn script_mod(vm: &mut makepad_widgets::ScriptVm) {
         makepad_widgets::widget_async::register_splash_isolate_mod(|vm| {
             octoscript_widgets::tap::script_mod(vm);
         });
-        makepad_widgets::widget_async::register_splash_isolate_mod(
-            makepad_widgets::splash::register_agent_module,
-        );
+        // Keep the agent/sys module out of shared isolates. Its host HTTP
+        // requests bypass the per-app decision to expose mod.net.
     }
     // Trusted native confirmations also use the shared number editor. Register
     // its types in the host VM as well as in each contained Splash isolate.
     design::script_mod(vm);
+    gesture_view::script_mod(vm);
     library::script_mod(vm);
     ui::script_mod(vm);
     action_room::script_mod(vm);
